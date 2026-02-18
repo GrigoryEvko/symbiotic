@@ -1,0 +1,109 @@
+[workspace]
+members = [".", "deep_inspector_macros"]
+
+[package]
+name = "deep_inspector"
+version = "0.1.0"
+edition = "2021"
+authors = ["Your Name <your.email@example.com>"]
+license = "MIT OR Apache-2.0"
+description = "High-resolution performance profiling with hardware PMU counters, eBPF, and tracing integration"
+homepage = "https://github.com/yourusername/deep_inspector"
+repository = "https://github.com/yourusername/deep_inspector"
+documentation = "https://docs.rs/deep_inspector"
+readme = "README.md"
+keywords = ["profiling", "performance", "ebpf", "pmu", "benchmarking"]
+categories = ["development-tools::profiling", "development-tools::debugging"]
+exclude = [
+    "target/*",
+    ".git/*",
+    "*.prof",
+    "*.trace",
+    "benches/*.txt",
+]
+
+[dependencies]
+# Macro for benchmark profiling
+deep_inspector_macros = { path = "deep_inspector_macros" }
+
+# Tracing ecosystem
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
+
+# Core dependencies
+libc = "0.2"
+once_cell = "1.19"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+
+# Metrics collection
+sysinfo = "0.32"
+pprof = { version = "0.14", features = ["flamegraph", "criterion"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Date/time for report timestamps
+chrono = "0.4"
+
+# Data structures
+hashbrown = "0.15"
+indexmap = "2"
+num_cpus = "1.16"
+
+# Formatting
+humansize = "2.1"
+num-format = "0.4"
+prettytable-rs = "0.10"
+colored = "2.1"
+unicode-width = "0.1"
+
+# Integration (criterion re-exported for bench_integration)
+criterion = { version = "0.5" }
+
+# Optional: Hardware PMU counters (Linux only)
+[target.'cfg(target_os = "linux")'.dependencies]
+perf-event2 = { version = "0.7", optional = true }
+
+# Optional: jemalloc memory profiling
+[dependencies.tikv-jemalloc-ctl]
+version = "0.6"
+features = ["stats"]
+optional = true
+
+# Optional: CLI tool
+[dependencies.clap]
+version = "4"
+features = ["derive"]
+optional = true
+
+# Optional: TUI
+[dependencies.ratatui]
+version = "0.29"
+optional = true
+
+[dependencies.crossterm]
+version = "0.28"
+optional = true
+
+[features]
+default = []
+pmu = ["dep:perf-event2"]
+jemalloc = ["dep:tikv-jemalloc-ctl"]
+tui = ["dep:ratatui", "dep:crossterm"]
+cli = ["dep:clap", "tui"]
+full = ["pmu", "jemalloc"]
+
+[dev-dependencies]
+rand = "0.8"
+criterion = "0.5"
+
+[[bench]]
+name = "complex_math"
+harness = false
+
+[[bench]]
+name = "criterion_math"
+harness = false
