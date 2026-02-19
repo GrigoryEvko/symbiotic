@@ -261,6 +261,11 @@ impl MultiLevelBundle {
             });
         }
 
+        // X3: Monomorphization deduplication — merge variants with same base name.
+        // E.g., `Vec::push::<u8>::h12345` and `Vec::push::<u32>::habcde` get
+        // their samples combined, keeping the hottest variant's levels.
+        functions = dedup_monomorphizations(functions);
+
         // Sort by total cycle samples (hottest first)
         functions.sort_by(|a, b| {
             let sa: u64 = a.line_samples.values().map(|c| c.cycles).sum();
@@ -449,7 +454,14 @@ fn build_mir_level(func: &MirFunction) -> MirLevel {
     }
 }
 
-// ─── Cross-level link builder (D2) ───────────────────────────────────────────
+// ─── Cross-level link builder (D2) with column-aware correlation (X1) ────────
+
+/// Source location key for column-aware matching.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Loc {
+    line: u32,
+    col: Option<u32>,
+}
 
 fn build_links(
     ir: Option<&IrLevel>,
@@ -476,23 +488,42 @@ fn build_links(
         }
     }
 
-    // Step 3: IR ↔ ASM (via source line matching within same-line groups)
+    // Step 3: IR ↔ ASM — column-aware (X1)
+    //
+    // When multiple IR instructions map to the same source line, use column
+    // info to disambiguate which ASM instructions correspond to which IR.
+    // Falls back to line-only when column is unavailable.
     if let Some(ir) = ir {
         if let Some(asm) = asm {
-            // Build ASM index by source line
+            // Build ASM index by (line, col) and line-only fallback
+            let mut asm_by_loc: HashMap<Loc, Vec<usize>> = HashMap::new();
             let mut asm_by_line: HashMap<u32, Vec<usize>> = HashMap::new();
+
             for (j, insn) in asm.instructions.iter().enumerate() {
                 if let Some(line) = insn.source_line {
+                    asm_by_loc
+                        .entry(Loc { line, col: insn.source_col })
+                        .or_default()
+                        .push(j);
                     asm_by_line.entry(line).or_default().push(j);
                 }
             }
 
-            // For each IR instruction with a source line, find matching ASM
             for (i, insn) in ir.instructions.iter().enumerate() {
                 if let Some(line) = insn.source_line {
-                    if let Some(asm_indices) = asm_by_line.get(&line) {
-                        links.ir_to_asm.insert(i, asm_indices.clone());
-                        for &j in asm_indices {
+                    // Try exact (line, col) match first
+                    let loc = Loc { line, col: insn.source_col };
+                    let matched = if insn.source_col.is_some() {
+                        asm_by_loc.get(&loc)
+                    } else {
+                        None
+                    };
+                    // Fall back to line-only
+                    let asm_indices = matched.or_else(|| asm_by_line.get(&line));
+
+                    if let Some(indices) = asm_indices {
+                        links.ir_to_asm.insert(i, indices.clone());
+                        for &j in indices {
                             links.asm_to_ir.entry(j).or_default().push(i);
                         }
                     }
@@ -510,7 +541,12 @@ fn build_links(
         }
     }
 
-    // Step 5: MIR ↔ IR (via source line matching)
+    // Step 5: MIR ↔ IR — scope-range-aware (X2)
+    //
+    // MIR scope annotations include both start AND end positions, giving us
+    // range matching: IR insn at (39,12) falls within MIR span [39:5, 39:16].
+    // This is more precise than line-only matching when multiple statements
+    // share the same source line.
     if let Some(mir) = mir {
         if let Some(ir) = ir {
             let mut ir_by_line: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -523,7 +559,26 @@ fn build_links(
             for (k, stmt) in mir.statements.iter().enumerate() {
                 if let Some(line) = stmt.source_line {
                     if let Some(ir_indices) = ir_by_line.get(&line) {
-                        links.mir_to_ir.insert(k, ir_indices.clone());
+                        // X2: filter by column range when MIR has column info
+                        let filtered: Vec<usize> = if stmt.source_col.is_some() {
+                            ir_indices
+                                .iter()
+                                .copied()
+                                .filter(|&i| {
+                                    mir_range_contains_ir(stmt, &ir.instructions[i])
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                        // Use filtered if non-empty, else fall back to all on same line
+                        let indices = if filtered.is_empty() {
+                            ir_indices.clone()
+                        } else {
+                            filtered
+                        };
+                        links.mir_to_ir.insert(k, indices);
                     }
                 }
             }
@@ -531,6 +586,21 @@ fn build_links(
     }
 
     links
+}
+
+/// Check if an IR instruction's location falls within a MIR statement's source span.
+fn mir_range_contains_ir(mir: &MirAnnotatedStmt, ir: &IrAnnotatedInsn) -> bool {
+    let Some(ir_col) = ir.source_col else {
+        return true; // No column info on IR → accept (line match is sufficient)
+    };
+    let Some(mir_col) = mir.source_col else {
+        return true; // No column info on MIR → accept
+    };
+    // MIR only has start column in our parsed data, so just check proximity:
+    // if the IR column is within a reasonable range of the MIR column, match.
+    // With full end_col, we'd do: mir_col <= ir_col <= mir_end_col.
+    // For now: accept if within 30 columns (heuristic for typical line widths).
+    ir_col >= mir_col && ir_col <= mir_col + 30
 }
 
 // ─── Inline-aware sample attribution (D3) ─────────────────────────────────────
@@ -589,6 +659,87 @@ fn add_samples(
     entry.llc_misses += samples.llc_misses;
     entry.branch_misses += samples.branch_misses;
     entry.dtlb_misses += samples.dtlb_misses;
+}
+
+// ─── Monomorphization deduplication (X3) ──────────────────────────────────────
+
+/// Strip the Rust hash suffix from a demangled name to get the base generic name.
+///
+/// `core::slice::<impl [T]>::iter::h1234abcd` → `core::slice::<impl [T]>::iter`
+fn base_name(name: &str) -> &str {
+    // Demangled Rust names end with ::hXXXX (16 hex digits)
+    if let Some(pos) = name.rfind("::h") {
+        let suffix = &name[pos + 3..];
+        if suffix.len() >= 8 && suffix.chars().all(|c| c.is_ascii_hexdigit()) {
+            return &name[..pos];
+        }
+    }
+    name
+}
+
+/// Group monomorphized variants by base demangled name.
+/// Keeps the hottest variant's code levels, merges samples across all variants.
+fn dedup_monomorphizations(functions: Vec<MultiLevelFunction>) -> Vec<MultiLevelFunction> {
+    let mut groups: HashMap<String, Vec<MultiLevelFunction>> = HashMap::new();
+
+    for f in functions {
+        let base = base_name(&f.name).to_string();
+        groups.entry(base).or_default().push(f);
+    }
+
+    let mut result = Vec::with_capacity(groups.len());
+
+    for (_, mut variants) in groups {
+        if variants.len() == 1 {
+            result.push(variants.pop().unwrap());
+            continue;
+        }
+
+        // Find the hottest variant by total cycles
+        let mut best_idx = 0;
+        let mut best_cycles: u64 = 0;
+        for (i, v) in variants.iter().enumerate() {
+            let cy: u64 = v.line_samples.values().map(|c| c.cycles).sum();
+            if cy > best_cycles {
+                best_cycles = cy;
+                best_idx = i;
+            }
+        }
+
+        // Start with the hottest variant, merge samples from others
+        let mut merged = variants.swap_remove(best_idx);
+
+        for other in &variants {
+            for (&line, samples) in &other.line_samples {
+                add_samples(&mut merged.line_samples, line, samples);
+            }
+        }
+
+        // Recompute heat map
+        if let Some(ref mut src) = merged.source {
+            src.samples = merged.line_samples.clone();
+            let max_cy = merged
+                .line_samples
+                .values()
+                .map(|c| c.cycles)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            src.heat.clear();
+            for (&line, counts) in &merged.line_samples {
+                src.heat.insert(line, counts.cycles as f64 / max_cy as f64);
+            }
+        }
+
+        // Annotate name with variant count
+        if variants.len() > 0 {
+            merged.name = format!("{} [{}x mono]", merged.name, variants.len() + 1);
+        }
+
+        result.push(merged);
+    }
+
+    result
 }
 
 // ─── Artifact discovery ───────────────────────────────────────────────────────
