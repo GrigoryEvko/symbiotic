@@ -1,183 +1,251 @@
-//! eBPF profiling infrastructure for kernel-side data collection
+//! eBPF kernel-side intelligence layer.
 //!
-//! This module provides the userspace interface to eBPF programs:
-//! - Loading and attaching eBPF programs
-//! - Reading from BPF maps
-//! - Processing kernel events
-//! - Stack symbolization
+//! Loads BPF programs into the kernel that watch our process from the
+//! inside — scheduling events, syscall latencies, lock contention.
+//! The kernel aggregates data in BPF maps; we read them on demand.
+//!
+//! This is the organism's nervous system: always-on, zero-copy
+//! kernel-side aggregation, instant queryability.
+//!
+//! Feature-gated behind `ebpf`.
 
+pub mod types;
+pub mod stacks;
 pub mod controller;
 pub mod events;
-pub mod stacks;
 pub mod maps;
 
-use std::sync::Arc;
-use parking_lot::RwLock;
+pub use events::EbpfSnapshot;
 
-/// Main eBPF profiling coordinator
+#[cfg(feature = "ebpf")]
+use aya::maps::{
+    Array as AyaArray,
+    HashMap as AyaHashMap,
+    StackTraceMap,
+};
+
+#[cfg(feature = "ebpf")]
+use stacks::StackSymbolizer;
+
+/// The kernel-side brain. Loads BPF programs, reads their maps,
+/// produces snapshots of what the kernel sees about our process.
 pub struct EbpfProfiler {
-    controller: controller::EbpfController,
-    event_processor: events::EventProcessor,
-    stack_processor: stacks::StackProcessor,
+    #[cfg(feature = "ebpf")]
+    programs: controller::LoadedPrograms,
+
+    #[cfg(feature = "ebpf")]
+    symbolizer: StackSymbolizer,
 }
 
 impl EbpfProfiler {
-    pub fn new(config: EbpfConfig) -> Result<Self, String> {
-        // TODO: Initialize eBPF profiler
-        // 1. Check kernel version (need >= 5.8 for good eBPF support)
-        // 2. Check for CAP_SYS_ADMIN or CAP_BPF capability
-        // 3. Load compiled eBPF programs
-        // 4. Setup event processing pipeline
-        todo!("Initialize eBPF profiler")
-    }
+    /// Create and attach all BPF programs for the current process.
+    /// Gracefully degrades — partial attachment is OK.
+    pub fn new() -> Self {
+        #[cfg(feature = "ebpf")]
+        let pid = std::process::id();
 
-    /// Start 1000Hz CPU sampling
-    pub fn start_aggressive_sampling(&mut self) -> Result<(), String> {
-        // TODO: Configure and start high-frequency sampling
-        // - Set sampling frequency to 1000Hz
-        // - Attach to all CPUs
-        // - Enable stack trace collection
-        // - Start event processing threads
-        todo!("Start 1000Hz sampling")
-    }
+        #[cfg(feature = "ebpf")]
+        let programs = controller::LoadedPrograms::load(pid);
 
-    /// Mark span entry/exit for correlation
-    pub fn mark_span_transition(&self, span_id: u64, entering: bool) {
-        // TODO: Update eBPF maps to track current span
-        // - Write to THREAD_TO_SPAN map
-        // - Update span timing information
-        // - Trigger span-specific counters if needed
-        todo!("Mark span transition in eBPF")
-    }
+        #[cfg(feature = "ebpf")]
+        {
+            let n = programs.active_count();
+            if n > 0 {
+                eprintln!("[symbiot] eBPF: {n}/3 programs active — kernel-side profiling online");
+            }
+        }
 
-    /// Get aggregated profiling data
-    pub fn get_profile_data(&self) -> ProfileData {
-        // TODO: Read all BPF maps and aggregate data
-        // - Stack counts from STACK_COUNTS map
-        // - Cache miss correlations
-        // - Allocation statistics
-        // - Thread state information
-        todo!("Get aggregated profile data")
-    }
-
-    /// Process events in real-time
-    pub async fn stream_events(&mut self) -> EventStream {
-        // TODO: Setup async event streaming
-        // - Create per-CPU ring buffers
-        // - Spawn processing tasks
-        // - Return event stream
-        todo!("Setup event streaming")
-    }
-}
-
-/// Configuration for eBPF profiling
-#[derive(Clone, Debug)]
-pub struct EbpfConfig {
-    /// CPU sampling frequency (Hz) - we use 1000Hz for detailed profiling
-    pub cpu_sample_freq: u32,
-
-    /// Cache miss sampling period (every N misses)
-    pub cache_sample_period: u32,
-
-    /// Enable memory allocation tracking
-    pub track_allocations: bool,
-
-    /// Minimum allocation size to track (bytes)
-    pub min_alloc_size: usize,
-
-    /// Enable thread migration tracking
-    pub track_migrations: bool,
-
-    /// Process filter (None = all processes)
-    pub target_pid: Option<u32>,
-}
-
-impl Default for EbpfConfig {
-    fn default() -> Self {
         Self {
-            cpu_sample_freq: 1000,  // Aggressive 1000Hz
-            cache_sample_period: 100, // Every 100 cache misses
-            track_allocations: true,
-            min_alloc_size: 4096,    // Track >= 4KB allocations
-            track_migrations: true,
-            target_pid: None,
+            #[cfg(feature = "ebpf")]
+            programs,
+            #[cfg(feature = "ebpf")]
+            symbolizer: StackSymbolizer::new(pid),
+        }
+    }
+
+    /// Refresh the TID set (call after rayon/thread pool initialization).
+    pub fn refresh_tids(&mut self) {
+        #[cfg(feature = "ebpf")]
+        self.programs.refresh_tids();
+    }
+
+    /// How many BPF programs are actively attached.
+    pub fn active_programs(&self) -> usize {
+        #[cfg(feature = "ebpf")]
+        { self.programs.active_count() }
+        #[cfg(not(feature = "ebpf"))]
+        { 0 }
+    }
+
+    /// Read all BPF maps and produce a complete snapshot.
+    /// This is the organism asking itself: "what did the kernel see?"
+    pub fn snapshot(&mut self) -> EbpfSnapshot {
+        #[allow(unused_mut)]
+        let mut snap = EbpfSnapshot::default();
+
+        #[cfg(feature = "ebpf")]
+        {
+            self.read_offcpu(&mut snap);
+            self.read_syscalls(&mut snap);
+            self.read_locks(&mut snap);
+        }
+
+        snap
+    }
+
+    // ── Off-CPU (sched_switch) ──────────────────────────────────────
+
+    #[cfg(feature = "ebpf")]
+    fn read_offcpu(&mut self, snap: &mut EbpfSnapshot) {
+        let bpf = match self.programs.sched.as_ref() {
+            Some(b) => b,
+            None => return,
+        };
+
+        // Read context switch counter
+        if let Some(map) = bpf.map("cs_count") {
+            if let Ok(arr) = AyaArray::<_, u64>::try_from(map) {
+                snap.total_context_switches = maps::read_counter(&arr);
+            }
+        }
+
+        // Read stack trace map (needed for symbolization)
+        let stacks_map = bpf.map("stacks")
+            .and_then(|m| StackTraceMap::try_from(m).ok());
+
+        // Read aggregated off-CPU data
+        if let Some(map) = bpf.map("offcpu") {
+            if let Ok(offcpu_map) = AyaHashMap::<_, types::OffCpuKey, types::OffCpuVal>::try_from(map) {
+                let entries = maps::drain_hashmap(&offcpu_map);
+                for (key, val) in entries {
+                    // Resolve stack if possible
+                    let ips = stacks_map.as_ref()
+                        .map(|sm| maps::read_stack(sm, key.stack_id))
+                        .unwrap_or_default();
+                    let resolved = if !ips.is_empty() {
+                        Some(self.symbolizer.resolve(&ips))
+                    } else {
+                        None
+                    };
+                    let folded = resolved.as_ref()
+                        .map(|r| r.folded())
+                        .unwrap_or_else(|| format!("[stack_id={}]", key.stack_id));
+
+                    snap.total_offcpu_ns += val.total_ns;
+                    snap.offcpu_stacks.push(events::OffCpuEntry {
+                        tid: key.tid,
+                        stack_id: key.stack_id,
+                        stack: resolved,
+                        stack_folded: folded,
+                        total_ns: val.total_ns,
+                        count: val.count,
+                        max_ns: val.max_ns,
+                    });
+                }
+
+                // Sort by total off-CPU time descending
+                snap.offcpu_stacks.sort_by(|a, b| b.total_ns.cmp(&a.total_ns));
+            }
+        }
+    }
+
+    // ── Syscall latency ─────────────────────────────────────────────
+
+    #[cfg(feature = "ebpf")]
+    fn read_syscalls(&mut self, snap: &mut EbpfSnapshot) {
+        let bpf = match self.programs.syscall.as_ref() {
+            Some(b) => b,
+            None => return,
+        };
+
+        // Total syscall counter
+        if let Some(map) = bpf.map("total_syscalls") {
+            if let Ok(arr) = AyaArray::<_, u64>::try_from(map) {
+                snap.total_syscalls = maps::read_counter(&arr);
+            }
+        }
+
+        // Per-syscall stats
+        if let Some(map) = bpf.map("syscall_latency") {
+            if let Ok(sc_map) = AyaHashMap::<_, u32, types::SyscallStats>::try_from(map) {
+                let entries = maps::drain_hashmap(&sc_map);
+                for (nr, stats) in entries {
+                    let avg = if stats.count > 0 {
+                        stats.total_ns / stats.count
+                    } else {
+                        0
+                    };
+
+                    snap.total_syscall_ns += stats.total_ns;
+                    snap.syscall_stats.push(events::SyscallEntry {
+                        nr,
+                        name: events::syscall_name(nr).to_string(),
+                        count: stats.count,
+                        total_ns: stats.total_ns,
+                        max_ns: stats.max_ns,
+                        min_ns: stats.min_ns,
+                        avg_ns: avg,
+                    });
+                }
+
+                // Sort by total time descending
+                snap.syscall_stats.sort_by(|a, b| b.total_ns.cmp(&a.total_ns));
+            }
+        }
+    }
+
+    // ── Lock contention ─────────────────────────────────────────────
+
+    #[cfg(feature = "ebpf")]
+    fn read_locks(&mut self, snap: &mut EbpfSnapshot) {
+        let bpf = match self.programs.lock.as_ref() {
+            Some(b) => b,
+            None => return,
+        };
+
+        // Total lock wait counter
+        if let Some(map) = bpf.map("lock_wait_count") {
+            if let Ok(arr) = AyaArray::<_, u64>::try_from(map) {
+                snap.total_lock_waits = maps::read_counter(&arr);
+            }
+        }
+
+        // Stack traces for lock contention
+        let stacks_map = bpf.map("lock_stacks")
+            .and_then(|m| StackTraceMap::try_from(m).ok());
+
+        // Contention data
+        if let Some(map) = bpf.map("contention") {
+            if let Ok(lock_map) = AyaHashMap::<_, types::LockKey, types::LockVal>::try_from(map) {
+                let entries = maps::drain_hashmap(&lock_map);
+                for (key, val) in entries {
+                    let ips = stacks_map.as_ref()
+                        .map(|sm| maps::read_stack(sm, key.stack_id))
+                        .unwrap_or_default();
+                    let resolved = if !ips.is_empty() {
+                        Some(self.symbolizer.resolve(&ips))
+                    } else {
+                        None
+                    };
+                    let folded = resolved.as_ref()
+                        .map(|r| r.folded())
+                        .unwrap_or_else(|| format!("[stack_id={}]", key.stack_id));
+
+                    snap.total_lock_wait_ns += val.total_wait_ns;
+                    snap.lock_contentions.push(events::LockEntry {
+                        addr: key.addr,
+                        stack_id: key.stack_id,
+                        stack: resolved,
+                        stack_folded: folded,
+                        total_wait_ns: val.total_wait_ns,
+                        count: val.count,
+                        max_wait_ns: val.max_wait_ns,
+                    });
+                }
+
+                // Sort by total wait time descending
+                snap.lock_contentions.sort_by(|a, b| b.total_wait_ns.cmp(&a.total_wait_ns));
+            }
         }
     }
 }
-
-/// Aggregated profile data from eBPF
-#[derive(Default, Clone)]
-pub struct ProfileData {
-    /// CPU stack samples aggregated by stack trace
-    pub stack_samples: Vec<StackSample>,
-
-    /// Cache miss attribution to stacks
-    pub cache_miss_stacks: Vec<CacheMissAttribution>,
-
-    /// Memory allocation sites
-    pub allocation_sites: Vec<AllocationSite>,
-
-    /// Thread state timeline
-    pub thread_states: Vec<ThreadStateChange>,
-
-    /// Syscall latencies
-    pub syscall_latencies: Vec<SyscallLatency>,
-}
-
-#[derive(Clone)]
-pub struct StackSample {
-    pub stack_trace: Vec<String>,
-    pub count: u64,
-    pub cpu_time_ns: u64,
-}
-
-#[derive(Clone)]
-pub struct CacheMissAttribution {
-    pub stack_trace: Vec<String>,
-    pub l1d_misses: u64,
-    pub l2_misses: u64,
-    pub l3_misses: u64,
-}
-
-#[derive(Clone)]
-pub struct AllocationSite {
-    pub stack_trace: Vec<String>,
-    pub total_bytes: u64,
-    pub allocation_count: u64,
-    pub avg_size: u64,
-}
-
-#[derive(Clone)]
-pub struct ThreadStateChange {
-    pub tid: u32,
-    pub timestamp_ns: u64,
-    pub old_state: ThreadState,
-    pub new_state: ThreadState,
-    pub cpu: u32,
-}
-
-#[derive(Clone, Debug)]
-pub enum ThreadState {
-    Running,
-    Sleeping,
-    Waiting,
-    Blocked,
-}
-
-#[derive(Clone)]
-pub struct SyscallLatency {
-    pub syscall: String,
-    pub count: u64,
-    pub total_latency_ns: u64,
-    pub max_latency_ns: u64,
-}
-
-/// Event stream for real-time processing
-pub struct EventStream {
-    // TODO: Implement async stream of events
-}
-
-// Re-export key types
-pub use controller::EbpfController;
-pub use events::EventProcessor;
-pub use stacks::StackProcessor;

@@ -71,6 +71,9 @@ optional = true
 # Optional: Hardware PMU counters (Linux only)
 [target.'cfg(target_os = "linux")'.dependencies]
 perf-event2 = { version = "0.7", optional = true }
+aya = { version = "0.13", optional = true }
+aya-log = { version = "0.2", optional = true }
+blazesym = { version = "0.2", optional = true, features = ["apk", "dwarf", "gsym"] }
 
 # Optional: jemalloc memory profiling
 [dependencies.tikv-jemalloc-ctl]
@@ -103,7 +106,8 @@ tui = ["dep:ratatui", "dep:crossterm"]
 cli = ["dep:clap", "tui"]
 flamegraph = ["dep:inferno", "profiling"]
 html-report = []
-full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report"]
+ebpf = ["dep:aya", "dep:aya-log", "dep:blazesym"]
+full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report", "ebpf"]
 
 [dev-dependencies]
 rand = "0.8"

@@ -1,92 +1,108 @@
-//! Stack trace processing and symbolization for eBPF
+//! Stack trace symbolization.
 //!
-//! Handles stack unwinding and symbol resolution
+//! Resolves raw instruction pointer addresses from BPF stack traces
+//! into function names, file paths, and line numbers.
+//! Uses blazesym when the `ebpf` feature is enabled.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use parking_lot::RwLock;
+use std::collections::HashMap;
 
-/// Stack trace processor
-pub struct StackProcessor {
-    // TODO: Symbol cache for efficiency
-    symbol_cache: Arc<RwLock<BTreeMap<u64, String>>>,
-
-    // TODO: Symbolizer (would use blazesym in real impl)
-    symbolizer: Option<Symbolizer>,
+/// A resolved stack frame.
+#[derive(Clone, Debug)]
+pub struct ResolvedFrame {
+    pub ip: u64,
+    pub symbol: String,
+    pub file: Option<String>,
+    pub line: Option<u32>,
 }
 
-impl StackProcessor {
-    pub fn new() -> Result<Self, String> {
-        // TODO: Initialize symbolizer
-        // - Create symbol cache
-        // - Initialize blazesym
-        Ok(Self {
-            symbol_cache: Arc::new(RwLock::new(BTreeMap::new())),
-            symbolizer: None,
-        })
+/// Resolved stack trace (deepest frame first).
+#[derive(Clone, Debug)]
+pub struct ResolvedStack {
+    pub frames: Vec<ResolvedFrame>,
+}
+
+impl ResolvedStack {
+    /// Top 3 frames as a single line: `foo → bar → baz`
+    pub fn one_line(&self) -> String {
+        self.frames
+            .iter()
+            .take(3)
+            .map(|f| f.symbol.as_str())
+            .collect::<Vec<_>>()
+            .join(" → ")
     }
 
-    /// Process raw stack addresses into symbols
-    pub fn symbolize_stack(&mut self, addresses: &[u64]) -> Vec<String> {
-        // TODO: Symbolize addresses
-        // - Check cache first
-        // - Use blazesym for unknown addresses
-        // - Update cache
-        let mut symbols = Vec::new();
+    /// Folded-stack format for flamegraph tools: `root;child;leaf`
+    pub fn folded(&self) -> String {
+        self.frames
+            .iter()
+            .rev()
+            .map(|f| f.symbol.as_str())
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+}
 
-        for &addr in addresses {
-            if addr == 0 {
-                break; // End of stack
-            }
+/// Stack symbolizer with address cache.
+pub struct StackSymbolizer {
+    cache: HashMap<u64, ResolvedFrame>,
+    #[cfg(feature = "ebpf")]
+    symbolizer: blazesym::symbolize::Symbolizer,
+}
 
-            // Check cache
-            if let Some(symbol) = self.symbol_cache.read().get(&addr) {
-                symbols.push(symbol.clone());
-            } else {
-                // Placeholder - would use blazesym
-                symbols.push(format!("0x{:016x}", addr));
+impl StackSymbolizer {
+    pub fn new(_pid: u32) -> Self {
+        Self {
+            cache: HashMap::new(),
+            #[cfg(feature = "ebpf")]
+            symbolizer: blazesym::symbolize::Symbolizer::new(),
+        }
+    }
+
+    /// Resolve instruction pointers into a `ResolvedStack`.
+    pub fn resolve(&mut self, ips: &[u64]) -> ResolvedStack {
+        let frames: Vec<ResolvedFrame> = ips
+            .iter()
+            .filter(|&&ip| ip != 0)
+            .map(|&ip| self.resolve_one(ip))
+            .collect();
+        ResolvedStack { frames }
+    }
+
+    fn resolve_one(&mut self, ip: u64) -> ResolvedFrame {
+        if let Some(cached) = self.cache.get(&ip) {
+            return cached.clone();
+        }
+        let frame = self.symbolize_ip(ip);
+        self.cache.insert(ip, frame.clone());
+        frame
+    }
+
+    #[cfg(feature = "ebpf")]
+    fn symbolize_ip(&self, ip: u64) -> ResolvedFrame {
+        use blazesym::symbolize::source::{Process, Source};
+        use blazesym::symbolize::Input;
+        use blazesym::Pid;
+
+        let src = Source::Process(Process::new(Pid::Slf));
+
+        if let Ok(symbolized) = self.symbolizer.symbolize_single(&src, Input::AbsAddr(ip)) {
+            if let Some(sym) = symbolized.as_sym() {
+                return ResolvedFrame {
+                    ip,
+                    symbol: sym.name.to_string(),
+                    file: sym.code_info.as_ref().map(|ci| {
+                        ci.to_path().display().to_string()
+                    }),
+                    line: sym.code_info.as_ref().and_then(|ci| ci.line),
+                };
             }
         }
-
-        symbols
+        ResolvedFrame { ip, symbol: format!("{:#x}", ip), file: None, line: None }
     }
 
-    /// Convert to flamegraph format
-    pub fn to_flamegraph(&self, stacks: &[(Vec<String>, u64)]) -> String {
-        // TODO: Generate flamegraph format
-        // stack;frame1;frame2 count
-        let mut output = String::new();
-
-        for (stack, count) in stacks {
-            let stack_str = stack.join(";");
-            output.push_str(&format!("{} {}\n", stack_str, count));
-        }
-
-        output
+    #[cfg(not(feature = "ebpf"))]
+    fn symbolize_ip(&self, ip: u64) -> ResolvedFrame {
+        ResolvedFrame { ip, symbol: format!("{:#x}", ip), file: None, line: None }
     }
-
-    /// Get hot functions from stack samples
-    pub fn get_hot_functions(&self, stacks: &[(Vec<String>, u64)], top_n: usize) -> Vec<HotFunction> {
-        // TODO: Aggregate by function once eBPF stack collection is implemented
-        let _ = (stacks, top_n);
-        vec![]
-    }
-}
-
-/// Placeholder for real symbolizer
-struct Symbolizer;
-
-/// Hot function information
-#[derive(Clone, Debug)]
-pub struct HotFunction {
-    pub name: String,
-    pub samples: u64,
-    pub percentage: f64,
-}
-
-/// Stack trace with count
-#[derive(Clone, Debug)]
-pub struct StackTrace {
-    pub frames: Vec<String>,
-    pub count: u64,
 }

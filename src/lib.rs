@@ -15,8 +15,7 @@ pub mod metrics;
 pub mod display;
 pub mod bench_integration;
 
-// New advanced profiling modules (some are stubs awaiting implementation)
-#[allow(unused)]
+// eBPF kernel-side intelligence (real implementation with aya)
 pub mod ebpf;
 pub mod pmu;
 #[allow(unused)]
