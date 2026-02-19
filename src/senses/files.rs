@@ -82,6 +82,22 @@ pub struct IoCounters {
     pub real_write_bytes: u64,
     /// Cancelled write bytes (truncated/deleted before flush)
     pub cancelled_write_bytes: u64,
+    /// Disk-level read bytes (block I/O layer, not VFS)
+    pub disk_read_bytes: u64,
+    /// Disk-level write bytes (block I/O layer)
+    pub disk_write_bytes: u64,
+    /// Cumulative disk I/O latency (nanoseconds)
+    pub disk_io_latency_ns: u64,
+    /// Total disk I/O request count
+    pub disk_io_count: u64,
+    /// Page cache misses (new pages added to cache)
+    pub page_cache_misses: u64,
+    /// Readahead pages fetched
+    pub readahead_pages: u64,
+    /// Write throttling time (jiffies, kernel dirty page backpressure)
+    pub write_throttle_jiffies: u64,
+    /// Block I/O unplug count (batch dispatch events)
+    pub io_unplug_count: u64,
 }
 
 /// Summary of open FDs by type.
@@ -109,7 +125,23 @@ impl FileSense {
                 other: c.fd_current as usize,
             },
             open_fds: Vec::new(),
-            io_counters: IoCounters::default(),
+            io_counters: IoCounters {
+                read_bytes: c.io_read_bytes,
+                write_bytes: c.io_write_bytes,
+                read_syscalls: c.io_read_ops,
+                write_syscalls: c.io_write_ops,
+                real_read_bytes: 0,
+                real_write_bytes: 0,
+                cancelled_write_bytes: 0,
+                disk_read_bytes: c.disk_read_bytes,
+                disk_write_bytes: c.disk_write_bytes,
+                disk_io_latency_ns: c.disk_io_latency_ns,
+                disk_io_count: c.disk_io_count,
+                page_cache_misses: c.page_cache_misses,
+                readahead_pages: c.readahead_pages,
+                write_throttle_jiffies: c.write_throttle_jiffies,
+                io_unplug_count: c.io_unplug_count,
+            },
         }
     }
 

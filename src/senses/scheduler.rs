@@ -33,6 +33,32 @@ pub struct ProcessSchedStats {
     pub nice: i32,
     /// Number of migrations between CPUs
     pub nr_migrations: u64,
+    /// Number of futex wait operations
+    pub futex_wait_count: u64,
+    /// Total time spent in futex waits (nanoseconds)
+    pub futex_wait_ns: u64,
+    /// Number of new threads created (clone() calls)
+    pub threads_created: u64,
+    /// Time sleeping voluntarily (nanoseconds, requires schedstats)
+    pub sleep_ns: u64,
+    /// Time waiting on I/O (nanoseconds, requires schedstats)
+    pub iowait_ns: u64,
+    /// Time blocked on locks/other (nanoseconds, requires schedstats)
+    pub blocked_ns: u64,
+    /// Wakeups received from other threads
+    pub wakeups_received: u64,
+    /// Wakeups sent to other threads
+    pub wakeups_sent: u64,
+    /// Kernel lock contention count (mutex/spinlock)
+    pub kernel_lock_count: u64,
+    /// Total time in kernel lock contention (nanoseconds)
+    pub kernel_lock_ns: u64,
+    /// CPU time stolen by softirq handlers (nanoseconds)
+    pub softirq_stolen_ns: u64,
+    /// Number of threads that exited
+    pub threads_exited: u64,
+    /// CPU frequency change events (system-wide)
+    pub cpu_freq_changes: u64,
 }
 
 /// Per-thread scheduling stats.
@@ -56,14 +82,27 @@ impl SchedulerSense {
     pub fn from_counters(c: &super::zero_copy::SenseCounters) -> Self {
         Self {
             process: ProcessSchedStats {
-                voluntary_switches: c.ctx_switches,
-                involuntary_switches: 0,
+                voluntary_switches: c.ctx_vol,
+                involuntary_switches: c.ctx_invol,
                 run_time_ns: c.runtime_ns,
                 wait_time_ns: c.wait_ns,
                 timeslices: 0,
                 policy: String::new(),
                 nice: 0,
                 nr_migrations: c.migrations,
+                futex_wait_count: c.futex_wait_count,
+                futex_wait_ns: c.futex_wait_ns,
+                threads_created: c.threads_created,
+                sleep_ns: c.sched_sleep_ns,
+                iowait_ns: c.sched_iowait_ns,
+                blocked_ns: c.sched_blocked_ns,
+                wakeups_received: c.wakeups_received,
+                wakeups_sent: c.wakeups_sent,
+                kernel_lock_count: c.kernel_lock_count,
+                kernel_lock_ns: c.kernel_lock_ns,
+                softirq_stolen_ns: c.softirq_stolen_ns,
+                threads_exited: c.threads_exited,
+                cpu_freq_changes: c.cpu_freq_changes,
             },
             threads: Vec::new(),
         }

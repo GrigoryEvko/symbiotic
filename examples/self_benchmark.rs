@@ -124,7 +124,7 @@ fn main() {
                 std::hint::black_box(zc.read());
             });
             println!(
-                "  Raw mmap read:         {:>8} ns           [128 bytes, 2 cache lines]",
+                "  Raw mmap read:         {:>8} ns           [768 bytes, 12 cache lines]",
                 raw_ns
             );
 

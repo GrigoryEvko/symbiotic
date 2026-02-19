@@ -18,6 +18,36 @@ pub struct MemorySense {
     pub total_virtual_bytes: u64,
     /// Number of distinct mappings
     pub num_mappings: usize,
+    /// Minor page faults (demand paging, no disk I/O)
+    pub page_faults_minor: u64,
+    /// Major page faults (required disk I/O)
+    pub page_faults_major: u64,
+    /// Number of brk() calls (heap growth)
+    pub brk_calls: u64,
+    /// RSS: anonymous pages (bytes, from rss_stat tracepoint)
+    pub rss_anon_bytes: u64,
+    /// RSS: file-backed pages (bytes)
+    pub rss_file_bytes: u64,
+    /// Swap entries count
+    pub rss_swap_entries: u64,
+    /// RSS: shared memory pages (bytes)
+    pub rss_shmem_bytes: u64,
+    /// Direct reclaim invocations (thread stalled doing kernel GC)
+    pub direct_reclaim_count: u64,
+    /// Total time in direct reclaim (nanoseconds)
+    pub direct_reclaim_ns: u64,
+    /// Anonymous pages swapped out (system-wide pressure indicator)
+    pub swap_out_pages: u64,
+    /// Successful THP (transparent huge page) collapses
+    pub thp_collapse_ok: u64,
+    /// Failed THP collapse attempts
+    pub thp_collapse_fail: u64,
+    /// NUMA migration pages (misplaced pages moved)
+    pub numa_migrate_pages: u64,
+    /// Synchronous compaction stalls (fragmentation)
+    pub compaction_stalls: u64,
+    /// External fragmentation events (ownership changes)
+    pub extfrag_events: u64,
 }
 
 /// A single memory mapping from /proc/self/maps.
@@ -102,6 +132,21 @@ impl MemorySense {
             by_category: Vec::new(),
             total_virtual_bytes: 0,
             num_mappings: c.mmap_count.saturating_sub(c.munmap_count) as usize,
+            page_faults_minor: c.page_faults_minor,
+            page_faults_major: c.page_faults_major,
+            brk_calls: c.brk_calls,
+            rss_anon_bytes: c.rss_anon_bytes,
+            rss_file_bytes: c.rss_file_bytes,
+            rss_swap_entries: c.rss_swap_entries,
+            rss_shmem_bytes: c.rss_shmem_bytes,
+            direct_reclaim_count: c.direct_reclaim_count,
+            direct_reclaim_ns: c.direct_reclaim_ns,
+            swap_out_pages: c.swap_out_pages,
+            thp_collapse_ok: c.thp_collapse_ok,
+            thp_collapse_fail: c.thp_collapse_fail,
+            numa_migrate_pages: c.numa_migrate_pages,
+            compaction_stalls: c.compaction_stalls,
+            extfrag_events: c.extfrag_events,
         }
     }
 
@@ -119,6 +164,21 @@ impl MemorySense {
             by_category,
             total_virtual_bytes: total_virtual,
             num_mappings,
+            page_faults_minor: 0,
+            page_faults_major: 0,
+            brk_calls: 0,
+            rss_anon_bytes: 0,
+            rss_file_bytes: 0,
+            rss_swap_entries: 0,
+            rss_shmem_bytes: 0,
+            direct_reclaim_count: 0,
+            direct_reclaim_ns: 0,
+            swap_out_pages: 0,
+            thp_collapse_ok: 0,
+            thp_collapse_fail: 0,
+            numa_migrate_pages: 0,
+            compaction_stalls: 0,
+            extfrag_events: 0,
         }
     }
 

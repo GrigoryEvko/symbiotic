@@ -118,6 +118,26 @@ pub struct NetSummary {
     pub unix_count: usize,
     pub total_tx_queued: u64,
     pub total_rx_queued: u64,
+    /// Total bytes sent (from BPF sendto/sendmsg tracking)
+    pub tx_bytes: u64,
+    /// Total bytes received (from BPF recvfrom/recvmsg tracking)
+    pub rx_bytes: u64,
+    /// TCP retransmit count (connection quality indicator)
+    pub tcp_retransmit_count: u64,
+    /// TCP RST packets sent (system-wide)
+    pub tcp_rst_sent: u64,
+    /// Socket error reports
+    pub tcp_error_count: u64,
+    /// Packet drops (system-wide, kfree_skb)
+    pub skb_drop_count: u64,
+    /// Minimum smoothed RTT (microseconds)
+    pub tcp_min_srtt_us: u64,
+    /// Maximum smoothed RTT (microseconds)
+    pub tcp_max_srtt_us: u64,
+    /// Last observed congestion window size
+    pub tcp_last_cwnd: u64,
+    /// TCP congestion loss events
+    pub tcp_cong_loss: u64,
 }
 
 impl NetworkSense {
@@ -134,6 +154,16 @@ impl NetworkSense {
                 unix_count: c.unix_active as usize,
                 total_tx_queued: 0,
                 total_rx_queued: 0,
+                tx_bytes: c.net_tx_bytes,
+                rx_bytes: c.net_rx_bytes,
+                tcp_retransmit_count: c.tcp_retransmit_count,
+                tcp_rst_sent: c.tcp_rst_sent,
+                tcp_error_count: c.tcp_error_count,
+                skb_drop_count: c.skb_drop_count,
+                tcp_min_srtt_us: c.tcp_min_srtt_us,
+                tcp_max_srtt_us: c.tcp_max_srtt_us,
+                tcp_last_cwnd: c.tcp_last_cwnd,
+                tcp_cong_loss: c.tcp_cong_loss,
             },
             tcp_connections: Vec::new(),
             udp_sockets: Vec::new(),

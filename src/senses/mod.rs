@@ -2,13 +2,13 @@
 //!
 //! # Two capture paths
 //!
-//! **Zero-copy (eBPF, <50ns)**: When the `ebpf` feature is enabled and BPF
+//! **Zero-copy (eBPF, <100ns)**: When the `ebpf` feature is enabled and BPF
 //! loads successfully, `capture()` reads a mmap'd shared-memory array.
-//! 16 counters × 8 bytes = 128 bytes = 2 cache lines. With CCD-local
-//! L3 hits on Zen 3, this takes ~30ns for the entire sensory snapshot.
+//! 96 counters × 8 bytes = 768 bytes = 12 cache lines. With CCD-local
+//! L3 hits on Zen 3, this takes ~60ns for the entire sensory snapshot.
 //!
 //! **Fallback (/proc reads)**: Without eBPF, senses are read from procfs.
-//! Still fast (~100-500μs) but orders of magnitude slower than zero-copy.
+//! Still fast (~100-500us) but orders of magnitude slower than zero-copy.
 //!
 //! Identity is always cached via `OnceLock` — 0ns after first call.
 
@@ -17,6 +17,7 @@ pub mod memory;
 pub mod files;
 pub mod network;
 pub mod scheduler;
+pub mod health;
 #[cfg(feature = "ebpf")]
 pub mod zero_copy;
 
@@ -68,6 +69,8 @@ pub struct SensorySnapshot {
     pub network: network::NetworkSense,
     /// How is the kernel scheduling me? (context switches, wait time, per-thread)
     pub scheduler: scheduler::SchedulerSense,
+    /// Is the organism healthy? (signals, OOM, thermal, MCE)
+    pub health: health::HealthSense,
 }
 
 impl SensorySnapshot {
@@ -85,6 +88,7 @@ impl SensorySnapshot {
                 files: files::FileSense::from_counters(&c),
                 memory: memory::MemorySense::from_counters(&c),
                 scheduler: scheduler::SchedulerSense::from_counters(&c),
+                health: health::HealthSense::from_counters(&c),
             };
         }
 
@@ -96,6 +100,7 @@ impl SensorySnapshot {
             files: files::FileSense::capture(),
             network: network::NetworkSense::capture(),
             scheduler: scheduler::SchedulerSense::capture(),
+            health: health::HealthSense::capture(),
         }
     }
 }
