@@ -55,7 +55,7 @@ impl CounterSnapshot {
 // ─── Accumulated metrics for one region ──────────────────────────────────────
 
 /// Hardware counter totals accumulated across all invocations of a region.
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct RegionCounters {
     pub wall_time_ns: u64,
     pub cycles: u64,
@@ -105,7 +105,7 @@ impl RegionCounters {
 /// Each unique (name, position-in-tree) gets one node. Repeated calls
 /// to the same region at the same tree position accumulate into the
 /// same node (call_count increments).
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RegionNode {
     pub name: String,
     pub counters: RegionCounters,

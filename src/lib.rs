@@ -32,8 +32,11 @@ pub mod tui;
 #[cfg(feature = "profiling")]
 pub mod regions;
 
-// Export formats (JSON, Chrome Trace)
+// Export formats (JSON, Chrome Trace, Flamegraph, HTML)
 pub mod export;
+
+// Differential profiling (compare two runs)
+pub mod diff;
 
 // Allocation tracking (can be used independently or with region profiling)
 #[cfg(feature = "alloc-track")]

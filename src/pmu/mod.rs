@@ -11,6 +11,7 @@ pub mod pipeline;
 pub mod bandwidth;
 pub mod simd;
 pub mod aggressive_config;
+pub mod energy;
 
 #[cfg(target_arch = "aarch64")]
 pub mod arm_events;

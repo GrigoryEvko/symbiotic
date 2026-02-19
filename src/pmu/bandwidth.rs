@@ -1,355 +1,292 @@
-//! Memory bandwidth monitoring using uncore PMU and other techniques
+//! Memory bandwidth monitoring via hardware PMU counters.
 //!
-//! Tracks memory bandwidth to identify bottlenecks:
-//! - Read/Write bandwidth in GB/s
-//! - NUMA local vs remote access
-//! - Memory controller saturation
-//! - Correlation with workload phases
+//! Tries in order:
+//! 1. AMD Data Fabric PMU (`amd_df`) — UMC read/write events, 64 bytes per request
+//! 2. Intel uncore IMC PMU (`uncore_imc_*`) — CAS_COUNT.RD / CAS_COUNT.WR
+//! 3. `/proc/vmstat` fallback (pgpgin/pgpgout) — always available but measures
+//!    page I/O, not raw memory bandwidth
+//!
+//! Feature-gated behind `pmu`.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::thread;
-use std::time::{Duration, Instant};
-use parking_lot::Mutex;
+#[cfg(feature = "pmu")]
+use perf_event::events::Dynamic;
+#[cfg(feature = "pmu")]
+use perf_event::Builder;
 
-/// Memory bandwidth collector using multiple data sources
+use crate::collectors::Collector;
+use crate::metrics::{CollectorData, BandwidthMetrics};
+
+#[cfg(feature = "pmu")]
+use std::time::Instant;
+
+/// Memory bandwidth collector implementing the standard `Collector` trait.
+///
+/// Reads counters on-demand (no background thread) — ~200ns per read.
 pub struct BandwidthCollector {
-    /// Uncore PMU counters (Intel)
-    uncore_counters: Option<UncoreCounters>,
+    #[cfg(feature = "pmu")]
+    source: BandwidthSource,
+    #[cfg(not(feature = "pmu"))]
+    vmstat: VmstatReader,
+}
 
-    /// /proc/vmstat based fallback
-    vmstat_reader: VmstatReader,
-
-    /// Real-time samples
-    samples: Arc<Mutex<Vec<BandwidthSample>>>,
-
-    /// Background sampling thread handle
-    sampler_thread: Option<thread::JoinHandle<()>>,
-
-    /// Stop flag for background thread
-    stop_flag: Arc<AtomicBool>,
+#[cfg(feature = "pmu")]
+enum BandwidthSource {
+    /// AMD Data Fabric UMC (Unified Memory Controller) events
+    AmdDf {
+        read_counter: perf_event::Counter,
+        write_counter: perf_event::Counter,
+        last_read_val: u64,
+        last_write_val: u64,
+        last_time: Instant,
+    },
+    /// Intel uncore IMC CAS_COUNT events
+    IntelImc {
+        read_counter: perf_event::Counter,
+        write_counter: perf_event::Counter,
+        last_read_val: u64,
+        last_write_val: u64,
+        last_time: Instant,
+    },
+    /// /proc/vmstat fallback (page I/O based estimation)
+    Vmstat(VmstatReader),
 }
 
 impl BandwidthCollector {
     pub fn new() -> Result<Self, String> {
-        // Try to initialize uncore PMU first (best accuracy)
-        let uncore_counters = UncoreCounters::try_new().ok();
+        #[cfg(not(feature = "pmu"))]
+        {
+            Ok(Self { vmstat: VmstatReader::new() })
+        }
 
-        // Fallback to vmstat (always available but less accurate)
-        let vmstat_reader = VmstatReader::new()?;
+        #[cfg(feature = "pmu")]
+        {
+            // Try AMD Data Fabric first
+            if let Ok(source) = Self::try_amd_df() {
+                return Ok(Self { source });
+            }
 
-        Ok(Self {
-            uncore_counters,
-            vmstat_reader,
-            samples: Arc::new(Mutex::new(Vec::with_capacity(10000))),
-            sampler_thread: None,
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            // Try Intel uncore IMC
+            if let Ok(source) = Self::try_intel_imc() {
+                return Ok(Self { source });
+            }
+
+            // Fall back to /proc/vmstat
+            Ok(Self { source: BandwidthSource::Vmstat(VmstatReader::new()) })
+        }
+    }
+
+    #[cfg(feature = "pmu")]
+    fn try_amd_df() -> Result<BandwidthSource, String> {
+        // UMC read: event=0x07, umask=0x38
+        let mut read_db = Dynamic::builder("amd_df")
+            .map_err(|e| format!("amd_df PMU: {}", e))?;
+        read_db.field("event", 0x07).map_err(|e| format!("amd_df read event field: {}", e))?;
+        read_db.field("umask", 0x38).map_err(|e| format!("amd_df read umask field: {}", e))?;
+        let read_event = read_db.build().map_err(|e| format!("amd_df read build: {}", e))?;
+
+        let mut read_counter = Builder::new(read_event)
+            .build()
+            .map_err(|e| format!("amd_df read counter: {}", e))?;
+
+        // UMC write: event=0x07, umask=0x3f
+        let mut write_db = Dynamic::builder("amd_df")
+            .map_err(|e| format!("amd_df PMU: {}", e))?;
+        write_db.field("event", 0x07).map_err(|e| format!("amd_df write event field: {}", e))?;
+        write_db.field("umask", 0x3f).map_err(|e| format!("amd_df write umask field: {}", e))?;
+        let write_event = write_db.build().map_err(|e| format!("amd_df write build: {}", e))?;
+
+        let mut write_counter = Builder::new(write_event)
+            .build()
+            .map_err(|e| format!("amd_df write counter: {}", e))?;
+
+        read_counter.enable().map_err(|e| format!("amd_df read enable: {}", e))?;
+        write_counter.enable().map_err(|e| format!("amd_df write enable: {}", e))?;
+
+        let r0 = read_counter.read().unwrap_or(0);
+        let w0 = write_counter.read().unwrap_or(0);
+
+        Ok(BandwidthSource::AmdDf {
+            read_counter,
+            write_counter,
+            last_read_val: r0,
+            last_write_val: w0,
+            last_time: Instant::now(),
         })
     }
 
-    /// Start 1ms bandwidth sampling (aggressive!)
-    pub fn start_aggressive_sampling(&mut self) -> Result<(), String> {
-        let samples = Arc::clone(&self.samples);
-        let stop_flag = Arc::clone(&self.stop_flag);
-        let mut uncore = self.uncore_counters.clone();
-        let mut vmstat = self.vmstat_reader.clone();
+    #[cfg(feature = "pmu")]
+    fn try_intel_imc() -> Result<BandwidthSource, String> {
+        // Intel uncore IMC: use named events if available, else raw fields
+        // CAS_COUNT.RD: event=0x04, umask=0x03
+        let mut read_db = Dynamic::builder("uncore_imc_0")
+            .map_err(|e| format!("uncore_imc_0 PMU: {}", e))?;
+        // Try named event first, fall back to raw field setting
+        if read_db.event("cas_count_read").is_err() {
+            read_db.field("event", 0x04).map_err(|e| format!("IMC read event: {}", e))?;
+            read_db.field("umask", 0x03).map_err(|e| format!("IMC read umask: {}", e))?;
+        }
+        let read_event = read_db.build().map_err(|e| format!("IMC read build: {}", e))?;
 
-        // Spawn high-frequency sampling thread
-        let handle = thread::Builder::new()
-            .name("bandwidth-sampler".to_string())
-            .spawn(move || {
-                // Pin to isolated CPU if available for consistent timing
-                if let Ok(isolated_cpus) = get_isolated_cpus() {
-                    if let Some(cpu) = isolated_cpus.first() {
-                        set_thread_affinity(*cpu);
-                    }
+        // CAS_COUNT.WR: event=0x04, umask=0x0c
+        let mut write_db = Dynamic::builder("uncore_imc_0")
+            .map_err(|e| format!("uncore_imc_0 PMU: {}", e))?;
+        if write_db.event("cas_count_write").is_err() {
+            write_db.field("event", 0x04).map_err(|e| format!("IMC write event: {}", e))?;
+            write_db.field("umask", 0x0c).map_err(|e| format!("IMC write umask: {}", e))?;
+        }
+        let write_event = write_db.build().map_err(|e| format!("IMC write build: {}", e))?;
+
+        let mut read_counter = Builder::new(read_event)
+            .build()
+            .map_err(|e| format!("IMC read counter: {}", e))?;
+        let mut write_counter = Builder::new(write_event)
+            .build()
+            .map_err(|e| format!("IMC write counter: {}", e))?;
+
+        read_counter.enable().map_err(|e| format!("IMC read enable: {}", e))?;
+        write_counter.enable().map_err(|e| format!("IMC write enable: {}", e))?;
+
+        let r0 = read_counter.read().unwrap_or(0);
+        let w0 = write_counter.read().unwrap_or(0);
+
+        Ok(BandwidthSource::IntelImc {
+            read_counter,
+            write_counter,
+            last_read_val: r0,
+            last_write_val: w0,
+            last_time: Instant::now(),
+        })
+    }
+
+    #[cfg(feature = "pmu")]
+    fn collect_metrics(&mut self) -> BandwidthMetrics {
+        match &mut self.source {
+            BandwidthSource::AmdDf { read_counter, write_counter, last_read_val, last_write_val, last_time } |
+            BandwidthSource::IntelImc { read_counter, write_counter, last_read_val, last_write_val, last_time } => {
+                let now = Instant::now();
+                let dt = now.duration_since(*last_time).as_secs_f64();
+
+                let r = read_counter.read().unwrap_or(0);
+                let w = write_counter.read().unwrap_or(0);
+
+                let dr = r.wrapping_sub(*last_read_val);
+                let dw = w.wrapping_sub(*last_write_val);
+
+                *last_read_val = r;
+                *last_write_val = w;
+                *last_time = now;
+
+                // Each request = 64 bytes (cache line)
+                let read_bytes = dr as f64 * 64.0;
+                let write_bytes = dw as f64 * 64.0;
+
+                let read_gb_s = if dt > 0.001 { read_bytes / (dt * 1e9) } else { 0.0 };
+                let write_gb_s = if dt > 0.001 { write_bytes / (dt * 1e9) } else { 0.0 };
+
+                BandwidthMetrics {
+                    read_gb_per_sec: read_gb_s,
+                    write_gb_per_sec: write_gb_s,
+                    copy_gb_per_sec: 0.0,
+                    peak_bandwidth_gb_per_sec: read_gb_s + write_gb_s,
+                    numa_local_percent: 100.0,
+                    numa_remote_mb_per_sec: 0.0,
                 }
-
-                let mut last_sample = Instant::now();
-
-                while !stop_flag.load(Ordering::Relaxed) {
-                    let now = Instant::now();
-
-                    // Sample bandwidth from best available source
-                    let bandwidth = if let Some(ref mut unc) = uncore {
-                        unc.sample_bandwidth()
-                    } else {
-                        vmstat.sample_bandwidth()
-                    };
-
-                    // Store sample
-                    samples.lock().push(BandwidthSample {
-                        timestamp: now,
-                        read_gb_s: bandwidth.read_gb_s,
-                        write_gb_s: bandwidth.write_gb_s,
-                        numa_local_gb_s: bandwidth.numa_local_gb_s,
-                        numa_remote_gb_s: bandwidth.numa_remote_gb_s,
-                    });
-
-                    // Sleep precisely for 1ms
-                    let target = last_sample + Duration::from_millis(1);
-                    while Instant::now() < target {
-                        std::hint::spin_loop();
-                    }
-                    last_sample = target;
-                }
-            })
-            .map_err(|e| e.to_string())?;
-
-        self.sampler_thread = Some(handle);
-        Ok(())
-    }
-
-    /// Get current bandwidth snapshot
-    pub fn get_current(&self) -> BandwidthMetrics {
-        let samples = self.samples.lock();
-
-        if samples.is_empty() {
-            return BandwidthMetrics::default();
+            }
+            BandwidthSource::Vmstat(reader) => reader.sample(),
         }
-
-        // Calculate averages over last 100ms
-        let cutoff = Instant::now() - Duration::from_millis(100);
-        let recent: Vec<_> = samples.iter()
-            .filter(|s| s.timestamp > cutoff)
-            .collect();
-
-        if recent.is_empty() {
-            return BandwidthMetrics::default();
-        }
-
-        // Calculate statistics
-        let avg_read = recent.iter().map(|s| s.read_gb_s).sum::<f64>() / recent.len() as f64;
-        let avg_write = recent.iter().map(|s| s.write_gb_s).sum::<f64>() / recent.len() as f64;
-        let max_read = recent.iter().map(|s| s.read_gb_s).fold(0.0, f64::max);
-        let max_write = recent.iter().map(|s| s.write_gb_s).fold(0.0, f64::max);
-
-        // NUMA statistics
-        let total_numa = recent.iter().map(|s| s.numa_local_gb_s + s.numa_remote_gb_s).sum::<f64>();
-        let remote_numa = recent.iter().map(|s| s.numa_remote_gb_s).sum::<f64>();
-        let numa_remote_percent = if total_numa > 0.0 {
-            (remote_numa / total_numa) * 100.0
-        } else {
-            0.0
-        };
-
-        BandwidthMetrics {
-            read_gb_s: avg_read,
-            write_gb_s: avg_write,
-            total_gb_s: avg_read + avg_write,
-
-            peak_read_gb_s: max_read,
-            peak_write_gb_s: max_write,
-
-            // Theoretical max requires DMI/SMBIOS data — report 0 when unknown
-            theoretical_max_gb_s: 0.0,
-            saturation_percent: 0.0,
-
-            numa_local_gb_s: recent.iter().map(|s| s.numa_local_gb_s).sum::<f64>() / recent.len() as f64,
-            numa_remote_gb_s: recent.iter().map(|s| s.numa_remote_gb_s).sum::<f64>() / recent.len() as f64,
-            numa_remote_percent,
-
-            samples_collected: recent.len(),
-        }
-    }
-
-    /// Get time-series data for visualization
-    pub fn get_timeseries(&self, duration: Duration) -> Vec<BandwidthSample> {
-        let samples = self.samples.lock();
-        let cutoff = Instant::now() - duration;
-
-        samples.iter()
-            .filter(|s| s.timestamp > cutoff)
-            .cloned()
-            .collect()
-    }
-
-    /// Detect bandwidth patterns
-    pub fn analyze_patterns(&self) -> BandwidthPattern {
-        let samples = self.samples.lock();
-
-        if samples.len() < 1000 {  // Need at least 1 second of data
-            return BandwidthPattern::Unknown;
-        }
-
-        // Analyze last 1000 samples (1 second at 1ms sampling)
-        let recent: Vec<_> = samples.iter().rev().take(1000).collect();
-
-        // Calculate variance to detect patterns
-        let mean_read = recent.iter().map(|s| s.read_gb_s).sum::<f64>() / 1000.0;
-        let variance = recent.iter()
-            .map(|s| (s.read_gb_s - mean_read).powi(2))
-            .sum::<f64>() / 1000.0;
-
-        let cv = (variance.sqrt() / mean_read) * 100.0; // Coefficient of variation
-
-        // Detect streaming pattern (consistent high bandwidth)
-        if mean_read > 100.0 && cv < 10.0 {
-            return BandwidthPattern::Streaming;
-        }
-
-        // Detect burst pattern (alternating high/low)
-        if cv > 50.0 {
-            return BandwidthPattern::Bursty;
-        }
-
-        // Check for saturation
-        if self.get_current().saturation_percent > 90.0 {
-            return BandwidthPattern::Saturated;
-        }
-
-        BandwidthPattern::Normal
     }
 }
 
-/// Intel uncore PMU counters for memory bandwidth
-#[derive(Clone)]
-struct UncoreCounters {
-    // TODO: Implement actual uncore PMU access
-    // This requires:
-    // - Finding IMC (Integrated Memory Controller) devices
-    // - Opening perf events for UNC_M_CAS_COUNT.RD and .WR
-    // - Reading from multiple memory controllers
-}
+impl Collector for BandwidthCollector {
+    fn collect(&mut self) -> Result<CollectorData, String> {
+        #[cfg(feature = "pmu")]
+        {
+            let metrics = self.collect_metrics();
+            return Ok(CollectorData::Bandwidth(metrics));
+        }
 
-impl UncoreCounters {
-    fn try_new() -> Result<Self, String> {
-        // TODO: Initialize uncore PMU events
-        // Example Intel events:
-        // - UNC_M_CAS_COUNT.RD (0x0304) - Memory reads
-        // - UNC_M_CAS_COUNT.WR (0x0c04) - Memory writes
-        // - UNC_M_PMM_BANDWIDTH.TOTAL - Optane DC bandwidth
-
-        Err("Uncore PMU not yet implemented".to_string())
+        #[cfg(not(feature = "pmu"))]
+        {
+            let metrics = self.vmstat.sample();
+            Ok(CollectorData::Bandwidth(metrics))
+        }
     }
 
-    fn sample_bandwidth(&mut self) -> Bandwidth {
-        // TODO: Read uncore counters
-        // Each CAS event = 64 bytes (cache line)
+    fn name(&self) -> &'static str {
+        "bandwidth"
+    }
 
-        Bandwidth::default()
+    fn reset(&mut self) {
+        // Counter deltas reset naturally on next read
     }
 }
 
-/// /proc/vmstat based bandwidth estimation (fallback)
-#[derive(Clone)]
+/// /proc/vmstat based bandwidth estimation (always-available fallback).
+///
+/// Reads pgpgin/pgpgout (page-in/page-out counts in kilobytes) and
+/// estimates memory throughput. Less accurate than PMU counters since it
+/// measures disk-backed page I/O rather than raw memory bandwidth.
 struct VmstatReader {
     last_pgpgin: u64,
     last_pgpgout: u64,
-    last_sample_time: Instant,
+    #[cfg(feature = "pmu")]
+    last_time: Instant,
+    #[cfg(not(feature = "pmu"))]
+    last_time: std::time::Instant,
 }
 
 impl VmstatReader {
-    fn new() -> Result<Self, String> {
-        Ok(Self {
+    fn new() -> Self {
+        Self {
             last_pgpgin: 0,
             last_pgpgout: 0,
-            last_sample_time: Instant::now(),
-        })
+            last_time: std::time::Instant::now(),
+        }
     }
 
-    fn sample_bandwidth(&mut self) -> Bandwidth {
-        // Read /proc/vmstat for page in/out statistics
+    fn sample(&mut self) -> BandwidthMetrics {
         let vmstat = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
 
-        let mut pgpgin = 0;
-        let mut pgpgout = 0;
+        let mut pgpgin = 0u64;
+        let mut pgpgout = 0u64;
 
         for line in vmstat.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() == 2 {
-                match parts[0] {
-                    "pgpgin" => pgpgin = parts[1].parse().unwrap_or(0),
-                    "pgpgout" => pgpgout = parts[1].parse().unwrap_or(0),
+            let mut parts = line.split_whitespace();
+            if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
+                match key {
+                    "pgpgin" => pgpgin = val.parse().unwrap_or(0),
+                    "pgpgout" => pgpgout = val.parse().unwrap_or(0),
                     _ => {}
                 }
             }
         }
 
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_sample_time).as_secs_f64();
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.last_time).as_secs_f64();
 
-        // Calculate bandwidth (pages are typically 4KB)
-        let read_gb_s = if dt > 0.0 {
-            ((pgpgin - self.last_pgpgin) as f64 * 4096.0) / (dt * 1e9)
+        // pgpgin/pgpgout are in kilobytes
+        let read_gb_s = if dt > 0.001 {
+            ((pgpgin.saturating_sub(self.last_pgpgin)) as f64 * 1024.0) / (dt * 1e9)
         } else {
             0.0
         };
-
-        let write_gb_s = if dt > 0.0 {
-            ((pgpgout - self.last_pgpgout) as f64 * 4096.0) / (dt * 1e9)
+        let write_gb_s = if dt > 0.001 {
+            ((pgpgout.saturating_sub(self.last_pgpgout)) as f64 * 1024.0) / (dt * 1e9)
         } else {
             0.0
         };
 
         self.last_pgpgin = pgpgin;
         self.last_pgpgout = pgpgout;
-        self.last_sample_time = now;
+        self.last_time = now;
 
-        Bandwidth {
-            read_gb_s,
-            write_gb_s,
-            numa_local_gb_s: read_gb_s + write_gb_s, // Can't distinguish NUMA from vmstat
-            numa_remote_gb_s: 0.0,
+        BandwidthMetrics {
+            read_gb_per_sec: read_gb_s,
+            write_gb_per_sec: write_gb_s,
+            copy_gb_per_sec: 0.0,
+            peak_bandwidth_gb_per_sec: read_gb_s + write_gb_s,
+            numa_local_percent: 100.0,
+            numa_remote_mb_per_sec: 0.0,
         }
     }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Bandwidth {
-    pub read_gb_s: f64,
-    pub write_gb_s: f64,
-    pub numa_local_gb_s: f64,
-    pub numa_remote_gb_s: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct BandwidthSample {
-    pub timestamp: Instant,
-    pub read_gb_s: f64,
-    pub write_gb_s: f64,
-    pub numa_local_gb_s: f64,
-    pub numa_remote_gb_s: f64,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct BandwidthMetrics {
-    pub read_gb_s: f64,
-    pub write_gb_s: f64,
-    pub total_gb_s: f64,
-
-    pub peak_read_gb_s: f64,
-    pub peak_write_gb_s: f64,
-
-    pub theoretical_max_gb_s: f64,
-    pub saturation_percent: f64,
-
-    pub numa_local_gb_s: f64,
-    pub numa_remote_gb_s: f64,
-    pub numa_remote_percent: f64,
-
-    pub samples_collected: usize,
-}
-
-#[derive(Debug, Clone)]
-pub enum BandwidthPattern {
-    Unknown,
-    Normal,
-    Streaming,     // Consistent high bandwidth
-    Bursty,        // Alternating high/low
-    Saturated,     // At memory controller limit
-}
-
-// Helper functions
-use std::sync::atomic::AtomicBool;
-
-fn get_isolated_cpus() -> Result<Vec<usize>, String> {
-    // Parse /sys/devices/system/cpu/isolated
-    // These CPUs have minimal OS interference
-    Ok(vec![])  // Placeholder
-}
-
-fn set_thread_affinity(_cpu: usize) {
-    // Use libc::sched_setaffinity to pin thread
-    // This ensures consistent sampling timing
 }

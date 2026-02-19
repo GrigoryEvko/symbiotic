@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{TITLE}}</title>
+<style>
+{{STYLE_CSS}}
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>deep-inspector Performance Report</h1>
+    <p class="subtitle">{{TITLE}}</p>
+  </header>
+
+  <section class="summary" id="summary">
+    <h2>Summary</h2>
+    <div class="metrics-grid">{{SUMMARY_HTML}}</div>
+  </section>
+
+  <section class="regions" id="regions">
+    <h2>Region Tree</h2>
+    <div class="region-tree">{{REGIONS_HTML}}</div>
+  </section>
+
+  <section class="flamegraph" id="flamegraph">
+    <h2>Flamegraph</h2>
+    <div class="flamegraph-container">{{FLAMEGRAPH_SVG}}</div>
+  </section>
+
+  <section class="insights" id="insights">
+    <h2>Insights</h2>
+    <div class="insights-list">{{INSIGHTS_HTML}}</div>
+  </section>
+
+  <section class="cache" id="cache">
+    <h2>Cache Hierarchy</h2>
+    <div class="cache-charts">{{CACHE_HTML}}</div>
+  </section>
+</div>
+
+<script>
+{{SCRIPT_JS}}
+</script>
+</body>
+</html>

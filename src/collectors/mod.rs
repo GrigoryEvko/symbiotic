@@ -101,6 +101,16 @@ impl CollectorManager {
                     Ok(offcpu) => pmu.push(Box::new(offcpu)),
                     Err(e) => eprintln!("[deep-inspector] Off-CPU: {}", e),
                 }
+
+                match crate::pmu::energy::EnergyCollector::new() {
+                    Ok(energy) => pmu.push(Box::new(energy)),
+                    Err(e) => eprintln!("[deep-inspector] Energy RAPL: {}", e),
+                }
+
+                match crate::pmu::bandwidth::BandwidthCollector::new() {
+                    Ok(bw) => pmu.push(Box::new(bw)),
+                    Err(e) => eprintln!("[deep-inspector] Bandwidth: {}", e),
+                }
             }
             pmu
         };
@@ -226,6 +236,8 @@ impl CollectorManager {
             simd_metrics: None,
             hot_functions: None,
             offcpu_metrics: None,
+            energy_metrics: None,
+            bandwidth_metrics: None,
         };
 
         fn populate(snapshot: &mut BenchSnapshot, data: &HashMap<String, CollectorData>) {
@@ -242,6 +254,8 @@ impl CollectorManager {
                         snapshot.hot_functions = Some(fns.clone());
                     }
                     CollectorData::OffCpu(m) => snapshot.offcpu_metrics = Some(m.clone()),
+                    CollectorData::Energy(m) => snapshot.energy_metrics = Some(m.clone()),
+                    CollectorData::Bandwidth(m) => snapshot.bandwidth_metrics = Some(m.clone()),
                     _ => {}
                 }
             }
@@ -263,6 +277,8 @@ impl CollectorManager {
                     CollectorData::Pipeline(m) => snapshot.pipeline_metrics = Some(m),
                     CollectorData::Cache(m) => snapshot.cache_metrics = Some(m),
                     CollectorData::Simd(m) => snapshot.simd_metrics = Some(m),
+                    CollectorData::Energy(m) => snapshot.energy_metrics = Some(m),
+                    CollectorData::Bandwidth(m) => snapshot.bandwidth_metrics = Some(m),
                     _ => {}
                 }
             }

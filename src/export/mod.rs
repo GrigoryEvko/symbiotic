@@ -6,3 +6,8 @@
 
 pub mod json;
 pub mod chrome_trace;
+#[cfg(feature = "profiling")]
+pub mod flamegraph;
+#[cfg(feature = "html-report")]
+pub mod html;
+pub mod svg_charts;

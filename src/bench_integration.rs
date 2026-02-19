@@ -22,7 +22,7 @@ use crate::analysis::contention::ContentionAnalyzer;
 use crate::analysis::BottleneckType;
 
 /// Simplified snapshot for benchmark profiling
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct BenchSnapshot {
     pub cpu_metrics: Option<CpuMetrics>,
     pub memory_metrics: Option<MemoryMetrics>,
@@ -33,6 +33,10 @@ pub struct BenchSnapshot {
     pub simd_metrics: Option<SimdMetrics>,
     pub hot_functions: Option<Vec<crate::metrics::HotFunction>>,
     pub offcpu_metrics: Option<crate::collectors::offcpu::OffCpuMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_metrics: Option<crate::pmu::energy::EnergyMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_metrics: Option<crate::metrics::BandwidthMetrics>,
 }
 
 /// Wrapper for gradient progress bar from display module
@@ -417,6 +421,47 @@ impl BenchProfiler {
             }
         }
 
+        // ENERGY Section (from RAPL)
+        if let Some(energy) = snapshot.energy_metrics.as_ref() {
+            println!("├{}┤", "─".repeat(width).bright_cyan());
+            let energy_header = format!("{}", "ENERGY (RAPL)".bright_yellow().bold());
+            println!("│ {:<width$} │", energy_header, width = width - 2);
+
+            println!("│  Package: {:.1} W   DRAM: {:.1} W   Cumulative: {:.3} J {:<30} │",
+                energy.package_watts,
+                energy.dram_watts,
+                energy.cumulative_package_joules,
+                ""
+            );
+            if energy.energy_per_instruction_nj > 0.0 {
+                let eff = if energy.energy_per_instruction_nj < 10.0 {
+                    "✓ EFFICIENT".bright_green()
+                } else if energy.energy_per_instruction_nj < 30.0 {
+                    "⚠ MODERATE".bright_yellow()
+                } else {
+                    "✗ HIGH".bright_red()
+                };
+                println!("│  Energy/instruction: {:.1} nJ {} {:<46} │",
+                    energy.energy_per_instruction_nj, eff, "");
+            }
+        }
+
+        // MEMORY BANDWIDTH Section
+        if let Some(bw) = snapshot.bandwidth_metrics.as_ref() {
+            let total_bw = bw.read_gb_per_sec + bw.write_gb_per_sec;
+            if total_bw > 0.0 {
+                println!("├{}┤", "─".repeat(width).bright_cyan());
+                let bw_header = format!("{}", "MEMORY BANDWIDTH".bright_yellow().bold());
+                println!("│ {:<width$} │", bw_header, width = width - 2);
+                println!("│  Read: {:.1} GB/s   Write: {:.1} GB/s   Total: {:.1} GB/s {:<30} │",
+                    bw.read_gb_per_sec,
+                    bw.write_gb_per_sec,
+                    total_bw,
+                    ""
+                );
+            }
+        }
+
         // ANALYSIS Section — real TMA bottleneck analysis
         println!("├{}┤", "─".repeat(width).bright_cyan());
         let analysis_header = format!("{}", "ANALYSIS (TMA + heuristics)".bright_yellow().bold());
@@ -535,6 +580,31 @@ impl BenchProfiler {
             }
         }
 
+        // INSIGHTS Section — rule-based optimization hints
+        {
+            let engine = crate::analysis::insights::InsightEngine::new();
+            let insights = engine.analyze_global(&snapshot);
+            if !insights.is_empty() {
+                println!("├{}┤", "─".repeat(width).bright_cyan());
+                let insight_header = format!("{}", "INSIGHTS".bright_yellow().bold());
+                println!("│ {:<width$} │", insight_header, width = width - 2);
+
+                for insight in insights.iter().take(8) {
+                    let icon = match insight.severity {
+                        crate::analysis::Severity::Critical => "✗".bright_red(),
+                        crate::analysis::Severity::Warning => "⚠".bright_yellow(),
+                        crate::analysis::Severity::Info => "ℹ".bright_cyan(),
+                    };
+                    let msg = &insight.message;
+                    let pad = width.saturating_sub(msg.len() + 5);
+                    println!("│  {} {}{:>pad$} │", icon, msg, "", pad = pad);
+                    let sug = format!("  → {}", insight.suggestion);
+                    let sug_pad = width.saturating_sub(sug.len() + 4);
+                    println!("│  {}{:>sug_pad$} │", sug.bright_black(), "", sug_pad = sug_pad);
+                }
+            }
+        }
+
         // Region profiling results (if any regions were instrumented)
         #[cfg(feature = "profiling")]
         {
@@ -563,6 +633,77 @@ impl BenchProfiler {
     #[cfg(feature = "profiling")]
     pub fn export_chrome_trace(&self, path: &std::path::Path) -> Result<(), String> {
         crate::export::chrome_trace::write_chrome_trace(path)
+    }
+
+    /// Export a flamegraph SVG from the region tree.
+    ///
+    /// Requires the `flamegraph` feature (inferno crate). Without it,
+    /// writes folded-stack text that works with external flamegraph tools.
+    #[cfg(feature = "profiling")]
+    pub fn export_flamegraph(
+        &self,
+        path: &std::path::Path,
+        metric: crate::export::flamegraph::FlamegraphMetric,
+    ) -> Result<(), String> {
+        let tree = crate::RegionRegistry::global().merged_tree();
+
+        #[cfg(feature = "flamegraph")]
+        {
+            let svg = crate::export::flamegraph::generate_svg(&tree, metric)?;
+            std::fs::write(path, &svg)
+                .map_err(|e| format!("Failed to write flamegraph to {}: {}", path.display(), e))
+        }
+
+        #[cfg(not(feature = "flamegraph"))]
+        {
+            let folded = crate::export::flamegraph::generate_folded_stacks(&tree, metric);
+            std::fs::write(path, folded.as_bytes())
+                .map_err(|e| format!("Failed to write folded stacks to {}: {}", path.display(), e))
+        }
+    }
+
+    /// Export a self-contained HTML report.
+    ///
+    /// Requires the `html-report` feature.
+    #[cfg(feature = "html-report")]
+    pub fn export_html(&self, path: &std::path::Path) -> Result<(), String> {
+        let snapshot = self.collector.lock().snapshot();
+        let config = crate::export::html::HtmlReportConfig {
+            title: format!("{} — deep-inspector report", self.name),
+            flamegraph_svg: self.try_generate_flamegraph_svg(),
+        };
+
+        #[cfg(feature = "profiling")]
+        let regions = crate::RegionRegistry::global().merged_tree();
+
+        crate::export::html::write_html(
+            path,
+            &snapshot,
+            #[cfg(feature = "profiling")]
+            Some(&regions),
+            &config,
+        )
+    }
+
+    /// Try to generate a flamegraph SVG for embedding in reports.
+    /// Returns None if the flamegraph feature is disabled or no region data exists.
+    #[cfg(feature = "html-report")]
+    fn try_generate_flamegraph_svg(&self) -> Option<Vec<u8>> {
+        #[cfg(feature = "flamegraph")]
+        {
+            let tree = crate::RegionRegistry::global().merged_tree();
+            if tree.children.is_empty() {
+                return None;
+            }
+            crate::export::flamegraph::generate_svg(
+                &tree,
+                crate::export::flamegraph::FlamegraphMetric::Cycles,
+            ).ok()
+        }
+        #[cfg(not(feature = "flamegraph"))]
+        {
+            None
+        }
     }
 }
 

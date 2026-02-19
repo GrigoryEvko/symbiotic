@@ -7,22 +7,22 @@ use std::io::Write;
 use std::path::Path;
 
 /// Full export document combining region data and bench snapshot.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ExportDocument {
     pub version: u32,
-    pub tool: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<crate::bench_integration::BenchSnapshot>,
     #[cfg(feature = "profiling")]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions: Option<crate::regions::RegionNode>,
     #[cfg(feature = "profiling")]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_thread_regions: Vec<ThreadRegionExport>,
 }
 
 #[cfg(feature = "profiling")]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ThreadRegionExport {
     pub thread_id: u64,
     pub tree: crate::regions::RegionNode,
@@ -33,7 +33,7 @@ impl ExportDocument {
     pub fn from_snapshot(snapshot: crate::bench_integration::BenchSnapshot) -> Self {
         Self {
             version: 1,
-            tool: "deep-inspector",
+            tool: "deep-inspector".to_string(),
             snapshot: Some(snapshot),
             #[cfg(feature = "profiling")]
             regions: None,
@@ -52,6 +52,19 @@ impl ExportDocument {
             .map(|(tid, tree)| ThreadRegionExport { thread_id: tid, tree })
             .collect();
         self
+    }
+
+    /// Deserialize from a JSON string.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        serde_json::from_str(json)
+            .map_err(|e| format!("JSON deserialization failed: {}", e))
+    }
+
+    /// Load from a JSON file.
+    pub fn read_json(path: &Path) -> Result<Self, String> {
+        let data = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        Self::from_json(&data)
     }
 
     /// Serialize to a JSON string.

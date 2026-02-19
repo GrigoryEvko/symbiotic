@@ -45,6 +45,8 @@ fn main() {
             simd_metrics: None,
             hot_functions: None,
             offcpu_metrics: None,
+            energy_metrics: None,
+            bandwidth_metrics: None,
         }
     ).with_regions();
 

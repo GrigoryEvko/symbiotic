@@ -63,6 +63,11 @@ unicode-width = "0.1"
 # Integration (criterion re-exported for bench_integration)
 criterion = { version = "0.5" }
 
+# Optional: Flamegraph SVG generation
+[dependencies.inferno]
+version = "0.12"
+optional = true
+
 # Optional: Hardware PMU counters (Linux only)
 [target.'cfg(target_os = "linux")'.dependencies]
 perf-event2 = { version = "0.7", optional = true }
@@ -96,7 +101,9 @@ alloc-track = []
 jemalloc = ["dep:tikv-jemalloc-ctl"]
 tui = ["dep:ratatui", "dep:crossterm"]
 cli = ["dep:clap", "tui"]
-full = ["profiling", "jemalloc", "alloc-track", "tui"]
+flamegraph = ["dep:inferno", "profiling"]
+html-report = []
+full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report"]
 
 [dev-dependencies]
 rand = "0.8"

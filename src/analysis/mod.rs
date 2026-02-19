@@ -6,6 +6,8 @@ pub mod phase_detection;
 pub mod bottleneck;
 pub mod contention;
 pub mod roofline;
+pub mod insights;
+pub mod thread_attribution;
 
 pub use phase_detection::PhaseDetector;
 pub use bottleneck::BottleneckAnalyzer;

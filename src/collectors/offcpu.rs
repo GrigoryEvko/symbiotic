@@ -1,4 +1,4 @@
-//! Off-CPU profiling via perf_event_open
+//! Off-CPU profiling via perf-event2's safe Sampler API.
 //!
 //! Captures context switch events to understand where time is spent waiting
 //! (locks, I/O, page faults, futex). Two modes:
@@ -6,102 +6,21 @@
 //! 1. **Counting mode** (via perf-event2): context switches per second.
 //!    Low overhead, always-on, feeds into the thread detail view.
 //!
-//! 2. **Sampling mode** (raw perf_event_open + mmap ring buffer): captures stack
-//!    traces at each context switch for off-CPU flame graphs. Requires
-//!    CAP_PERFMON and has higher overhead.
+//! 2. **Sampling mode** (via perf-event2 `Sampler`): captures stack traces
+//!    at each context switch for off-CPU flame graphs. Requires CAP_PERFMON
+//!    and has higher overhead.
 //!
 //! Feature-gated behind `pmu`.
 
 #[cfg(feature = "pmu")]
 use perf_event::events::Software;
 #[cfg(feature = "pmu")]
-use perf_event::Builder;
+use perf_event::{Builder, SampleFlag};
 
 use crate::collectors::Collector;
 use crate::metrics::CollectorData;
 #[cfg(feature = "pmu")]
 use std::time::Instant;
-
-// Raw perf_event constants (not in libc 0.2)
-#[cfg(feature = "pmu")]
-mod perf_consts {
-    /// `PERF_TYPE_SOFTWARE`
-    pub const PERF_TYPE_SOFTWARE: u32 = 1;
-    /// `PERF_COUNT_SW_CONTEXT_SWITCHES`
-    pub const PERF_COUNT_SW_CONTEXT_SWITCHES: u64 = 3;
-    /// Sample record fields
-    pub const PERF_SAMPLE_IP: u64 = 1 << 0;
-    pub const PERF_SAMPLE_TID: u64 = 1 << 1;
-    pub const PERF_SAMPLE_CALLCHAIN: u64 = 1 << 5;
-    /// Flags for perf_event_open
-    pub const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
-    /// ioctl numbers for perf event fd
-    pub const PERF_EVENT_IOC_ENABLE: u64 = 0x2400;
-    pub const PERF_EVENT_IOC_DISABLE: u64 = 0x2401;
-}
-
-/// Minimal perf_event_attr for raw perf_event_open.
-///
-/// This is a subset of the kernel's `struct perf_event_attr`. The kernel
-/// ignores everything past `attr.size` bytes, so trailing zeros are fine.
-/// Layout is identical on x86_64 and aarch64 (both LP64, same kernel ABI).
-#[cfg(feature = "pmu")]
-#[repr(C)]
-struct PerfEventAttr {
-    type_: u32,
-    size: u32,
-    config: u64,
-    sample_period: u64,     // union with sample_freq
-    sample_type: u64,
-    read_format: u64,
-    flags: u64,             // bitfield: disabled, inherit, pinned, exclusive, ...
-    wakeup_events: u32,     // union with wakeup_watermark
-    bp_type: u32,
-    config1: u64,           // union with bp_addr
-    config2: u64,           // union with bp_len
-    branch_sample_type: u64,
-    sample_regs_user: u64,
-    sample_stack_user: u32,
-    clockid: i32,
-    sample_regs_intr: u64,
-    aux_watermark: u32,
-    sample_max_stack: u16,
-    __reserved_2: u16,
-}
-
-/// Minimal perf_event_mmap_page — just the fields we read.
-#[cfg(feature = "pmu")]
-#[repr(C)]
-struct PerfEventMmapPage {
-    version: u32,
-    compat_version: u32,
-    lock: u32,
-    index: u32,
-    offset: i64,
-    time_enabled: u64,
-    time_running: u64,
-    capabilities: u64,
-    pmc_width: u16,
-    time_shift: u16,
-    time_mult: u32,
-    time_offset: u64,
-    time_zero: u64,
-    size: u32,
-    _reserved1: [u8; 948],  // pad to offset 0x400
-    data_head: u64,         // written by kernel
-    data_tail: u64,         // written by user
-}
-
-// Compile-time layout assertions — catch ABI drift across architectures
-#[cfg(feature = "pmu")]
-const _: () = {
-    // PerfEventAttr must cover at least the fields through sample_max_stack (112 bytes).
-    // The kernel accepts attr.size >= 72 (PERF_ATTR_SIZE_VER0), but we need all
-    // fields through sample_regs_intr for correct operation.
-    assert!(std::mem::size_of::<PerfEventAttr>() == 112);
-    // MmapPage header must be 0x400 bytes, with data_head/data_tail at 0x400/0x408
-    assert!(std::mem::size_of::<PerfEventMmapPage>() == 0x400 + 16);
-};
 
 /// Off-CPU profiling collector
 pub struct OffCpuCollector {
@@ -121,7 +40,7 @@ struct OffCpuInner {
 }
 
 /// Aggregated off-CPU metrics
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OffCpuMetrics {
     /// Context switches per second
     pub context_switches_per_sec: u64,
@@ -138,7 +57,7 @@ pub struct OffCpuMetrics {
 }
 
 /// A stack trace captured at a context switch
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OffCpuStack {
     /// Instruction pointer addresses (deepest first)
     pub ips: Vec<u64>,
@@ -148,16 +67,9 @@ pub struct OffCpuStack {
 
 #[cfg(feature = "pmu")]
 struct SamplingState {
-    fd: i32,
-    mmap_base: *mut u8,
-    mmap_size: usize,
+    sampler: perf_event::Sampler,
     stacks: hashbrown::HashMap<Vec<u64>, u64>,
 }
-
-#[cfg(feature = "pmu")]
-unsafe impl Send for SamplingState {}
-#[cfg(feature = "pmu")]
-unsafe impl Sync for SamplingState {}
 
 impl OffCpuCollector {
     pub fn new() -> Result<Self, String> {
@@ -195,151 +107,50 @@ impl OffCpuCollector {
         })
     }
 
-    /// Set up raw perf_event_open in sampling mode with callchain capture.
+    /// Set up sampling with callchain capture via perf-event2's safe Sampler API.
     #[cfg(feature = "pmu")]
     fn try_create_sampler() -> Result<SamplingState, String> {
-        use std::mem;
-        use perf_consts::*;
+        let counter = Builder::new(Software::CONTEXT_SWITCHES)
+            .sample(SampleFlag::IP | SampleFlag::TID | SampleFlag::CALLCHAIN)
+            .sample_period(1) // Every context switch
+            .sample_max_stack(64)
+            .build()
+            .map_err(|e| format!("sampling counter: {}", e))?;
 
-        let mut attr: PerfEventAttr = unsafe { mem::zeroed() };
-        attr.type_ = PERF_TYPE_SOFTWARE;
-        attr.size = mem::size_of::<PerfEventAttr>() as u32;
-        attr.config = PERF_COUNT_SW_CONTEXT_SWITCHES;
-        attr.sample_period = 1; // Every context switch
-        attr.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN;
-        // Flags bitfield: bit 0 = disabled (start disabled, enable via ioctl)
-        attr.flags = 1; // disabled=1
+        // 8 data pages = 32KB ring buffer
+        let mut sampler = counter.sampled(8)
+            .map_err(|e| format!("sampler mmap: {}", e))?;
 
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_perf_event_open,
-                &attr as *const PerfEventAttr,
-                0i32,  // pid = 0 (current process)
-                -1i32, // cpu = any
-                -1i32, // group_fd = none
-                PERF_FLAG_FD_CLOEXEC,
-            ) as i32
-        };
-
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(format!("perf_event_open for sampling: {}", err));
-        }
-
-        // mmap ring buffer: 1 header page + 8 data pages (32KB total)
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        let data_pages = 8;
-        let mmap_size = (1 + data_pages) * page_size;
-
-        let mmap_base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                mmap_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            ) as *mut u8
-        };
-
-        if mmap_base as usize == usize::MAX {
-            unsafe { libc::close(fd); }
-            let err = std::io::Error::last_os_error();
-            return Err(format!("mmap ring buffer: {}", err));
-        }
-
-        // Enable the event
-        let ret = unsafe { libc::ioctl(fd, PERF_EVENT_IOC_ENABLE as _, 0) };
-        if ret < 0 {
-            unsafe {
-                libc::munmap(mmap_base as *mut _, mmap_size);
-                libc::close(fd);
-            }
-            return Err("ioctl PERF_EVENT_IOC_ENABLE failed".into());
-        }
+        sampler.enable().map_err(|e| format!("sampler enable: {}", e))?;
 
         Ok(SamplingState {
-            fd,
-            mmap_base,
-            mmap_size,
+            sampler,
             stacks: hashbrown::HashMap::new(),
         })
     }
 
-    /// Read samples from the mmap ring buffer and aggregate callchains.
+    /// Drain all pending samples from the ring buffer and aggregate callchains.
     #[cfg(feature = "pmu")]
     fn drain_samples(sampling: &mut SamplingState) {
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        let data_size = sampling.mmap_size - page_size;
-        let data_base = unsafe { sampling.mmap_base.add(page_size) };
-
-        // Read header page atomically
-        let header = sampling.mmap_base as *const PerfEventMmapPage;
-        let data_head = unsafe { std::ptr::read_volatile(&(*header).data_head) } as usize;
-        let data_tail = unsafe { std::ptr::read_volatile(&(*header).data_tail) } as usize;
-
-        // Acquire barrier: reads data after seeing data_head
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-
-        let mut offset = data_tail;
-        while offset < data_head {
-            // Read event header (type u32, misc u16, size u16 = 8 bytes)
-            let mut hdr_bytes = [0u8; 8];
-            ring_read(data_base, data_size, offset, &mut hdr_bytes);
-
-            let event_type = u32::from_ne_bytes([hdr_bytes[0], hdr_bytes[1], hdr_bytes[2], hdr_bytes[3]]);
-            let event_size = u16::from_ne_bytes([hdr_bytes[6], hdr_bytes[7]]) as usize;
-
-            if event_size == 0 || event_size > data_size {
-                break; // Corrupt
+        while let Some(record) = sampling.sampler.next_record() {
+            // PERF_RECORD_SAMPLE = 9
+            if record.ty() != 9 {
+                continue;
             }
 
-            // PERF_RECORD_SAMPLE = 9
-            if event_type == 9 && event_size > 8 {
-                let payload_size = event_size - 8;
-                let mut payload = vec![0u8; payload_size];
-                ring_read(data_base, data_size, offset + 8, &mut payload);
+            if let Ok(perf_event::data::Record::Sample(sample)) = record.parse_record() {
+                if let Some(callchain) = sample.callchain() {
+                    // Filter kernel sentinel markers (PERF_CONTEXT_* near u64::MAX)
+                    let ips: Vec<u64> = callchain.iter()
+                        .copied()
+                        .filter(|&ip| ip < 0xFFFF_FFFF_FFFF_FF00)
+                        .collect();
 
-                // Layout: IP(u64) + PID/TID(u32+u32) + callchain(nr:u64 + nr×u64)
-                if payload.len() >= 24 {
-                    let callchain_off = 16; // past IP(8) + TID(8)
-
-                    if payload.len() >= callchain_off + 8 {
-                        let nr = u64::from_ne_bytes(
-                            payload[callchain_off..callchain_off + 8].try_into().unwrap(),
-                        ) as usize;
-
-                        let mut ips = Vec::with_capacity(nr.min(64));
-                        for i in 0..nr.min(64) {
-                            let ip_off = callchain_off + 8 + i * 8;
-                            if ip_off + 8 <= payload.len() {
-                                let ip = u64::from_ne_bytes(
-                                    payload[ip_off..ip_off + 8].try_into().unwrap(),
-                                );
-                                // Filter kernel sentinel markers
-                                // PERF_CONTEXT_* values are near u64::MAX
-                                if ip < 0xFFFF_FFFF_FFFF_FF00 {
-                                    ips.push(ip);
-                                }
-                            }
-                        }
-
-                        if !ips.is_empty() {
-                            *sampling.stacks.entry(ips).or_insert(0) += 1;
-                        }
+                    if !ips.is_empty() {
+                        *sampling.stacks.entry(ips).or_insert(0) += 1;
                     }
                 }
             }
-
-            offset += event_size;
-        }
-
-        // Update tail pointer (tells kernel we consumed data)
-        unsafe {
-            std::ptr::write_volatile(
-                &mut (*(sampling.mmap_base as *mut PerfEventMmapPage)).data_tail,
-                data_head as u64,
-            );
         }
     }
 
@@ -422,39 +233,7 @@ impl Collector for OffCpuCollector {
     }
 }
 
-#[cfg(feature = "pmu")]
-impl Drop for OffCpuCollector {
-    fn drop(&mut self) {
-        if let Some(sampling) = self.sampling.take() {
-            unsafe {
-                libc::ioctl(sampling.fd, perf_consts::PERF_EVENT_IOC_DISABLE as _, 0);
-                libc::munmap(sampling.mmap_base as *mut _, sampling.mmap_size);
-                libc::close(sampling.fd);
-            }
-        }
-    }
-}
-
 // --- Helpers ---
-
-/// Read bytes from a ring buffer, handling wraparound.
-#[cfg(feature = "pmu")]
-fn ring_read(base: *const u8, ring_size: usize, offset: usize, dst: &mut [u8]) {
-    let start = offset % ring_size;
-    let end = start + dst.len();
-
-    if end <= ring_size {
-        unsafe {
-            std::ptr::copy_nonoverlapping(base.add(start), dst.as_mut_ptr(), dst.len());
-        }
-    } else {
-        let first_chunk = ring_size - start;
-        unsafe {
-            std::ptr::copy_nonoverlapping(base.add(start), dst.as_mut_ptr(), first_chunk);
-            std::ptr::copy_nonoverlapping(base, dst.as_mut_ptr().add(first_chunk), dst.len() - first_chunk);
-        }
-    }
-}
 
 /// Read run_delay_ns from /proc/self/schedstat (field 2: wait time in ns)
 #[cfg(feature = "pmu")]
