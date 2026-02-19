@@ -874,3 +874,89 @@ impl DiscoveredArtifacts {
         (ir_functions, asm_functions, mir_functions)
     }
 }
+
+// ─── Build helper (E1) ──────────────────────────────────────────────────────
+
+/// Full workflow: discover → parse → build bundle → write sidecar.
+///
+/// Call this after a build with `RUSTFLAGS="--emit=llvm-ir --emit=asm"`.
+/// Scans for `.ll` and `.s` artifacts, parses them, correlates with runtime
+/// disassembly data, and writes a `.symbiot` sidecar file next to the binary.
+///
+/// Recommended Cargo profile:
+/// ```toml
+/// [profile.deep-profiling]
+/// inherits = "release"
+/// opt-level = 3
+/// debug = 2           # Full DWARF for source mapping
+/// strip = false        # Keep symbols for disassembly
+/// lto = false          # LTO destroys IR file boundaries
+/// codegen-units = 1    # Single .ll per crate = easier parsing
+/// ```
+///
+/// Build command:
+/// ```sh
+/// RUSTFLAGS="--emit=llvm-ir --emit=asm" cargo build --profile deep-profiling
+/// ```
+pub fn collect_and_write_sidecar(
+    binary_path: &std::path::Path,
+    runtime_asm: &[super::disasm::FunctionAsm],
+) -> Result<MultiLevelBundle, String> {
+    let artifacts = discover_artifacts();
+    if artifacts.is_empty() && runtime_asm.is_empty() {
+        return Err("No artifacts found. Build with RUSTFLAGS=\"--emit=llvm-ir --emit=asm\"".into());
+    }
+
+    let (ir, asm_s, mir) = artifacts.parse_all();
+    let sources = crate::source_registry::all_sources();
+
+    let bundle = MultiLevelBundle::build(&ir, &asm_s, &mir, runtime_asm, &sources);
+
+    eprintln!(
+        "[multi-level] Bundle: {} functions ({} IR insns, {} ASM insns)",
+        bundle.metadata.total_functions,
+        bundle.metadata.total_ir_insns,
+        bundle.metadata.total_asm_insns,
+    );
+
+    // Write sidecar (zstd-compressed JSON)
+    super::embed::write_sidecar(binary_path, &bundle)
+        .map_err(|e| format!("Failed to write sidecar: {}", e))?;
+
+    Ok(bundle)
+}
+
+/// Try to load a previously-built multi-level bundle from all sources.
+///
+/// Priority chain:
+/// 1. Embedded `.symbiot_ml` ELF section (fastest)
+/// 2. Sidecar `<binary>.symbiot` file
+/// 3. Scan and parse build artifacts on-the-fly (slowest)
+pub fn load_or_build(
+    runtime_asm: &[super::disasm::FunctionAsm],
+) -> Option<MultiLevelBundle> {
+    // 1. Try embedded / sidecar
+    if let Some(bundle) = super::embed::load_bundle() {
+        return Some(bundle);
+    }
+
+    // 2. Try building from artifacts
+    let artifacts = discover_artifacts();
+    if artifacts.is_empty() && runtime_asm.is_empty() {
+        return None;
+    }
+
+    let (ir, asm_s, mir) = artifacts.parse_all();
+    let sources = crate::source_registry::all_sources();
+    let bundle = MultiLevelBundle::build(&ir, &asm_s, &mir, runtime_asm, &sources);
+
+    if bundle.functions.is_empty() {
+        return None;
+    }
+
+    eprintln!(
+        "[multi-level] Built bundle on-the-fly: {} functions",
+        bundle.functions.len(),
+    );
+    Some(bundle)
+}
