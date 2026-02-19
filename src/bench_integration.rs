@@ -296,24 +296,50 @@ impl BenchProfiler {
             format!("Duration: {}", format_duration(duration).bright_green())
         );
 
-        // CPU UTILIZATION Section
+        // CPU UTILIZATION Section — use process-wide snapshot when available
+        // (polling-based /proc/stat metrics show 0% for short workloads)
         if let Some(cpu) = snapshot.cpu_metrics.as_ref() {
             println!("├{}┤", "─".repeat(width).bright_cyan());
             let cpu_header = format!("{}", "CPU UTILIZATION".bright_yellow().bold());
             println!("│ {:<width$} │", cpu_header, width = width - 2);
 
-            let total_cores = cpu.total_usage_percent / 100.0;
-            println!("│  Total: {:>6.1}% ({:.2} cores)   Frequency: {:.1}/{:.1} GHz   Throttle: {:.0}% {:<18} │",
-                cpu.total_usage_percent.to_string().bright_white(),
+            // Prefer process-wide /proc/self/stat delta — exact even for short workloads
+            let (_total_pct, total_cores, user_pct, sys_pct) =
+                if let Some(ps) = snapshot.process_snapshot.as_ref() {
+                    if ps.cores_utilized > 0.001 {
+                        (
+                            ps.cores_utilized * 100.0,
+                            ps.cores_utilized,
+                            ps.user_percent * 100.0,
+                            ps.system_percent * 100.0,
+                        )
+                    } else {
+                        (cpu.total_usage_percent, cpu.total_usage_percent / 100.0, cpu.user_percent, cpu.system_percent)
+                    }
+                } else {
+                    (cpu.total_usage_percent, cpu.total_usage_percent / 100.0, cpu.user_percent, cpu.system_percent)
+                };
+
+            let cores_indicator = if total_cores > 4.0 {
+                "✓ PARALLEL".bright_green()
+            } else if total_cores > 1.5 {
+                "⚠ MODERATE".bright_yellow()
+            } else {
+                "✗ SERIAL".bright_red()
+            };
+
+            println!("│  {:.2} cores {}   Frequency: {:.1}/{:.1} GHz   Throttle: {:.0}% {:<24} │",
                 total_cores,
+                cores_indicator,
                 cpu.frequency_ghz,
                 cpu.max_frequency_ghz,
                 cpu.throttle_percent,
                 ""
             );
 
-            // Per-core visualization
-            if !cpu.per_core_usage.is_empty() {
+            // Per-core bars — only show when polling captured real data
+            let has_real_core_data = cpu.per_core_usage.iter().any(|u| *u > 1.0);
+            if has_real_core_data && !cpu.per_core_usage.is_empty() {
                 for (i, usage) in cpu.per_core_usage.iter().enumerate() {
                     if i % 2 == 0 {
                         print!("│  ");
@@ -330,8 +356,8 @@ impl BenchProfiler {
             }
 
             println!("│  User: {:>6.1}%  System: {:>5.1}%  IOWait: {:.1}%  Steal: {:.1}% {:<31} │",
-                cpu.user_percent,
-                cpu.system_percent,
+                user_pct,
+                sys_pct,
                 cpu.iowait_percent,
                 cpu.steal_percent,
                 ""
@@ -456,7 +482,7 @@ impl BenchProfiler {
         // CPU PIPELINE Section (from PMU counters)
         if let Some(pipe) = snapshot.pipeline_metrics.as_ref() {
             println!("├{}┤", "─".repeat(width).bright_cyan());
-            let pipe_header = format!("{}", "CPU PIPELINE (PMU)".bright_yellow().bold());
+            let pipe_header = format!("{}", "CPU PIPELINE (PMU, sampling thread)".bright_yellow().bold());
             println!("│ {:<width$} │", pipe_header, width = width - 2);
 
             let ipc_indicator = if pipe.ipc > 2.0 {
@@ -744,60 +770,27 @@ impl BenchProfiler {
             }
         }
 
-        // PROCESS-WIDE METRICS Section
+        // PROCESS-WIDE PMU Section (inherit-mode counters across all threads)
         if let Some(proc_snap) = snapshot.process_snapshot.as_ref() {
-            println!("├{}┤", "─".repeat(width).bright_cyan());
-            let pw_header = format!("{}", "PROCESS-WIDE (all threads)".bright_yellow().bold());
-            println!("│ {:<width$} │", pw_header, width = width - 2);
+            let has_pmu = proc_snap.process_ipc.is_some();
+            if has_pmu {
+                println!("├{}┤", "─".repeat(width).bright_cyan());
+                let pw_header = format!("{}", "PROCESS-WIDE PMU (all threads, inherit mode)".bright_yellow().bold());
+                println!("│ {:<width$} │", pw_header, width = width - 2);
 
-            let cores_indicator = if proc_snap.cores_utilized > 4.0 {
-                "✓ PARALLEL".bright_green()
-            } else if proc_snap.cores_utilized > 1.5 {
-                "⚠ MODERATE".bright_yellow()
-            } else {
-                "✗ SERIAL".bright_red()
-            };
+                if let Some(ipc) = proc_snap.process_ipc {
+                    let ipc_ind = if ipc > 2.0 { "✓".bright_green() } else if ipc > 1.0 { "⚠".bright_yellow() } else { "✗".bright_red() };
+                    let cycles_str = proc_snap.total_cycles.map_or(String::new(), |c| format!("  Cycles: {}", format_number(c)));
+                    let instr_str = proc_snap.total_instructions.map_or(String::new(), |i| format!("  Instr: {}", format_number(i)));
+                    let msg = format!("IPC: {:.2} {}{}{}", ipc, ipc_ind, cycles_str, instr_str);
+                    let pad = width.saturating_sub(msg.len() + 4);
+                    println!("│  {}{:>pad$} │", msg, "", pad = pad);
+                }
 
-            println!("│  Cores utilized: {:.2} {}   CPU time: {:.3}s / {:.3}s wall {:<19} │",
-                proc_snap.cores_utilized,
-                cores_indicator,
-                proc_snap.cpu_seconds,
-                proc_snap.wall_time_secs,
-                ""
-            );
-            println!("│  User: {:.1}%   System: {:.1}% {:<58} │",
-                proc_snap.user_percent * 100.0,
-                proc_snap.system_percent * 100.0,
-                ""
-            );
-
-            if let Some(ipc) = proc_snap.process_ipc {
-                let ipc_ind = if ipc > 2.0 { "✓".bright_green() } else if ipc > 1.0 { "⚠".bright_yellow() } else { "✗".bright_red() };
-                let cycles_str = proc_snap.total_cycles.map_or(String::new(), |c| format!("  Cycles: {}", format_number(c)));
-                let instr_str = proc_snap.total_instructions.map_or(String::new(), |i| format!("  Instr: {}", format_number(i)));
-                let msg = format!("Process IPC: {:.2} {}{}{}", ipc, ipc_ind, cycles_str, instr_str);
-                let pad = width.saturating_sub(msg.len() + 4);
-                println!("│  {}{:>pad$} │", msg, "", pad = pad);
-            }
-
-            if let Some(bmr) = proc_snap.branch_miss_rate {
-                let msg = format!("Branch miss rate: {:.3}%", bmr * 100.0);
-                let pad = width.saturating_sub(msg.len() + 4);
-                println!("│  {}{:>pad$} │", msg, "", pad = pad);
-            }
-
-            // Per-core utilization
-            if !proc_snap.core_utilization.is_empty() {
-                let active_cores: Vec<_> = proc_snap.core_utilization.iter()
-                    .filter(|c| c.usage_percent > 1.0)
-                    .collect();
-                if !active_cores.is_empty() {
-                    let cores_msg: String = active_cores.iter().take(8)
-                        .map(|c| format!("C{:02}:{:.0}%", c.core_id, c.usage_percent))
-                        .collect::<Vec<_>>()
-                        .join("  ");
-                    let pad = width.saturating_sub(cores_msg.len() + 4);
-                    println!("│  {}{:>pad$} │", cores_msg, "", pad = pad);
+                if let Some(bmr) = proc_snap.branch_miss_rate {
+                    let msg = format!("Branch miss rate: {:.3}%", bmr * 100.0);
+                    let pad = width.saturating_sub(msg.len() + 4);
+                    println!("│  {}{:>pad$} │", msg, "", pad = pad);
                 }
             }
         }
