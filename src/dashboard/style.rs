@@ -103,6 +103,7 @@ body {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  position: relative;
 }
 #sidebar.hidden { display: none; }
 .sidebar-header {
@@ -116,9 +117,15 @@ body {
 }
 
 /* File tree */
-.file-tree { flex: 1; overflow-y: auto; padding-bottom: 8px; }
+.file-tree {
+  flex: 1; overflow-y: auto; padding-bottom: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--selection) transparent;
+}
 .file-tree::-webkit-scrollbar { width: 6px; }
+.file-tree::-webkit-scrollbar-track { background: transparent; }
 .file-tree::-webkit-scrollbar-thumb { background: var(--selection); border-radius: 3px; }
+.file-tree::-webkit-scrollbar-thumb:hover { background: var(--gutter); }
 .ft-item {
   display: flex; align-items: center; gap: 6px;
   padding: 2px 16px 2px 20px;
@@ -206,14 +213,23 @@ body {
 .ed-tab:hover .ed-close, .ed-tab.active .ed-close { opacity: 0.6; }
 .ed-tab .ed-close:hover { opacity: 1; background: var(--selection); }
 
-/* Editor content (code view) */
+/* Editor content (code view) — takes ~60% of editor-area */
 #editor-content {
-  flex: 1;
+  flex: 6 1 0%;
   overflow: auto;
   position: relative;
+  min-height: 200px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--selection) var(--bg);
 }
 #editor-content::-webkit-scrollbar { width: 10px; height: 10px; }
-#editor-content::-webkit-scrollbar-thumb { background: var(--selection); border-radius: 5px; }
+#editor-content::-webkit-scrollbar-track { background: var(--bg); }
+#editor-content::-webkit-scrollbar-thumb {
+  background: var(--selection);
+  border-radius: 5px;
+  border: 2px solid var(--bg);
+}
+#editor-content::-webkit-scrollbar-thumb:hover { background: var(--gutter); }
 #editor-content::-webkit-scrollbar-corner { background: var(--bg); }
 
 /* Welcome screen when no file is open */
@@ -240,29 +256,32 @@ body {
 
 /* Code table (one row per line) */
 .code-table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   font-size: 13px;
   line-height: 20px;
-  table-layout: fixed;
 }
-.code-table td { padding: 0; vertical-align: top; white-space: pre; }
+.code-table td { padding: 0; vertical-align: top; white-space: pre; line-height: 20px; height: 20px; }
 
-/* Line number gutter */
+/* Line number gutter — sticky so it stays visible during horizontal scroll */
 .code-table .ln {
   width: 56px;
+  min-width: 56px;
   text-align: right;
   padding-right: 12px;
   color: var(--gutter);
   user-select: none;
   position: sticky;
   left: 0;
+  z-index: 2;
   background: var(--bg);
 }
 
-/* Profiling annotation column */
+/* Profiling annotation column — also sticky, pinned after gutter */
 .code-table .prof {
   width: 90px;
+  min-width: 90px;
   text-align: right;
   padding-right: 10px;
   font-size: 11px;
@@ -270,6 +289,10 @@ body {
   color: var(--comment);
   user-select: none;
   border-right: 1px solid var(--border);
+  position: sticky;
+  left: 56px;
+  z-index: 1;
+  background: var(--bg);
 }
 .code-table .prof.hot { color: var(--critical); font-weight: 600; }
 .code-table .prof.warm { color: var(--warning); }
@@ -284,16 +307,21 @@ body {
   margin-right: 4px;
 }
 
-/* Code column */
+/* Code column — no overflow:hidden so long lines scroll via #editor-content */
 .code-table .code {
   padding-left: 16px;
-  overflow: hidden;
+  padding-right: 24px;
 }
 
 /* Line highlight (hovered / navigated) */
 .code-table tr.highlight td { background: var(--line-hl) !important; }
 .code-table tr:hover td { background: rgba(54, 52, 55, 0.5); }
 .code-table tr.hot-line td { /* heat level set via inline style */ }
+.code-table tr.hot-line .heat-bar { animation: heat-pulse 2.5s ease-in-out infinite; }
+@keyframes heat-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
 
 /* Syntax highlighting classes */
 .s-kw  { color: var(--kw); }   /* keywords: fn, let, if, match, pub, struct, impl... */
@@ -307,12 +335,14 @@ body {
 .s-attr { color: var(--attr); } /* attributes (#[...]) */
 .s-op  { color: var(--op); }   /* operators */
 
-/* ─── Bottom Panel (profiling tabs) ─────────────────────── */
+/* ─── Bottom Panel (profiling tabs) — takes ~40% of editor-area ── */
 #panel {
   border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  min-height: 0;
+  flex: 4 1 0%;
+  min-height: 80px;
+  max-height: 70vh;
 }
 /* Resize handle */
 #panel-resize {
@@ -345,6 +375,7 @@ body {
   text-transform: uppercase;
   letter-spacing: 0.5px;
   font-weight: 500;
+  transition: color 0.15s ease, background 0.15s ease, border-bottom-color 0.2s ease;
 }
 .pt-btn:hover { color: var(--fg); background: var(--bg-hover); }
 .pt-btn.active { color: var(--fg); border-bottom-color: var(--accent); }
@@ -363,9 +394,17 @@ body {
   padding: 12px 20px;
   background: var(--bg);
   min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--selection) var(--bg);
 }
 #panel-content::-webkit-scrollbar { width: 8px; }
-#panel-content::-webkit-scrollbar-thumb { background: var(--selection); border-radius: 4px; }
+#panel-content::-webkit-scrollbar-track { background: var(--bg); }
+#panel-content::-webkit-scrollbar-thumb {
+  background: var(--selection);
+  border-radius: 4px;
+  border: 2px solid var(--bg);
+}
+#panel-content::-webkit-scrollbar-thumb:hover { background: var(--gutter); }
 
 .tab-pane { display: none; }
 .tab-pane.active { display: block; }
@@ -384,6 +423,12 @@ body {
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 12px 14px;
+  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.metric-card:hover {
+  transform: scale(1.02);
+  border-color: var(--selection);
+  box-shadow: 0 0 8px rgba(255, 216, 102, 0.08);
 }
 .metric-card .mc-label {
   font-size: 11px;
@@ -439,6 +484,7 @@ body {
 }
 .data-tbl td.r { text-align: right; }
 .data-tbl td.mono { font-family: inherit; }
+.data-tbl tbody tr:nth-child(even) td { background: rgba(54, 52, 55, 0.25); }
 .data-tbl tr:hover td { background: var(--bg-hover); }
 
 /* Bar chart inline */
@@ -569,4 +615,116 @@ body {
   text-decoration: none;
 }
 .hot-link:hover { text-decoration: underline; }
+
+/* ─── Selection Highlight (Monokai Pro) ────────────────── */
+::selection {
+  background: rgba(146, 131, 116, 0.35);
+  color: var(--fg);
+}
+::-moz-selection {
+  background: rgba(146, 131, 116, 0.35);
+  color: var(--fg);
+}
+
+/* ─── Focus States (Accessibility) ─────────────────────── */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  border-radius: 2px;
+}
+.ab-btn:focus-visible,
+.ed-tab:focus-visible,
+.pt-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.ft-item:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+  background: var(--bg-hover);
+}
+
+/* ─── Sidebar Resize Handle ────────────────────────────── */
+#sidebar::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: -2px;
+  width: 4px;
+  height: 100%;
+  cursor: ew-resize;
+  z-index: 20;
+  transition: background 0.15s ease;
+}
+#sidebar:hover::after {
+  background: var(--accent);
+}
+
+/* ─── Print Styles ─────────────────────────────────────── */
+@media print {
+  *, *::before, *::after { color-adjust: exact; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  html, body { height: auto; overflow: visible; }
+  body { background: #fff; color: #222; font-size: 10px; }
+  #app {
+    display: block;
+    height: auto;
+    overflow: visible;
+  }
+  #activity-bar { display: none; }
+  #sidebar { display: none; }
+  #editor-area {
+    display: block;
+    overflow: visible;
+  }
+  #editor-tabs { display: none; }
+  #editor-content {
+    flex: none;
+    height: auto !important;
+    overflow: visible;
+    break-inside: avoid;
+  }
+  #splitter { display: none; }
+  #panel {
+    flex: none;
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    border-top: 2px solid #ccc;
+    page-break-before: always;
+  }
+  #panel-tabs { display: none; }
+  #panel-content {
+    overflow: visible;
+    height: auto;
+  }
+  .tab-pane { display: block !important; page-break-inside: avoid; margin-bottom: 16px; }
+  .tab-pane::before {
+    content: attr(id);
+    display: block;
+    font-size: 14px;
+    font-weight: 700;
+    text-transform: uppercase;
+    border-bottom: 1px solid #ccc;
+    padding-bottom: 4px;
+    margin-bottom: 8px;
+  }
+  .metric-card {
+    border: 1px solid #ccc;
+    box-shadow: none;
+    transform: none !important;
+  }
+  .metric-card:hover { transform: none !important; box-shadow: none; }
+  .code-table .ln { position: static; background: transparent; }
+  .code-table .prof { position: static; background: transparent; }
+  .heat-bar { animation: none !important; }
+  .live-badge { display: none; }
+  .line-tooltip { display: none !important; }
+  /* Darken syntax colors for print legibility */
+  .s-kw  { color: #c7254e; }
+  .s-str { color: #2e7d32; }
+  .s-num { color: #6a1b9a; }
+  .s-fn  { color: #0277bd; }
+  .s-ty  { color: #f57f17; }
+  .s-cmt { color: #757575; }
+}
 "#;
