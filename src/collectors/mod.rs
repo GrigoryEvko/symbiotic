@@ -261,6 +261,7 @@ impl CollectorManager {
             process_snapshot: None,
             utilization_timeline: None,
             ebpf_snapshot: None,
+            sensory_snapshot: None,
         };
 
         fn populate(snapshot: &mut BenchSnapshot, data: &HashMap<String, CollectorData>) {

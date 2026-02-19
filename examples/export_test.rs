@@ -48,6 +48,10 @@ fn main() {
             energy_metrics: None,
             bandwidth_metrics: None,
             mem_latency_metrics: None,
+            process_snapshot: None,
+            utilization_timeline: None,
+            ebpf_snapshot: None,
+            sensory_snapshot: None,
         }
     ).with_regions();
 

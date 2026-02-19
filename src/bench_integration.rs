@@ -48,6 +48,9 @@ pub struct BenchSnapshot {
     /// eBPF kernel-side snapshot (off-CPU, syscall latency, lock contention)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ebpf_snapshot: Option<crate::ebpf::EbpfSnapshot>,
+    /// Full sensory snapshot (/proc/self identity, memory maps, FDs, network, scheduler)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensory_snapshot: Option<crate::senses::SensorySnapshot>,
 }
 
 /// Wrapper for gradient progress bar from display module
@@ -274,6 +277,9 @@ impl BenchProfiler {
                 snapshot.ebpf_snapshot = Some(ebpf.snapshot());
             }
         }
+
+        // Full sensory snapshot — organism knows itself
+        snapshot.sensory_snapshot = Some(crate::senses::SensorySnapshot::capture());
 
         let width = 92;
         let title = format!(" Benchmark Performance Results ");
@@ -735,6 +741,170 @@ impl BenchProfiler {
                         println!("│  {}{:>pad$} │", msg, "", pad = pad);
                     }
                 }
+            }
+        }
+
+        // PROCESS-WIDE METRICS Section
+        if let Some(proc_snap) = snapshot.process_snapshot.as_ref() {
+            println!("├{}┤", "─".repeat(width).bright_cyan());
+            let pw_header = format!("{}", "PROCESS-WIDE (all threads)".bright_yellow().bold());
+            println!("│ {:<width$} │", pw_header, width = width - 2);
+
+            let cores_indicator = if proc_snap.cores_utilized > 4.0 {
+                "✓ PARALLEL".bright_green()
+            } else if proc_snap.cores_utilized > 1.5 {
+                "⚠ MODERATE".bright_yellow()
+            } else {
+                "✗ SERIAL".bright_red()
+            };
+
+            println!("│  Cores utilized: {:.2} {}   CPU time: {:.3}s / {:.3}s wall {:<19} │",
+                proc_snap.cores_utilized,
+                cores_indicator,
+                proc_snap.cpu_seconds,
+                proc_snap.wall_time_secs,
+                ""
+            );
+            println!("│  User: {:.1}%   System: {:.1}% {:<58} │",
+                proc_snap.user_percent * 100.0,
+                proc_snap.system_percent * 100.0,
+                ""
+            );
+
+            if let Some(ipc) = proc_snap.process_ipc {
+                let ipc_ind = if ipc > 2.0 { "✓".bright_green() } else if ipc > 1.0 { "⚠".bright_yellow() } else { "✗".bright_red() };
+                let cycles_str = proc_snap.total_cycles.map_or(String::new(), |c| format!("  Cycles: {}", format_number(c)));
+                let instr_str = proc_snap.total_instructions.map_or(String::new(), |i| format!("  Instr: {}", format_number(i)));
+                let msg = format!("Process IPC: {:.2} {}{}{}", ipc, ipc_ind, cycles_str, instr_str);
+                let pad = width.saturating_sub(msg.len() + 4);
+                println!("│  {}{:>pad$} │", msg, "", pad = pad);
+            }
+
+            if let Some(bmr) = proc_snap.branch_miss_rate {
+                let msg = format!("Branch miss rate: {:.3}%", bmr * 100.0);
+                let pad = width.saturating_sub(msg.len() + 4);
+                println!("│  {}{:>pad$} │", msg, "", pad = pad);
+            }
+
+            // Per-core utilization
+            if !proc_snap.core_utilization.is_empty() {
+                let active_cores: Vec<_> = proc_snap.core_utilization.iter()
+                    .filter(|c| c.usage_percent > 1.0)
+                    .collect();
+                if !active_cores.is_empty() {
+                    let cores_msg: String = active_cores.iter().take(8)
+                        .map(|c| format!("C{:02}:{:.0}%", c.core_id, c.usage_percent))
+                        .collect::<Vec<_>>()
+                        .join("  ");
+                    let pad = width.saturating_sub(cores_msg.len() + 4);
+                    println!("│  {}{:>pad$} │", cores_msg, "", pad = pad);
+                }
+            }
+        }
+
+        // UTILIZATION TIMELINE Section
+        if let Some(ref tl) = snapshot.utilization_timeline {
+            if tl.samples.len() > 1 {
+                println!("├{}┤", "─".repeat(width).bright_cyan());
+                let tl_header = format!("{}", "UTILIZATION TIMELINE".bright_yellow().bold());
+                println!("│ {:<width$} │", tl_header, width = width - 2);
+
+                let chart = tl.render_ascii(width - 4);
+                for line in &chart {
+                    let pad = width.saturating_sub(line.len() + 4);
+                    println!("│  {}{:>pad$} │", line, "", pad = pad);
+                }
+            }
+        }
+
+        // SENSORY SNAPSHOT Section
+        if let Some(senses) = snapshot.sensory_snapshot.as_ref() {
+            println!("├{}┤", "─".repeat(width).bright_cyan());
+            let sense_header = format!("{}", "ORGANISM SENSES (/proc/self)".bright_yellow().bold());
+            println!("│ {:<width$} │", sense_header, width = width - 2);
+
+            // Identity
+            let id = &senses.identity;
+            let exe_short = id.exe.rsplit('/').next().unwrap_or(&id.exe);
+            let msg = format!("Identity: {} (pid {}, uid {}, {} threads, seccomp={})",
+                exe_short, id.pid, id.uid, id.threads, id.seccomp);
+            let pad = width.saturating_sub(msg.len() + 4);
+            println!("│  {}{:>pad$} │", msg, "", pad = pad);
+
+            if !id.cpus_allowed.is_empty() {
+                let msg = format!("CPUs allowed: {}   Capabilities: {}",
+                    id.cpus_allowed,
+                    if id.capabilities.is_empty() { "none" } else { &id.capabilities });
+                let pad = width.saturating_sub(msg.len() + 4);
+                println!("│  {}{:>pad$} │", msg, "", pad = pad);
+            }
+
+            // Memory layout
+            let mem = &senses.memory;
+            let agg = &mem.aggregate;
+            let msg = format!("Memory: {} mappings, RSS {} PSS {} Swap {} ({})",
+                mem.num_mappings,
+                format_bytes(agg.rss_bytes),
+                format_bytes(agg.pss_bytes),
+                format_bytes(agg.swap_bytes),
+                format_bytes(mem.total_virtual_bytes));
+            let pad = width.saturating_sub(msg.len() + 4);
+            println!("│  {}{:>pad$} │", msg, "", pad = pad);
+
+            // Top memory categories
+            for cat in mem.by_category.iter().take(3) {
+                let msg = format!("  {}: {} ({} regions, largest {})",
+                    cat.category, format_bytes(cat.total_bytes),
+                    cat.count, format_bytes(cat.largest_bytes));
+                let pad = width.saturating_sub(msg.len() + 4);
+                println!("│  {}{:>pad$} │", msg, "", pad = pad);
+            }
+
+            // File descriptors
+            let files = &senses.files;
+            let io = &files.io_counters;
+            let msg = format!("Files: {} open FDs ({} files, {} sockets, {} pipes)   I/O: r:{} w:{}",
+                files.summary.total, files.summary.regular_files,
+                files.summary.sockets, files.summary.pipes,
+                format_bytes(io.read_bytes), format_bytes(io.write_bytes));
+            let pad = width.saturating_sub(msg.len() + 4);
+            println!("│  {}{:>pad$} │", msg, "", pad = pad);
+
+            // Network
+            let net = &senses.network;
+            let ns = &net.summary;
+            if ns.tcp_established > 0 || ns.tcp_listen > 0 || ns.udp_count > 0 || ns.unix_count > 0 {
+                let msg = format!("Network: {} established, {} listen, {} UDP, {} UNIX   Queued: tx={} rx={}",
+                    ns.tcp_established, ns.tcp_listen, ns.udp_count, ns.unix_count,
+                    format_bytes(ns.total_tx_queued), format_bytes(ns.total_rx_queued));
+                let pad = width.saturating_sub(msg.len() + 4);
+                println!("│  {}{:>pad$} │", msg, "", pad = pad);
+            }
+
+            // Scheduler
+            let sched = &senses.scheduler;
+            let ps = &sched.process;
+            let msg = format!("Scheduler: {} vol + {} invol switches, {} migrations, policy={}",
+                format_number(ps.voluntary_switches),
+                format_number(ps.involuntary_switches),
+                format_number(ps.nr_migrations),
+                ps.policy);
+            let pad = width.saturating_sub(msg.len() + 4);
+            println!("│  {}{:>pad$} │", msg, "", pad = pad);
+
+            // Top threads by wait%
+            let top_waiters: Vec<_> = sched.threads.iter()
+                .filter(|t| t.wait_percent > 10.0)
+                .take(3)
+                .collect();
+            if !top_waiters.is_empty() {
+                let tw_msg: String = top_waiters.iter()
+                    .map(|t| format!("{}:{:.0}%wait", t.name, t.wait_percent))
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                let msg = format!("  High-wait threads: {}", tw_msg);
+                let pad = width.saturating_sub(msg.len() + 4);
+                println!("│  {}{:>pad$} │", msg, "", pad = pad);
             }
         }
 

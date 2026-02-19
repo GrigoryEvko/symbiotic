@@ -31,6 +31,9 @@ pub mod tui;
 #[cfg(feature = "profiling")]
 pub mod regions;
 
+// Sensory system — complete /proc/self self-awareness
+pub mod senses;
+
 // Export formats (JSON, Chrome Trace, Flamegraph, HTML)
 pub mod export;
 
