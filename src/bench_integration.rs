@@ -410,6 +410,22 @@ impl BenchProfiler {
                 line_trace,
             };
 
+            // Export VS Code-like HTML dashboard (self-contained, offline)
+            #[cfg(feature = "dashboard")]
+            {
+                let dashboard_data = crate::dashboard::DashboardData::from_report(&report_data);
+                let html_path = std::path::PathBuf::from(format!("{}.html", self.name));
+                match crate::dashboard::write_html(&dashboard_data, &html_path) {
+                    Ok(()) => {
+                        let size = std::fs::metadata(&html_path).map(|m| m.len()).unwrap_or(0);
+                        eprintln!("[dashboard] Wrote {} ({})",
+                            html_path.display(),
+                            humansize::format_size(size, humansize::BINARY));
+                    }
+                    Err(e) => eprintln!("[dashboard] Failed to write HTML: {}", e),
+                }
+            }
+
             if let Err(e) = crate::tui::report::run(report_data) {
                 eprintln!("[deep-inspector] TUI report viewer failed: {}", e);
             }

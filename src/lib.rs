@@ -46,6 +46,10 @@ pub mod diff;
 #[cfg(feature = "server")]
 pub mod server;
 
+// VS Code-like profiling dashboard (offline HTML + live web UI)
+#[cfg(feature = "dashboard")]
+pub mod dashboard;
+
 // Allocation tracking (can be used independently or with region profiling)
 #[cfg(feature = "alloc-track")]
 pub mod alloc_tracker;

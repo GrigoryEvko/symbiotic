@@ -1,0 +1,320 @@
+//! VS Code-like profiling dashboard — offline HTML reports + online live UI.
+//!
+//! ## Architecture
+//!
+//! - **Offline**: Self-contained `.html` with embedded source code, per-line
+//!   profiling annotations, and 8 profiling panel tabs. Opens in any browser.
+//! - **Online**: Same layout served from the query server at `/ui`, with
+//!   auto-refreshing profiling panels (1s interval).
+//!
+//! The UI mimics VS Code: file explorer sidebar, tabbed code editor with
+//! gutter heat maps, and a bottom panel with profiling analysis tabs.
+//! Uses Monokai Pro color theme.
+
+pub mod style;
+pub mod script;
+pub mod shell;
+pub mod components;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Source file with embedded content and per-line profiling annotations.
+///
+/// Built at report time by reading source files from disk and merging
+/// with `SymbiotTrace` line-level hardware event data.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SourceFile {
+    /// Absolute filesystem path.
+    pub path: String,
+    /// File content (may be empty if source was unreadable).
+    pub content: Option<String>,
+    /// Sparse per-line metrics (only lines with samples). Key = 1-based line number.
+    pub lines: BTreeMap<u32, LineMetrics>,
+    /// Total cycle samples in this file.
+    pub total_cycles: u64,
+    /// Function summaries in this file.
+    pub functions: Vec<FunctionSummary>,
+}
+
+/// Per-line hardware event sample counts (mirrors SymbiotTrace EventCounts).
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct LineMetrics {
+    pub cycles: u64,
+    pub l1d_misses: u64,
+    pub llc_misses: u64,
+    pub branch_misses: u64,
+    pub dtlb_misses: u64,
+}
+
+/// Function summary within a source file.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct FunctionSummary {
+    pub name: String,
+    pub start_line: u32,
+    pub cycles: u64,
+}
+
+/// Sample periods for converting sample counts → estimated event counts.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SampleConfig {
+    pub cycles: u64,
+    pub l1d_miss: u64,
+    pub llc_miss: u64,
+    pub branch_miss: u64,
+    pub dtlb_miss: u64,
+}
+
+impl Default for SampleConfig {
+    fn default() -> Self {
+        Self {
+            cycles: 1_000_000,
+            l1d_miss: 10_000,
+            llc_miss: 1_000,
+            branch_miss: 100_000,
+            dtlb_miss: 10_000,
+        }
+    }
+}
+
+/// Pre-rendered dashboard ready for HTML assembly.
+///
+/// Panel tabs are rendered eagerly at construction time so we don't
+/// need to own (or clone) `BenchSnapshot`.
+pub struct DashboardData {
+    pub name: String,
+    /// Pre-rendered HTML for each panel tab: `(tab_id, html_fragment)`.
+    pub panel_tabs: Vec<(&'static str, String)>,
+    /// Source files with per-line profiling (from SymbiotTrace).
+    pub source_files: Vec<SourceFile>,
+    /// Sample periods for the line profiler.
+    pub sample_config: SampleConfig,
+    /// Whether this is a live dashboard (enables auto-refresh JS).
+    pub is_live: bool,
+}
+
+/// Embedded data JSON structure (source files + sample config).
+#[derive(serde::Serialize)]
+struct EmbeddedData<'a> {
+    files: &'a [SourceFile],
+    sample_config: &'a SampleConfig,
+}
+
+impl DashboardData {
+    /// Build from the TUI ReportData + optional SymbiotTrace.
+    ///
+    /// Reads source files from disk, pre-renders all panel tabs.
+    #[cfg(feature = "tui")]
+    pub fn from_report(data: &crate::tui::report::data::ReportData) -> Self {
+        let mut source_files = Vec::new();
+        let mut sample_config = SampleConfig::default();
+
+        #[cfg(feature = "line-profiler")]
+        {
+            if let Some(ref trace) = data.line_trace {
+                sample_config = SampleConfig {
+                    cycles: trace.sample_config.cycles,
+                    l1d_miss: trace.sample_config.l1d_miss,
+                    llc_miss: trace.sample_config.llc_miss,
+                    branch_miss: trace.sample_config.branch_miss,
+                    dtlb_miss: trace.sample_config.dtlb_miss,
+                };
+
+                for ft in &trace.files {
+                    let content = std::fs::read_to_string(&ft.path).ok();
+                    let lines: BTreeMap<u32, LineMetrics> = ft.lines.iter()
+                        .map(|(&line, ec)| (line, LineMetrics {
+                            cycles: ec.cycles,
+                            l1d_misses: ec.l1d_misses,
+                            llc_misses: ec.llc_misses,
+                            branch_misses: ec.branch_misses,
+                            dtlb_misses: ec.dtlb_misses,
+                        }))
+                        .collect();
+                    let functions = ft.functions.iter()
+                        .map(|f| FunctionSummary {
+                            name: f.name.clone(),
+                            start_line: f.start_line,
+                            cycles: f.metrics.cycles,
+                        })
+                        .collect();
+
+                    source_files.push(SourceFile {
+                        path: ft.path.clone(),
+                        content,
+                        lines,
+                        total_cycles: ft.totals.cycles,
+                        functions,
+                    });
+                }
+            }
+        }
+
+        // Pre-render all 8 panel tabs from borrowed snapshot
+        let panel_tabs = components::render_all_panels(
+            &data.snapshot,
+            &data.bottlenecks,
+            &data.insights,
+            &data.attributed_fns,
+            #[cfg(feature = "profiling")]
+            data.region_tree.as_ref(),
+        );
+
+        DashboardData {
+            name: data.name.clone(),
+            panel_tabs,
+            source_files,
+            sample_config,
+            is_live: false,
+        }
+    }
+
+    /// Build from the server's CachedState (for live dashboard).
+    #[cfg(feature = "server")]
+    pub fn from_cached(
+        cache: &crate::server::state::CachedState,
+        name: &str,
+    ) -> Self {
+        // Pre-render panels from cached data
+        #[cfg(feature = "profiling")]
+        let region_tree = {
+            let tree = crate::regions::RegionRegistry::global().merged_tree();
+            if tree.children.is_empty() { None } else { Some(tree) }
+        };
+
+        let panel_tabs = components::render_all_panels(
+            &cache.snapshot,
+            &cache.analysis.bottlenecks,
+            &cache.analysis.insights,
+            &[], // No attributed functions in live mode
+            #[cfg(feature = "profiling")]
+            region_tree.as_ref(),
+        );
+
+        DashboardData {
+            name: name.to_string(),
+            panel_tabs,
+            source_files: Vec::new(),
+            sample_config: SampleConfig::default(),
+            is_live: true,
+        }
+    }
+}
+
+/// Render the full dashboard as an HTML string.
+pub fn render_html(data: &DashboardData) -> String {
+    let title = format!("{} — Symbiot Dashboard", data.name);
+
+    // Build sidebar file tree HTML
+    let sidebar_html = build_sidebar(&data.source_files);
+
+    // Serialize source files + sample config as JSON for embedding
+    let embedded = EmbeddedData {
+        files: &data.source_files,
+        sample_config: &data.sample_config,
+    };
+    let data_json = serde_json::to_string(&embedded).unwrap_or_else(|_| "{}".to_string());
+
+    shell::build_page(&title, &sidebar_html, &data.panel_tabs, &data_json, data.is_live)
+}
+
+/// Write the dashboard HTML to a file.
+pub fn write_html(data: &DashboardData, path: &Path) -> Result<(), String> {
+    let html = render_html(data);
+    std::fs::write(path, html.as_bytes())
+        .map_err(|e| format!("Failed to write dashboard to {}: {}", path.display(), e))
+}
+
+/// Render a single panel tab as HTML fragment (for live dashboard auto-refresh).
+#[cfg(feature = "server")]
+pub fn render_tab(
+    tab_name: &str,
+    cache: &crate::server::state::CachedState,
+) -> Option<String> {
+    let snap = &cache.snapshot;
+    match tab_name {
+        "overview" => Some(components::tab_overview_from_snapshot(snap)),
+        "cpu" => Some(components::tab_cpu_from_snapshot(snap)),
+        "cache" => Some(components::tab_cache_from_snapshot(snap)),
+        "threads" => Some(components::tab_threads_from_snapshot(snap)),
+        "analysis" => Some(components::tab_analysis_from_cache(&cache.analysis)),
+        "senses" => Some(components::tab_senses_from_snapshot(snap)),
+        "regions" => Some(components::tab_regions_live()),
+        "ebpf" => Some(components::tab_ebpf_from_snapshot(snap)),
+        _ => None,
+    }
+}
+
+// ─── Sidebar Builder ─────────────────────────────────────────────────────────
+
+/// Build the file explorer sidebar HTML.
+///
+/// Groups files by directory, sorted by total cycle samples (hottest first).
+/// Each file entry has a heat indicator badge.
+fn build_sidebar(files: &[SourceFile]) -> String {
+    if files.is_empty() {
+        return "<div class=\"ft-item\" style=\"color:var(--comment);padding:12px 16px\">No profiled source files.<br>Enable the <code>line-profiler</code> feature for per-line profiling.</div>".to_string();
+    }
+
+    let mut h = String::with_capacity(4096);
+
+    // Find max cycles for heat scaling
+    let max_cycles = files.iter().map(|f| f.total_cycles).max().unwrap_or(1);
+    let total_cycles: u64 = files.iter().map(|f| f.total_cycles).sum::<u64>().max(1);
+
+    // Group by parent directory
+    let mut dirs: BTreeMap<String, Vec<(usize, &SourceFile)>> = BTreeMap::new();
+    for (idx, f) in files.iter().enumerate() {
+        let dir = Path::new(&f.path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        dirs.entry(dir).or_default().push((idx, f));
+    }
+
+    for (dir, dir_files) in &dirs {
+        let dir_name = Path::new(dir)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| dir.clone());
+
+        h.push_str(&format!(
+            "<div class=\"ft-item ft-dir\"><span class=\"ft-arrow\">&#9660;</span><span class=\"ft-icon\">&#128193;</span><span class=\"ft-name\">{}</span></div>\n",
+            shell::escape_html(&dir_name)
+        ));
+        h.push_str("<div class=\"ft-children\">\n");
+
+        for (idx, f) in dir_files {
+            let name = Path::new(&f.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| f.path.clone());
+            let heat = heat_level(f.total_cycles, max_cycles);
+            let heat_badge = if f.total_cycles > 0 {
+                format!("<span class=\"heat-badge h{}\">{:.0}%</span>",
+                    heat,
+                    f.total_cycles as f64 / total_cycles as f64 * 100.0)
+            } else {
+                String::new()
+            };
+
+            h.push_str(&format!(
+                "  <div class=\"ft-item\" data-file=\"{}\"><span class=\"ft-icon\">&#128196;</span><span class=\"ft-name\">{}</span><span class=\"ft-heat\">{}</span></div>\n",
+                idx, shell::escape_html(&name), heat_badge
+            ));
+        }
+        h.push_str("</div>\n");
+    }
+
+    h
+}
+
+fn heat_level(cycles: u64, max: u64) -> u8 {
+    if max == 0 || cycles == 0 { return 0; }
+    let ratio = cycles as f64 / max as f64;
+    if ratio > 0.50 { 5 }
+    else if ratio > 0.25 { 4 }
+    else if ratio > 0.10 { 3 }
+    else if ratio > 0.03 { 2 }
+    else { 1 }
+}

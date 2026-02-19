@@ -17,7 +17,7 @@ use super::queries;
 
 /// Build the axum router with all endpoints.
 pub fn router(state: ServerState) -> Router {
-    Router::new()
+    let r = Router::new()
         .route("/", get(index))
         .route("/snapshot", get(snapshot))
         .route("/senses", get(senses))
@@ -28,8 +28,14 @@ pub fn router(state: ServerState) -> Router {
         .route("/ebpf", get(ebpf))
         .route("/analysis", get(analysis))
         .route("/config", get(config))
-        .route("/bench", get(bench))
-        .with_state(state)
+        .route("/bench", get(bench));
+
+    #[cfg(feature = "dashboard")]
+    let r = r
+        .route("/ui", get(dashboard_page))
+        .route("/ui/tab/{tab}", get(dashboard_tab));
+
+    r.with_state(state)
 }
 
 /// Serialize directly to JSON bytes, bypassing serde_json::Value.
@@ -130,4 +136,40 @@ async fn config(State(s): State<ServerState>) -> Json<serde_json::Value> {
 
 async fn bench(State(s): State<ServerState>) -> Json<serde_json::Value> {
     Json(queries::bench(&s).unwrap_or_default())
+}
+
+// ─── Dashboard routes (VS Code-like profiling UI) ─────────────────────────────
+
+/// Full dashboard page — SSR HTML with all panels + embedded data.
+#[cfg(feature = "dashboard")]
+async fn dashboard_page(State(s): State<ServerState>) -> impl IntoResponse {
+    let cache = s.cached();
+    let data = crate::dashboard::DashboardData::from_cached(&cache, &s.name);
+    let html = crate::dashboard::render_html(&data);
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+}
+
+/// Single panel tab HTML fragment — for auto-refresh polling.
+#[cfg(feature = "dashboard")]
+async fn dashboard_tab(
+    State(s): State<ServerState>,
+    axum::extract::Path(tab): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let cache = s.cached();
+    match crate::dashboard::render_tab(&tab, &cache) {
+        Some(html) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            html,
+        ).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain")],
+            format!("Unknown tab: {}", tab),
+        ).into_response(),
+    }
 }

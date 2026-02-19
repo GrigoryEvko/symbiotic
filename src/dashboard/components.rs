@@ -1,0 +1,772 @@
+//! Panel tab content renderers — 8 profiling tabs as HTML strings.
+//!
+//! Each `tab_*()` function returns an HTML fragment (not a full page) that
+//! gets embedded inside the corresponding `<div class="tab-pane">` in the shell.
+//!
+//! These mirror the TUI report tabs but output HTML instead of ratatui `Line`s.
+
+use crate::bench_integration::BenchSnapshot;
+use crate::display::{format_bytes, format_number};
+use super::shell::escape_html;
+
+/// Render all 8 profiling panel tabs from a snapshot + analysis data.
+///
+/// Returns `Vec<(&str, String)>` — tab ID and HTML fragment for each.
+pub fn render_all_panels(
+    snapshot: &BenchSnapshot,
+    bottlenecks: &[crate::analysis::Bottleneck],
+    insights: &[crate::analysis::insights::Insight],
+    attributed_fns: &[crate::correlation::attribution::AttributedFunction],
+    #[cfg(feature = "profiling")]
+    region_tree: Option<&crate::regions::RegionNode>,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("overview", tab_overview(snapshot)),
+        ("cpu", tab_cpu(snapshot, attributed_fns)),
+        ("cache", tab_cache(snapshot)),
+        ("threads", tab_threads(snapshot)),
+        ("analysis", tab_analysis(bottlenecks, insights)),
+        ("senses", tab_senses(snapshot)),
+        ("regions", tab_regions(
+            #[cfg(feature = "profiling")]
+            region_tree,
+        )),
+        ("ebpf", tab_ebpf(snapshot)),
+    ]
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+fn metric_card(label: &str, value: &str, class: &str) -> String {
+    format!(
+        "<div class=\"metric-card\"><div class=\"mc-label\">{}</div><div class=\"mc-value {}\">{}</div></div>",
+        escape_html(label), class, escape_html(value)
+    )
+}
+
+fn section(title: &str) -> String {
+    format!("<div class=\"section-hdr\">{}</div>", escape_html(title))
+}
+
+fn ipc_class(ipc: f64) -> &'static str {
+    if ipc >= 2.0 { "good" } else if ipc >= 1.0 { "info" } else if ipc >= 0.5 { "warn" } else { "bad" }
+}
+
+fn format_ns(ns: u64) -> String {
+    if ns >= 1_000_000_000 {
+        format!("{:.2}s", ns as f64 / 1e9)
+    } else if ns >= 1_000_000 {
+        format!("{:.1}ms", ns as f64 / 1e6)
+    } else if ns >= 1_000 {
+        format!("{:.0}us", ns as f64 / 1e3)
+    } else {
+        format!("{}ns", ns)
+    }
+}
+
+fn pct_bar(pct: f64, max_width: u32, color: &str) -> String {
+    let w = ((pct / 100.0) * max_width as f64).max(0.0).min(max_width as f64) as u32;
+    format!(
+        "<span class=\"pct-bar\" style=\"width:{}px;background:{}\"></span>",
+        w, color
+    )
+}
+
+fn severity_class(sev: &crate::analysis::Severity) -> &'static str {
+    match sev {
+        crate::analysis::Severity::Critical => "critical",
+        crate::analysis::Severity::Warning => "warning",
+        crate::analysis::Severity::Info => "info",
+    }
+}
+
+// ─── Tab: Overview ────────────────────────────────────────────────────────────
+
+fn tab_overview(snap: &BenchSnapshot) -> String {
+    let mut h = String::with_capacity(4096);
+
+    // Metric cards grid
+    h.push_str("<div class=\"metric-grid\">");
+
+    // CPU utilization
+    if let Some(ps) = snap.process_snapshot.as_ref() {
+        h.push_str(&metric_card("Cores Used", &format!("{:.2}", ps.cores_utilized), "info"));
+        if let Some(ipc) = ps.process_ipc {
+            h.push_str(&metric_card("IPC", &format!("{:.2}", ipc), ipc_class(ipc)));
+        }
+        if let Some(bmr) = ps.branch_miss_rate {
+            let cls = if bmr > 0.05 { "bad" } else if bmr > 0.02 { "warn" } else { "good" };
+            h.push_str(&metric_card("Branch Miss", &format!("{:.2}%", bmr * 100.0), cls));
+        }
+    }
+
+    // Memory
+    if let Some(mem) = snap.memory_metrics.as_ref() {
+        h.push_str(&metric_card("RSS", &format_bytes(mem.rss_bytes), "info"));
+        h.push_str(&metric_card("Page Faults/s", &format_number(mem.page_faults_per_sec), ""));
+    }
+
+    // Energy
+    if let Some(energy) = snap.energy_metrics.as_ref() {
+        h.push_str(&metric_card("Package Power", &format!("{:.1} W", energy.package_watts), "info"));
+    }
+
+    // Bandwidth
+    if let Some(bw) = snap.bandwidth_metrics.as_ref() {
+        let total = bw.read_gb_per_sec + bw.write_gb_per_sec;
+        if total > 0.0 {
+            h.push_str(&metric_card("Mem Bandwidth", &format!("{:.1} GB/s", total), "info"));
+        }
+    }
+
+    // Jemalloc
+    if let Some(je) = snap.jemalloc_metrics.as_ref() {
+        let cls = if je.fragmentation_percent > 20.0 { "bad" } else if je.fragmentation_percent > 10.0 { "warn" } else { "good" };
+        h.push_str(&metric_card("Alloc Frag", &format!("{:.1}%", je.fragmentation_percent), cls));
+    }
+
+    h.push_str("</div>");
+
+    // CPU section
+    if let Some(cpu) = snap.cpu_metrics.as_ref() {
+        h.push_str(&section("CPU Utilization"));
+        h.push_str("<div class=\"metric-grid\">");
+        h.push_str(&metric_card("Frequency", &format!("{:.1} GHz", cpu.frequency_ghz), ""));
+        h.push_str(&metric_card("Max Freq", &format!("{:.1} GHz", cpu.max_frequency_ghz), ""));
+        h.push_str(&metric_card("User", &format!("{:.1}%", cpu.user_percent), ""));
+        h.push_str(&metric_card("System", &format!("{:.1}%", cpu.system_percent), ""));
+        h.push_str("</div>");
+    }
+
+    // Memory detail
+    if let Some(mem) = snap.memory_metrics.as_ref() {
+        h.push_str(&section("Memory"));
+        h.push_str("<div class=\"metric-grid\">");
+        h.push_str(&metric_card("RSS", &format_bytes(mem.rss_bytes), ""));
+        h.push_str(&metric_card("Virtual", &format_bytes(mem.virtual_bytes), ""));
+        h.push_str(&metric_card("Peak RSS", &format_bytes(mem.peak_rss_bytes), ""));
+        h.push_str(&metric_card("Heap", &format_bytes(mem.heap_bytes), ""));
+        h.push_str(&metric_card("Stack", &format_bytes(mem.stack_bytes), ""));
+        h.push_str(&metric_card("Swap", &format_bytes(mem.swap_bytes), ""));
+        h.push_str("</div>");
+    }
+
+    // Process-wide PMU detail
+    if let Some(ps) = snap.process_snapshot.as_ref() {
+        if ps.total_cycles.is_some() {
+            h.push_str(&section("Process-Wide PMU"));
+            h.push_str("<div class=\"metric-grid\">");
+            if let Some(c) = ps.total_cycles {
+                h.push_str(&metric_card("Cycles", &format_number(c), ""));
+            }
+            if let Some(i) = ps.total_instructions {
+                h.push_str(&metric_card("Instructions", &format_number(i), ""));
+            }
+            if let Some(b) = ps.total_branches {
+                h.push_str(&metric_card("Branches", &format_number(b), ""));
+            }
+            h.push_str("</div>");
+        }
+    }
+
+    // Energy detail
+    if let Some(energy) = snap.energy_metrics.as_ref() {
+        h.push_str(&section("Energy (RAPL)"));
+        h.push_str("<div class=\"metric-grid\">");
+        h.push_str(&metric_card("Package", &format!("{:.1} W", energy.package_watts), ""));
+        h.push_str(&metric_card("DRAM", &format!("{:.1} W", energy.dram_watts), ""));
+        h.push_str(&metric_card("Cumulative", &format!("{:.3} J", energy.cumulative_package_joules), ""));
+        if energy.energy_per_instruction_nj > 0.0 {
+            let cls = if energy.energy_per_instruction_nj < 10.0 { "good" } else if energy.energy_per_instruction_nj < 30.0 { "warn" } else { "bad" };
+            h.push_str(&metric_card("Energy/Instr", &format!("{:.1} nJ", energy.energy_per_instruction_nj), cls));
+        }
+        h.push_str("</div>");
+    }
+
+    h
+}
+
+// ─── Tab: CPU ─────────────────────────────────────────────────────────────────
+
+fn tab_cpu(snap: &BenchSnapshot, attributed_fns: &[crate::correlation::attribution::AttributedFunction]) -> String {
+    let mut h = String::with_capacity(4096);
+
+    // Pipeline
+    if let Some(pipe) = snap.pipeline_metrics.as_ref() {
+        h.push_str(&section("CPU Pipeline (PMU, sampling thread)"));
+        h.push_str("<div class=\"metric-grid\">");
+        h.push_str(&metric_card("IPC", &format!("{:.2}", pipe.ipc), ipc_class(pipe.ipc)));
+        h.push_str(&metric_card("CPI", &format!("{:.2}", pipe.cpi), ""));
+        h.push_str(&metric_card("Instructions", &format_number(pipe.instructions), ""));
+        h.push_str(&metric_card("Cycles", &format_number(pipe.cycles), ""));
+        h.push_str(&metric_card("Branches", &format_number(pipe.branches), ""));
+        let bmr_cls = if pipe.branch_miss_rate > 0.05 { "bad" } else if pipe.branch_miss_rate > 0.02 { "warn" } else { "good" };
+        h.push_str(&metric_card("Branch Miss", &format!("{:.3}%", pipe.branch_miss_rate * 100.0), bmr_cls));
+        h.push_str(&metric_card("Frontend Stall", &format!("{:.1}%", pipe.frontend_stalls_percent), ""));
+        h.push_str(&metric_card("Backend Stall", &format!("{:.1}%", pipe.backend_stalls_percent), ""));
+        h.push_str("</div>");
+    }
+
+    // SIMD
+    if let Some(simd) = snap.simd_metrics.as_ref() {
+        let total = simd.scalar_ops + simd.sse_ops + simd.avx2_ops + simd.avx512_ops + simd.neon_ops + simd.sve_ops;
+        if total > 0 {
+            h.push_str(&section("SIMD Utilization"));
+            h.push_str("<div class=\"metric-grid\">");
+            if simd.scalar_ops > 0 || simd.sse_ops > 0 {
+                h.push_str(&metric_card("Scalar", &format_number(simd.scalar_ops), ""));
+                h.push_str(&metric_card("SSE", &format_number(simd.sse_ops), ""));
+                h.push_str(&metric_card("AVX2", &format_number(simd.avx2_ops), ""));
+                h.push_str(&metric_card("AVX-512", &format_number(simd.avx512_ops), ""));
+            } else {
+                h.push_str(&metric_card("NEON", &format_number(simd.neon_ops), ""));
+                h.push_str(&metric_card("SVE", &format_number(simd.sve_ops), ""));
+            }
+            let eff_cls = if simd.vector_efficiency > 70.0 { "good" } else if simd.vector_efficiency > 30.0 { "warn" } else { "bad" };
+            h.push_str(&metric_card("Efficiency", &format!("{:.1}%", simd.vector_efficiency), eff_cls));
+            h.push_str("</div>");
+        }
+    }
+
+    // Attributed hot functions
+    if !attributed_fns.is_empty() {
+        h.push_str(&section("Hot Functions (attributed)"));
+        h.push_str("<table class=\"data-tbl\"><thead><tr>");
+        h.push_str("<th>Function</th><th class=\"r\">CPU%</th><th class=\"r\">Cycles</th>");
+        h.push_str("<th class=\"r\">IPC</th><th class=\"r\">L1D Miss</th><th class=\"r\">L3 Miss</th><th class=\"r\">Pressure</th>");
+        h.push_str("</tr></thead><tbody>");
+        for f in attributed_fns {
+            let name = if f.name.len() > 40 { format!("{}...", &f.name[..37]) } else { f.name.clone() };
+            let press = match f.cache_pressure {
+                crate::correlation::attribution::CachePressure::Low => "<span class=\"mc-value good\">OK</span>",
+                crate::correlation::attribution::CachePressure::Moderate => "<span class=\"mc-value warn\">!!</span>",
+                crate::correlation::attribution::CachePressure::High => "<span class=\"mc-value bad\">XXX</span>",
+            };
+            h.push_str(&format!(
+                "<tr><td class=\"mono\">{}</td><td class=\"r\">{:.1}%</td><td class=\"r\">{}</td><td class=\"r\">{:.2}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
+                escape_html(&name), f.cpu_percent, format_number(f.est_cycles),
+                f.est_ipc, format_number(f.est_l1d_misses), format_number(f.est_l3_misses), press
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // Off-CPU
+    if let Some(offcpu) = snap.offcpu_metrics.as_ref() {
+        if offcpu.context_switches_per_sec > 0 {
+            h.push_str(&section("Off-CPU Analysis"));
+            h.push_str("<div class=\"metric-grid\">");
+            let cs_cls = if offcpu.context_switches_per_sec > 10000 { "bad" } else if offcpu.context_switches_per_sec > 1000 { "warn" } else { "good" };
+            h.push_str(&metric_card("Context Switches/s", &format_number(offcpu.context_switches_per_sec), cs_cls));
+            h.push_str(&metric_card("Off-CPU", &format!("{:.1}%", offcpu.estimated_offcpu_percent), ""));
+            h.push_str("</div>");
+        }
+    }
+
+    if h.is_empty() {
+        h.push_str("<p style=\"color:var(--comment)\">No CPU pipeline data available.</p>");
+    }
+    h
+}
+
+// ─── Tab: Cache ───────────────────────────────────────────────────────────────
+
+fn tab_cache(snap: &BenchSnapshot) -> String {
+    let mut h = String::with_capacity(2048);
+
+    if let Some(cache) = snap.cache_metrics.as_ref() {
+        h.push_str(&section("Cache Hierarchy"));
+        h.push_str("<div class=\"metric-grid\">");
+
+        let l1d_cls = if cache.l1d_miss_rate > 5.0 { "bad" } else if cache.l1d_miss_rate > 2.0 { "warn" } else { "good" };
+        h.push_str(&metric_card("L1D Miss Rate", &format!("{:.2}%", cache.l1d_miss_rate), l1d_cls));
+
+        let l3_cls = if cache.l3_miss_rate > 10.0 { "bad" } else if cache.l3_miss_rate > 3.0 { "warn" } else { "good" };
+        h.push_str(&metric_card("L3 Miss Rate", &format!("{:.2}%", cache.l3_miss_rate), l3_cls));
+
+        let dtlb_cls = if cache.dtlb_miss_rate > 1.0 { "bad" } else if cache.dtlb_miss_rate > 0.3 { "warn" } else { "good" };
+        h.push_str(&metric_card("DTLB Miss Rate", &format!("{:.3}%", cache.dtlb_miss_rate), dtlb_cls));
+
+        h.push_str("</div>");
+
+        // Detailed table
+        h.push_str("<table class=\"data-tbl\"><thead><tr>");
+        h.push_str("<th>Level</th><th class=\"r\">Refs</th><th class=\"r\">Misses</th><th class=\"r\">Miss Rate</th><th>Bar</th>");
+        h.push_str("</tr></thead><tbody>");
+
+        let rows = [
+            ("L1D", cache.l1d_refs, cache.l1d_misses, cache.l1d_miss_rate),
+            ("L1I", cache.l1i_refs, cache.l1i_misses, cache.l1i_miss_rate),
+            ("L2", cache.l2_refs, cache.l2_misses, cache.l2_miss_rate),
+            ("L3", cache.l3_refs, cache.l3_misses, cache.l3_miss_rate),
+            ("DTLB", cache.dtlb_refs, cache.dtlb_misses, cache.dtlb_miss_rate),
+            ("ITLB", cache.itlb_refs, cache.itlb_misses, cache.itlb_miss_rate),
+        ];
+        for (name, refs, misses, rate) in rows {
+            let color = if rate > 5.0 { "var(--critical)" } else if rate > 1.0 { "var(--warning)" } else { "var(--good)" };
+            h.push_str(&format!(
+                "<tr><td>{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{:.3}%</td><td>{}</td></tr>",
+                name, format_number(refs), format_number(misses), rate, pct_bar(rate, 80, color)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // Memory load latency
+    if let Some(ml) = snap.mem_latency_metrics.as_ref() {
+        if ml.total_samples > 0 {
+            h.push_str(&section("Memory Load Latency (IBS/PEBS)"));
+            h.push_str("<div class=\"metric-grid\">");
+            let lat_cls = if ml.avg_latency_cycles > 200.0 { "bad" } else if ml.avg_latency_cycles > 100.0 { "warn" } else { "good" };
+            h.push_str(&metric_card("Avg Latency", &format!("{:.0} cycles", ml.avg_latency_cycles), lat_cls));
+            h.push_str(&metric_card("P50", &format!("{} cy", ml.p50_latency_cycles), ""));
+            h.push_str(&metric_card("P99", &format!("{} cy", ml.p99_latency_cycles), ""));
+            h.push_str(&metric_card("Max", &format!("{} cy", ml.max_latency_cycles), ""));
+            h.push_str(&metric_card("Samples", &format_number(ml.total_samples), ""));
+            h.push_str("</div>");
+
+            // Source breakdown
+            let total = ml.loads_from_l1 + ml.loads_from_l2 + ml.loads_from_l3 + ml.loads_from_dram + ml.loads_from_other;
+            if total > 0 {
+                h.push_str("<table class=\"data-tbl\"><thead><tr><th>Source</th><th class=\"r\">Loads</th><th class=\"r\">%</th><th>Bar</th></tr></thead><tbody>");
+                let sources = [
+                    ("L1", ml.loads_from_l1),
+                    ("L2", ml.loads_from_l2),
+                    ("L3", ml.loads_from_l3),
+                    ("DRAM", ml.loads_from_dram),
+                    ("Other", ml.loads_from_other),
+                ];
+                for (name, count) in sources {
+                    let pct = count as f64 / total as f64 * 100.0;
+                    let color = if name == "DRAM" { "var(--critical)" } else { "var(--info)" };
+                    h.push_str(&format!(
+                        "<tr><td>{}</td><td class=\"r\">{}</td><td class=\"r\">{:.1}%</td><td>{}</td></tr>",
+                        name, format_number(count), pct, pct_bar(pct, 100, color)
+                    ));
+                }
+                h.push_str("</tbody></table>");
+            }
+        }
+    }
+
+    if h.is_empty() {
+        h.push_str("<p style=\"color:var(--comment)\">No cache data available.</p>");
+    }
+    h
+}
+
+// ─── Tab: Threads ─────────────────────────────────────────────────────────────
+
+fn tab_threads(snap: &BenchSnapshot) -> String {
+    let mut h = String::with_capacity(2048);
+
+    if let Some(tm) = snap.thread_metrics.as_ref() {
+        h.push_str(&section("Thread Pool"));
+        h.push_str("<div class=\"metric-grid\">");
+        h.push_str(&metric_card("Total", &tm.total_threads.to_string(), ""));
+        h.push_str(&metric_card("Active", &tm.active_threads.to_string(), "info"));
+        h.push_str("</div>");
+
+        // Thread table
+        h.push_str("<table class=\"data-tbl\"><thead><tr>");
+        h.push_str("<th>ID</th><th>Name</th><th class=\"r\">Work%</th><th>Function</th><th class=\"r\">Core</th>");
+        h.push_str("</tr></thead><tbody>");
+
+        let mut threads: Vec<_> = tm.threads.iter().collect();
+        threads.sort_by(|a, b| b.work_percent.partial_cmp(&a.work_percent).unwrap_or(std::cmp::Ordering::Equal));
+
+        for t in &threads {
+            let work_cls = if t.work_percent > 80.0 { "good" } else if t.work_percent > 20.0 { "info" } else { "" };
+            let core_str = t.cpu.map_or("--".to_string(), |c| c.to_string());
+            h.push_str(&format!(
+                "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"r\">{} <span class=\"mc-value {}\">{:.1}%</span></td><td class=\"mono\">{}</td><td class=\"r\">{}</td></tr>",
+                escape_html(&t.id), escape_html(&t.name),
+                pct_bar(t.work_percent, 60, "var(--good)"), work_cls, t.work_percent,
+                escape_html(&t.function), core_str
+            ));
+        }
+        h.push_str("</tbody></table>");
+    } else {
+        h.push_str("<p style=\"color:var(--comment)\">No thread data available.</p>");
+    }
+    h
+}
+
+// ─── Tab: Analysis ────────────────────────────────────────────────────────────
+
+fn tab_analysis(
+    bottlenecks: &[crate::analysis::Bottleneck],
+    insights: &[crate::analysis::insights::Insight],
+) -> String {
+    let mut h = String::with_capacity(2048);
+
+    // Bottlenecks
+    if !bottlenecks.is_empty() {
+        h.push_str(&section("Bottlenecks (TMA)"));
+        h.push_str("<table class=\"data-tbl\"><thead><tr>");
+        h.push_str("<th>Type</th><th>Location</th><th class=\"r\">Impact</th><th>Bar</th>");
+        h.push_str("</tr></thead><tbody>");
+        for b in bottlenecks {
+            let type_str = format!("{:?}", b.type_);
+            let color = if b.impact_percent > 30.0 { "var(--critical)" } else { "var(--warning)" };
+            h.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td class=\"r\">{:.1}%</td><td>{}</td></tr>",
+                escape_html(&type_str), escape_html(&b.location), b.impact_percent,
+                pct_bar(b.impact_percent, 80, color)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // Insights
+    if !insights.is_empty() {
+        h.push_str(&section("Insights"));
+        for ins in insights {
+            let cls = severity_class(&ins.severity);
+            let sev_label = match ins.severity {
+                crate::analysis::Severity::Critical => "CRITICAL",
+                crate::analysis::Severity::Warning => "WARNING",
+                crate::analysis::Severity::Info => "INFO",
+            };
+            h.push_str(&format!(
+                "<div class=\"insight-card {}\"><span class=\"ic-sev {}\">{}</span><div class=\"ic-msg\">{}</div><div class=\"ic-sug\">{}</div></div>",
+                cls, cls, sev_label, escape_html(&ins.message), escape_html(&ins.suggestion)
+            ));
+        }
+    }
+
+    if bottlenecks.is_empty() && insights.is_empty() {
+        h.push_str("<p style=\"color:var(--comment)\">No analysis data available.</p>");
+    }
+    h
+}
+
+// ─── Tab: Senses ──────────────────────────────────────────────────────────────
+
+fn tab_senses(snap: &BenchSnapshot) -> String {
+    let mut h = String::with_capacity(4096);
+
+    let senses = match snap.sensory_snapshot.as_ref() {
+        Some(s) => s,
+        None => {
+            h.push_str("<p style=\"color:var(--comment)\">No sensory data available.</p>");
+            return h;
+        }
+    };
+
+    // Identity
+    let id = &senses.identity;
+    h.push_str(&section("Identity"));
+    h.push_str("<div class=\"metric-grid\">");
+    h.push_str(&metric_card("PID", &id.pid.to_string(), ""));
+    h.push_str(&metric_card("Threads", &id.threads.to_string(), ""));
+    h.push_str(&metric_card("Executable", &id.exe, ""));
+    h.push_str("</div>");
+
+    // Memory
+    let mem = &senses.memory;
+    h.push_str(&section("Memory Map"));
+    h.push_str("<div class=\"metric-grid\">");
+    h.push_str(&metric_card("RSS", &format_bytes(mem.aggregate.rss_bytes), ""));
+    h.push_str(&metric_card("PSS", &format_bytes(mem.aggregate.pss_bytes), ""));
+    h.push_str(&metric_card("Anonymous", &format_bytes(mem.aggregate.anonymous_bytes), ""));
+    h.push_str(&metric_card("Regions", &mem.regions.len().to_string(), ""));
+    h.push_str(&metric_card("Page Faults (minor)", &format_number(mem.page_faults_minor), ""));
+    h.push_str(&metric_card("Page Faults (major)", &format_number(mem.page_faults_major), ""));
+    h.push_str("</div>");
+
+    // Files
+    let files = &senses.files;
+    h.push_str(&section("File Descriptors"));
+    h.push_str("<div class=\"metric-grid\">");
+    h.push_str(&metric_card("Open FDs", &files.open_fds.len().to_string(), ""));
+    {
+        let io = &files.io_counters;
+        h.push_str(&metric_card("Disk Read", &format_bytes(io.disk_read_bytes), ""));
+        h.push_str(&metric_card("Disk Write", &format_bytes(io.disk_write_bytes), ""));
+    }
+    h.push_str("</div>");
+
+    if !files.open_fds.is_empty() {
+        h.push_str("<table class=\"data-tbl\"><thead><tr><th>FD</th><th>Type</th><th>Path/Target</th></tr></thead><tbody>");
+        for fd in files.open_fds.iter().take(30) {
+            h.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td class=\"mono\">{}</td></tr>",
+                fd.fd, fd.fd_type, escape_html(&fd.path)
+            ));
+        }
+        if files.open_fds.len() > 30 {
+            h.push_str(&format!("<tr><td colspan=\"3\" style=\"color:var(--comment)\">... and {} more</td></tr>", files.open_fds.len() - 30));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // Network
+    let net = &senses.network;
+    h.push_str(&section("Network"));
+    h.push_str("<div class=\"metric-grid\">");
+    h.push_str(&metric_card("TCP Conns", &net.summary.tcp_established.to_string(), ""));
+    h.push_str(&metric_card("TX Bytes", &format_bytes(net.summary.tx_bytes), ""));
+    h.push_str(&metric_card("RX Bytes", &format_bytes(net.summary.rx_bytes), ""));
+    if net.summary.tcp_retransmit_count > 0 {
+        h.push_str(&metric_card("Retransmits", &net.summary.tcp_retransmit_count.to_string(), "warn"));
+    }
+    h.push_str("</div>");
+
+    // Scheduler
+    let sched = &senses.scheduler;
+    h.push_str(&section("Scheduler"));
+    h.push_str("<div class=\"metric-grid\">");
+    h.push_str(&metric_card("Vol CS", &format_number(sched.process.voluntary_switches), ""));
+    h.push_str(&metric_card("Invol CS", &format_number(sched.process.involuntary_switches), ""));
+    h.push_str(&metric_card("Run Time", &format!("{:.1}ms", sched.process.run_time_ns as f64 / 1e6), ""));
+    h.push_str(&metric_card("Wait Time", &format!("{:.1}ms", sched.process.wait_time_ns as f64 / 1e6), ""));
+    h.push_str("</div>");
+
+    // Health
+    let health = &senses.health;
+    h.push_str(&section("Health"));
+    h.push_str("<div class=\"metric-grid\">");
+    let oom_cls = if health.oom_kill_us > 0 { "bad" } else { "good" };
+    h.push_str(&metric_card("OOM Kill", &health.oom_kill_us.to_string(), oom_cls));
+    h.push_str(&metric_card("Fatal Signals", &health.signal_fatal_count.to_string(), if health.signal_fatal_count > 0 { "bad" } else { "good" }));
+    h.push_str("</div>");
+
+    h
+}
+
+// ─── Tab: Regions ─────────────────────────────────────────────────────────────
+
+fn tab_regions(
+    #[cfg(feature = "profiling")]
+    region_tree: Option<&crate::regions::RegionNode>,
+) -> String {
+    let mut h = String::with_capacity(2048);
+
+    #[cfg(feature = "profiling")]
+    {
+        match region_tree {
+            Some(root) if !root.children.is_empty() => {
+                h.push_str(&section("Region Tree"));
+                h.push_str("<div class=\"region-tree\">");
+                for child in &root.children {
+                    render_region_node(&mut h, child, root.counters.cycles, 0);
+                }
+                h.push_str("</div>");
+            }
+            _ => {
+                h.push_str("<p style=\"color:var(--comment)\">No region data. Use <code>region!(\"name\", { ... })</code> or <code>#[profile]</code> to instrument code.</p>");
+            }
+        }
+    }
+
+    #[cfg(not(feature = "profiling"))]
+    {
+        h.push_str("<p style=\"color:var(--comment)\">Region profiling requires the <code>profiling</code> feature.</p>");
+    }
+
+    h
+}
+
+#[cfg(feature = "profiling")]
+fn render_region_node(h: &mut String, node: &crate::regions::RegionNode, total_cycles: u64, depth: u32) {
+    let ipc = node.counters.ipc();
+    let ipc_cls = ipc_class(ipc);
+    let cycle_pct = if total_cycles > 0 {
+        node.counters.cycles as f64 / total_cycles as f64 * 100.0
+    } else { 0.0 };
+    let has_children = !node.children.is_empty();
+    let collapse_cls = if has_children { "" } else { " collapsed" };
+
+    h.push_str(&format!("<div class=\"region-node\" style=\"margin-left:{}px\">", depth * 16));
+    h.push_str(&format!("<div class=\"region-hdr{}\">", collapse_cls));
+    if has_children {
+        h.push_str("<span class=\"region-arrow\">&#9660;</span>");
+    } else {
+        h.push_str("<span class=\"region-arrow\" style=\"visibility:hidden\">&#9660;</span>");
+    }
+    h.push_str(&format!(
+        "<span class=\"region-name\">{}</span> ",
+        escape_html(&node.name)
+    ));
+    h.push_str(&format!(
+        "<span class=\"region-ipc mc-value {}\">{:.2} IPC</span>",
+        ipc_cls, ipc
+    ));
+    h.push_str(&format!(
+        " <span style=\"color:var(--comment)\">{:.1}% &bull; {} cy &bull; {} calls</span>",
+        cycle_pct, format_number(node.counters.cycles), format_number(node.call_count)
+    ));
+    h.push_str("</div>");
+
+    // Details
+    h.push_str("<div class=\"region-detail\">");
+    h.push_str(&format!("Wall: {:.1}ms", node.counters.wall_time_ns as f64 / 1e6));
+    h.push_str(&format!(" &bull; Instr: {}", format_number(node.counters.instructions)));
+    if node.counters.l1d_misses > 0 {
+        h.push_str(&format!(" &bull; L1D miss: {}", format_number(node.counters.l1d_misses)));
+    }
+    if node.counters.llc_misses > 0 {
+        h.push_str(&format!(" &bull; LLC miss: {}", format_number(node.counters.llc_misses)));
+    }
+    if node.counters.alloc_count > 0 {
+        h.push_str(&format!(" &bull; Allocs: {} ({})", format_number(node.counters.alloc_count), format_bytes(node.counters.alloc_bytes)));
+    }
+    h.push_str("</div>");
+
+    // Children
+    if has_children {
+        h.push_str("<div class=\"region-children\">");
+        for child in &node.children {
+            render_region_node(h, child, total_cycles, depth + 1);
+        }
+        h.push_str("</div>");
+    }
+    h.push_str("</div>");
+}
+
+// ─── Tab: eBPF ────────────────────────────────────────────────────────────────
+
+fn tab_ebpf(snap: &BenchSnapshot) -> String {
+    let mut h = String::with_capacity(4096);
+
+    let ebpf = match snap.ebpf_snapshot.as_ref() {
+        Some(e) => e,
+        None => {
+            h.push_str("<p style=\"color:var(--comment)\">No eBPF data. Enable the <code>ebpf</code> feature and run as root.</p>");
+            return h;
+        }
+    };
+
+    // Syscall stats
+    if !ebpf.syscall_stats.is_empty() {
+        h.push_str(&section("Syscall Latency"));
+        h.push_str("<div class=\"metric-grid\">");
+        h.push_str(&metric_card("Total Syscalls", &format_number(ebpf.total_syscalls), ""));
+        h.push_str(&metric_card("In-Kernel Time", &format!("{:.1}ms", ebpf.total_syscall_ns as f64 / 1e6), ""));
+        h.push_str("</div>");
+
+        h.push_str("<table class=\"data-tbl\"><thead><tr>");
+        h.push_str("<th>Syscall</th><th class=\"r\">Count</th><th class=\"r\">Total</th><th class=\"r\">Avg</th><th class=\"r\">Max</th>");
+        h.push_str("</tr></thead><tbody>");
+        for sc in ebpf.syscall_stats.iter().take(20) {
+            h.push_str(&format!(
+                "<tr><td class=\"mono\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
+                escape_html(&sc.name), format_number(sc.count),
+                format_ns(sc.total_ns), format_ns(sc.avg_ns), format_ns(sc.max_ns)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // Off-CPU stacks
+    if !ebpf.offcpu_stacks.is_empty() {
+        h.push_str(&section("Off-CPU Stacks"));
+        h.push_str("<div class=\"metric-grid\">");
+        h.push_str(&metric_card("Context Switches", &format_number(ebpf.total_context_switches), ""));
+        h.push_str(&metric_card("Off-CPU Time", &format!("{:.1}ms", ebpf.total_offcpu_ns as f64 / 1e6), ""));
+        h.push_str("</div>");
+
+        h.push_str("<table class=\"data-tbl\"><thead><tr>");
+        h.push_str("<th>Stack</th><th class=\"r\">Count</th><th class=\"r\">Total</th><th class=\"r\">Max</th>");
+        h.push_str("</tr></thead><tbody>");
+        for entry in ebpf.offcpu_stacks.iter().take(15) {
+            let stack = if entry.stack_folded.len() > 80 {
+                format!("...{}", &entry.stack_folded[entry.stack_folded.len()-77..])
+            } else {
+                entry.stack_folded.clone()
+            };
+            let cls = if entry.total_ns > 10_000_000 { " style=\"color:var(--warning)\"" } else { "" };
+            h.push_str(&format!(
+                "<tr><td class=\"mono\"{}>{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
+                cls, escape_html(&stack), format_number(entry.count),
+                format_ns(entry.total_ns), format_ns(entry.max_ns)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // Lock contentions
+    if !ebpf.lock_contentions.is_empty() {
+        h.push_str(&section("Lock Contentions"));
+        h.push_str("<div class=\"metric-grid\">");
+        h.push_str(&metric_card("Lock Waits", &format_number(ebpf.total_lock_waits), ""));
+        h.push_str(&metric_card("Total Wait", &format!("{:.1}ms", ebpf.total_lock_wait_ns as f64 / 1e6), ""));
+        h.push_str("</div>");
+
+        h.push_str("<table class=\"data-tbl\"><thead><tr>");
+        h.push_str("<th>Address</th><th>Stack</th><th class=\"r\">Count</th><th class=\"r\">Total Wait</th><th class=\"r\">Max Wait</th>");
+        h.push_str("</tr></thead><tbody>");
+        for lock in ebpf.lock_contentions.iter().take(10) {
+            let stack = if lock.stack_folded.len() > 60 {
+                format!("...{}", &lock.stack_folded[lock.stack_folded.len()-57..])
+            } else {
+                lock.stack_folded.clone()
+            };
+            h.push_str(&format!(
+                "<tr><td class=\"mono\">{:#x}</td><td class=\"mono\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
+                lock.addr, escape_html(&stack), format_number(lock.count),
+                format_ns(lock.total_wait_ns), format_ns(lock.max_wait_ns)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    if ebpf.syscall_stats.is_empty() && ebpf.offcpu_stacks.is_empty() && ebpf.lock_contentions.is_empty() {
+        h.push_str("<p style=\"color:var(--comment)\">eBPF profiler attached but no events captured yet.</p>");
+    }
+
+    h
+}
+
+// ─── Public convenience wrappers for live dashboard tab refresh ───────────────
+
+/// Render overview tab from snapshot only (live mode).
+pub fn tab_overview_from_snapshot(snap: &BenchSnapshot) -> String {
+    tab_overview(snap)
+}
+
+/// Render CPU tab from snapshot only (no attributed functions in live mode).
+pub fn tab_cpu_from_snapshot(snap: &BenchSnapshot) -> String {
+    tab_cpu(snap, &[])
+}
+
+/// Render cache tab from snapshot.
+pub fn tab_cache_from_snapshot(snap: &BenchSnapshot) -> String {
+    tab_cache(snap)
+}
+
+/// Render threads tab from snapshot.
+pub fn tab_threads_from_snapshot(snap: &BenchSnapshot) -> String {
+    tab_threads(snap)
+}
+
+/// Render analysis tab from cached analysis data.
+#[cfg(feature = "server")]
+pub fn tab_analysis_from_cache(cache: &crate::server::state::AnalysisCache) -> String {
+    tab_analysis(&cache.bottlenecks, &cache.insights)
+}
+
+/// Render senses tab from snapshot.
+pub fn tab_senses_from_snapshot(snap: &BenchSnapshot) -> String {
+    tab_senses(snap)
+}
+
+/// Render regions tab from live registry (not snapshot).
+pub fn tab_regions_live() -> String {
+    #[cfg(feature = "profiling")]
+    {
+        let tree = crate::regions::RegionRegistry::global().merged_tree();
+        let tree_ref = if tree.children.is_empty() { None } else { Some(&tree) };
+        tab_regions(tree_ref)
+    }
+    #[cfg(not(feature = "profiling"))]
+    {
+        tab_regions()
+    }
+}
+
+/// Render eBPF tab from snapshot.
+pub fn tab_ebpf_from_snapshot(snap: &BenchSnapshot) -> String {
+    tab_ebpf(snap)
+}
