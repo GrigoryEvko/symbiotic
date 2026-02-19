@@ -91,13 +91,26 @@ pub fn disassemble_hot_functions(
         }
     };
 
-    let functions = extract_functions(&elf, &elf_data);
+    let mut functions = extract_functions(&elf, &elf_data);
     if functions.is_empty() {
         eprintln!("[disasm] No function symbols found in ELF");
         return Vec::new();
     }
 
-    // 3. Rank functions by total sample count
+    // 2b. PIE/ASLR: ELF symbol addresses are image-relative, but PMU sample IPs
+    // are absolute virtual addresses. Lift all ELF addresses into runtime space
+    // so everything (function ranges, decoded insn addrs, sample IPs, blazesym)
+    // operates in the same address domain.
+    let base_addr = exe_base_address();
+    if base_addr > 0 {
+        eprintln!("[disasm] PIE base=0x{:x}, lifting {} symbols to runtime space",
+            base_addr, functions.len());
+        for func in &mut functions {
+            func.addr += base_addr;
+        }
+    }
+
+    // 3. Rank functions by total sample count (both in runtime address space now)
     let ranked = rank_functions(&functions, ip_histograms);
     let hot_functions: Vec<&ElfFunction> = ranked.into_iter().take(top_n).collect();
 
@@ -363,4 +376,38 @@ fn rank_functions<'a>(
 
     scored.sort_by(|a, b| b.1.cmp(&a.1));
     scored.into_iter().map(|(f, _)| f).collect()
+}
+
+// ─── PIE / ASLR base address ─────────────────────────────────────────────
+
+/// Read the executable's load base address from `/proc/self/maps`.
+///
+/// For PIE binaries, the kernel applies ASLR, loading the image at a random
+/// base. We need this offset to convert ELF-relative addresses to the runtime
+/// virtual addresses seen by PMU sampling.
+///
+/// Returns 0 for non-PIE binaries or if the base cannot be determined.
+fn exe_base_address() -> u64 {
+    let maps = match std::fs::read_to_string("/proc/self/maps") {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let exe_path = match std::fs::read_link("/proc/self/exe") {
+        Ok(p) => p.to_string_lossy().to_string(),
+        Err(_) => return 0,
+    };
+
+    // Find the first mapping of our executable (lowest address = load base)
+    for line in maps.lines() {
+        if !line.contains(&exe_path) {
+            continue;
+        }
+        // Format: "start-end perms offset dev inode pathname"
+        if let Some(start_hex) = line.split('-').next() {
+            if let Ok(addr) = u64::from_str_radix(start_hex.trim(), 16) {
+                return addr;
+            }
+        }
+    }
+    0
 }
