@@ -1,0 +1,90 @@
+{
+  "name": "vscode-symbiot",
+  "displayName": "Symbiot",
+  "description": "Inline per-line hardware performance metrics from .symbiot trace files",
+  "version": "0.1.0",
+  "publisher": "symbiot",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Debuggers",
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "profiling",
+    "performance",
+    "PMU",
+    "hardware counters",
+    "cycles",
+    "cache misses"
+  ],
+  "activationEvents": [
+    "workspaceContains:**/*.symbiot"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "symbiot.loadTrace",
+        "title": "Symbiot: Load Trace File"
+      },
+      {
+        "command": "symbiot.goToHottest",
+        "title": "Symbiot: Go to Hottest Line"
+      },
+      {
+        "command": "symbiot.toggleDecorations",
+        "title": "Symbiot: Toggle Decorations"
+      },
+      {
+        "command": "symbiot.clearTrace",
+        "title": "Symbiot: Clear Trace"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "symbiot.goToHottest",
+        "key": "ctrl+shift+h",
+        "mac": "cmd+shift+h"
+      }
+    ],
+    "configuration": {
+      "title": "Symbiot",
+      "properties": {
+        "symbiot.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable inline hardware performance decorations"
+        },
+        "symbiot.minCyclePct": {
+          "type": "number",
+          "default": 0.1,
+          "description": "Hide lines with cycle percentage below this threshold"
+        },
+        "symbiot.showEstimatedEvents": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show estimated event counts (samples × period) instead of raw sample counts"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "package": "npx @vscode/vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^18.19.130",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.5.0"
+  },
+  "dependencies": {
+    "fzstd": "^0.1.1"
+  }
+}
