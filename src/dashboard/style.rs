@@ -313,8 +313,10 @@ body {
   padding-right: 24px;
 }
 
-/* Line highlight (hovered / navigated) */
+/* Line highlight (hovered / navigated / pinned) */
 .code-table tr.highlight td { background: var(--line-hl) !important; }
+.code-table tr.pinned td { background: var(--selection) !important; }
+.code-table tr.pinned td.ln { color: var(--accent); font-weight: 600; }
 .code-table tr:hover td { background: rgba(54, 52, 55, 0.5); }
 .code-table tr.hot-line td { /* heat level set via inline style */ }
 .code-table tr.hot-line .heat-bar { animation: heat-pulse 2.5s ease-in-out infinite; }
@@ -553,6 +555,11 @@ body {
   box-shadow: 0 4px 12px rgba(0,0,0,0.4);
   max-width: 320px;
 }
+.line-tooltip.sticky {
+  pointer-events: auto;
+  border-color: var(--accent);
+  box-shadow: 0 4px 16px rgba(0,0,0,0.5);
+}
 .line-tooltip .tt-hdr { color: var(--fg); font-weight: 600; margin-bottom: 4px; }
 .line-tooltip .tt-row { display: flex; justify-content: space-between; gap: 16px; }
 .line-tooltip .tt-lbl { color: var(--fg-dim); }
@@ -659,6 +666,35 @@ body {
 #sidebar:hover::after {
   background: var(--accent);
 }
+
+/* ─── Empty State (no-data placeholders) ─────────────── */
+.empty-state {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 32px 16px; text-align: center; color: var(--comment);
+}
+.es-icon {
+  font-size: 32px; margin-bottom: 8px; opacity: 0.6;
+  filter: grayscale(60%);
+}
+.es-title {
+  font-size: 14px; font-weight: 600; color: var(--fg-dim);
+  margin-bottom: 6px;
+}
+.es-detail {
+  font-size: 12px; color: var(--comment); max-width: 400px; line-height: 1.6;
+}
+.es-detail code {
+  background: var(--bg-darker); padding: 1px 4px; border-radius: 3px;
+  font-size: 11px; color: var(--fg-dim);
+}
+
+/* Clickable hot-line links in CPU tab */
+.hot-line-link {
+  color: var(--fn);
+  cursor: pointer;
+  text-decoration: none;
+}
+.hot-line-link:hover { text-decoration: underline; color: var(--accent); }
 
 /* ─── Print Styles ─────────────────────────────────────── */
 @media print {

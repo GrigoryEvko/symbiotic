@@ -9,6 +9,11 @@ use crate::bench_integration::BenchSnapshot;
 use crate::display::{format_bytes, format_number};
 use super::shell::escape_html;
 
+/// Maximum recursion depth for rendering region trees.
+/// Prevents stack overflow and unreadable nesting in pathological inputs.
+#[cfg(feature = "profiling")]
+const MAX_REGION_DEPTH: u32 = 16;
+
 /// Render all 8 profiling panel tabs from a snapshot + analysis data.
 ///
 /// Returns `Vec<(&str, String)>` — tab ID and HTML fragment for each.
@@ -19,10 +24,17 @@ pub fn render_all_panels(
     attributed_fns: &[crate::correlation::attribution::AttributedFunction],
     #[cfg(feature = "profiling")]
     region_tree: Option<&crate::regions::RegionNode>,
+    #[cfg(feature = "line-profiler")]
+    hot_lines: &[crate::line_profiler::symbiot::HotLine],
 ) -> Vec<(&'static str, String)> {
     vec![
         ("overview", tab_overview(snapshot)),
-        ("cpu", tab_cpu(snapshot, attributed_fns)),
+        ("cpu", tab_cpu(
+            snapshot,
+            attributed_fns,
+            #[cfg(feature = "line-profiler")]
+            hot_lines,
+        )),
         ("cache", tab_cache(snapshot)),
         ("threads", tab_threads(snapshot)),
         ("analysis", tab_analysis(bottlenecks, insights)),
@@ -80,6 +92,65 @@ fn severity_class(sev: &crate::analysis::Severity) -> &'static str {
     }
 }
 
+fn severity_ord(sev: &crate::analysis::Severity) -> u8 {
+    match sev {
+        crate::analysis::Severity::Critical => 2,
+        crate::analysis::Severity::Warning => 1,
+        crate::analysis::Severity::Info => 0,
+    }
+}
+
+/// Truncate a string to `max_chars` on a character boundary, appending "..."
+/// if the string was shortened. Safe for multi-byte UTF-8.
+fn truncate_safe(s: &str, max_chars: usize) -> String {
+    let char_count = s.chars().count();
+    if char_count <= max_chars {
+        return s.to_string();
+    }
+    // Find the byte offset at (max_chars - 3) characters
+    let trunc_at = max_chars.saturating_sub(3);
+    let byte_offset = s.char_indices()
+        .nth(trunc_at)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    format!("{}...", &s[..byte_offset])
+}
+
+/// Truncate a folded stack trace, keeping the leaf (rightmost) function.
+/// Splits on ';' delimiter and drops callers from the left until it fits.
+fn truncate_stack_keep_leaf(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    // Split on ';', keep frames from the right until budget exhausted
+    let frames: Vec<&str> = s.split(';').collect();
+    let mut kept = Vec::new();
+    let mut budget = max_chars.saturating_sub(4); // room for "...;"
+    for frame in frames.iter().rev() {
+        let frame_len = frame.chars().count();
+        let needed = if kept.is_empty() { frame_len } else { frame_len + 1 }; // +1 for ';'
+        if needed > budget {
+            break;
+        }
+        budget -= needed;
+        kept.push(*frame);
+    }
+    kept.reverse();
+    if kept.len() < frames.len() {
+        format!("...;{}", kept.join(";"))
+    } else {
+        kept.join(";")
+    }
+}
+
+/// Render an empty state message with an icon and explanation.
+fn empty_state(icon: &str, title: &str, detail: &str) -> String {
+    format!(
+        "<div class=\"empty-state\"><div class=\"es-icon\">{}</div><div class=\"es-title\">{}</div><div class=\"es-detail\">{}</div></div>",
+        icon, escape_html(title), detail
+    )
+}
+
 // ─── Tab: Overview ────────────────────────────────────────────────────────────
 
 fn tab_overview(snap: &BenchSnapshot) -> String {
@@ -97,6 +168,16 @@ fn tab_overview(snap: &BenchSnapshot) -> String {
         if let Some(bmr) = ps.branch_miss_rate {
             let cls = if bmr > 0.05 { "bad" } else if bmr > 0.02 { "warn" } else { "good" };
             h.push_str(&metric_card("Branch Miss", &format!("{:.2}%", bmr * 100.0), cls));
+        }
+    }
+
+    // Off-CPU percentage (FIX #8: show off-CPU in overview when available)
+    if let Some(offcpu) = snap.offcpu_metrics.as_ref() {
+        if offcpu.estimated_offcpu_percent > 0.0 {
+            let cls = if offcpu.estimated_offcpu_percent > 30.0 { "bad" }
+                else if offcpu.estimated_offcpu_percent > 10.0 { "warn" }
+                else { "good" };
+            h.push_str(&metric_card("Off-CPU", &format!("{:.1}%", offcpu.estimated_offcpu_percent), cls));
         }
     }
 
@@ -188,7 +269,12 @@ fn tab_overview(snap: &BenchSnapshot) -> String {
 
 // ─── Tab: CPU ─────────────────────────────────────────────────────────────────
 
-fn tab_cpu(snap: &BenchSnapshot, attributed_fns: &[crate::correlation::attribution::AttributedFunction]) -> String {
+fn tab_cpu(
+    snap: &BenchSnapshot,
+    attributed_fns: &[crate::correlation::attribution::AttributedFunction],
+    #[cfg(feature = "line-profiler")]
+    hot_lines: &[crate::line_profiler::symbiot::HotLine],
+) -> String {
     let mut h = String::with_capacity(4096);
 
     // Pipeline
@@ -228,7 +314,7 @@ fn tab_cpu(snap: &BenchSnapshot, attributed_fns: &[crate::correlation::attributi
         }
     }
 
-    // Attributed hot functions
+    // Attributed hot functions (FIX #4: unicode-safe truncation)
     if !attributed_fns.is_empty() {
         h.push_str(&section("Hot Functions (attributed)"));
         h.push_str("<table class=\"data-tbl\"><thead><tr>");
@@ -236,7 +322,7 @@ fn tab_cpu(snap: &BenchSnapshot, attributed_fns: &[crate::correlation::attributi
         h.push_str("<th class=\"r\">IPC</th><th class=\"r\">L1D Miss</th><th class=\"r\">L3 Miss</th><th class=\"r\">Pressure</th>");
         h.push_str("</tr></thead><tbody>");
         for f in attributed_fns {
-            let name = if f.name.len() > 40 { format!("{}...", &f.name[..37]) } else { f.name.clone() };
+            let name = truncate_safe(&f.name, 40);
             let press = match f.cache_pressure {
                 crate::correlation::attribution::CachePressure::Low => "<span class=\"mc-value good\">OK</span>",
                 crate::correlation::attribution::CachePressure::Moderate => "<span class=\"mc-value warn\">!!</span>",
@@ -246,6 +332,38 @@ fn tab_cpu(snap: &BenchSnapshot, attributed_fns: &[crate::correlation::attributi
                 "<tr><td class=\"mono\">{}</td><td class=\"r\">{:.1}%</td><td class=\"r\">{}</td><td class=\"r\">{:.2}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
                 escape_html(&name), f.cpu_percent, format_number(f.est_cycles),
                 f.est_ipc, format_number(f.est_l1d_misses), format_number(f.est_l3_misses), press
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // Hot Lines (FIX #11: show top 10 hottest lines from line profiler)
+    #[cfg(feature = "line-profiler")]
+    if !hot_lines.is_empty() {
+        let top_n = 10;
+        h.push_str(&section("Hot Lines (line profiler)"));
+        h.push_str("<table class=\"data-tbl\"><thead><tr>");
+        h.push_str("<th>File:Line</th><th>Function</th><th class=\"r\">Cycles%</th>");
+        h.push_str("<th class=\"r\">Cycles</th><th class=\"r\">L1D Miss</th><th class=\"r\">LLC Miss</th><th class=\"r\">Br Miss</th>");
+        h.push_str("</tr></thead><tbody>");
+        for hl in hot_lines.iter().take(top_n) {
+            // Extract just the filename from the full path
+            let filename = std::path::Path::new(&hl.file)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| hl.file.clone());
+            let loc = format!("{}:{}", filename, hl.line);
+            let func_name = truncate_safe(&hl.function, 30);
+            let pct_cls = if hl.cycle_pct > 10.0 { "bad" } else if hl.cycle_pct > 3.0 { "warn" } else { "" };
+            h.push_str(&format!(
+                "<tr><td class=\"mono\"><a href=\"#\" data-file=\"{}\" data-line=\"{}\" class=\"hot-line-link\">{}</a></td><td class=\"mono\">{}</td><td class=\"r mc-value {}\">{:.1}%</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
+                escape_html(&hl.file), hl.line,
+                escape_html(&loc), escape_html(&func_name),
+                pct_cls, hl.cycle_pct,
+                format_number(hl.metrics.cycles),
+                format_number(hl.metrics.l1d_misses),
+                format_number(hl.metrics.llc_misses),
+                format_number(hl.metrics.branch_misses),
             ));
         }
         h.push_str("</tbody></table>");
@@ -264,7 +382,12 @@ fn tab_cpu(snap: &BenchSnapshot, attributed_fns: &[crate::correlation::attributi
     }
 
     if h.is_empty() {
-        h.push_str("<p style=\"color:var(--comment)\">No CPU pipeline data available.</p>");
+        h.push_str(&empty_state(
+            "&#128202;",
+            "No CPU pipeline data",
+            "Enable the <code>pmu</code> feature for hardware counter profiling. \
+             PMU data requires <code>perf_event_paranoid &lt;= 1</code> or root.",
+        ));
     }
     h
 }
@@ -289,24 +412,30 @@ fn tab_cache(snap: &BenchSnapshot) -> String {
 
         h.push_str("</div>");
 
-        // Detailed table
+        // Detailed table (FIX #10: add cycle cost estimation column)
+        // Typical cycle penalties: L1D=4cy, L1I=4cy, L2=12cy, L3=40cy, DTLB=7cy, ITLB=7cy
+        // L1D/L1I miss penalty goes to L2 (12cy), L2 miss → L3 (40cy), L3 miss → DRAM (200cy)
+        // For each level we show misses * next-level penalty to estimate wasted cycles.
         h.push_str("<table class=\"data-tbl\"><thead><tr>");
-        h.push_str("<th>Level</th><th class=\"r\">Refs</th><th class=\"r\">Misses</th><th class=\"r\">Miss Rate</th><th>Bar</th>");
+        h.push_str("<th>Level</th><th class=\"r\">Refs</th><th class=\"r\">Misses</th><th class=\"r\">Miss Rate</th><th class=\"r\">Est. Penalty</th><th>Bar</th>");
         h.push_str("</tr></thead><tbody>");
 
-        let rows = [
-            ("L1D", cache.l1d_refs, cache.l1d_misses, cache.l1d_miss_rate),
-            ("L1I", cache.l1i_refs, cache.l1i_misses, cache.l1i_miss_rate),
-            ("L2", cache.l2_refs, cache.l2_misses, cache.l2_miss_rate),
-            ("L3", cache.l3_refs, cache.l3_misses, cache.l3_miss_rate),
-            ("DTLB", cache.dtlb_refs, cache.dtlb_misses, cache.dtlb_miss_rate),
-            ("ITLB", cache.itlb_refs, cache.itlb_misses, cache.itlb_miss_rate),
+        // (name, refs, misses, rate, miss_penalty_cycles)
+        let rows: [(&str, u64, u64, f64, u64); 6] = [
+            ("L1D", cache.l1d_refs, cache.l1d_misses, cache.l1d_miss_rate, 12),   // miss → L2
+            ("L1I", cache.l1i_refs, cache.l1i_misses, cache.l1i_miss_rate, 12),   // miss → L2
+            ("L2",  cache.l2_refs,  cache.l2_misses,  cache.l2_miss_rate,  40),    // miss → L3
+            ("L3",  cache.l3_refs,  cache.l3_misses,  cache.l3_miss_rate,  200),   // miss → DRAM
+            ("DTLB", cache.dtlb_refs, cache.dtlb_misses, cache.dtlb_miss_rate, 7),// TLB walk
+            ("ITLB", cache.itlb_refs, cache.itlb_misses, cache.itlb_miss_rate, 7),// TLB walk
         ];
-        for (name, refs, misses, rate) in rows {
+        for (name, refs, misses, rate, penalty) in rows {
             let color = if rate > 5.0 { "var(--critical)" } else if rate > 1.0 { "var(--warning)" } else { "var(--good)" };
+            let cost_cycles = misses.saturating_mul(penalty);
+            let cost_str = format!("{} cy ({}cy x {})", format_number(cost_cycles), penalty, format_number(misses));
             h.push_str(&format!(
-                "<tr><td>{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{:.3}%</td><td>{}</td></tr>",
-                name, format_number(refs), format_number(misses), rate, pct_bar(rate, 80, color)
+                "<tr><td>{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{:.3}%</td><td class=\"r\" style=\"font-size:0.85em;color:var(--comment)\">{}</td><td>{}</td></tr>",
+                name, format_number(refs), format_number(misses), rate, cost_str, pct_bar(rate, 80, color)
             ));
         }
         h.push_str("</tbody></table>");
@@ -350,7 +479,12 @@ fn tab_cache(snap: &BenchSnapshot) -> String {
     }
 
     if h.is_empty() {
-        h.push_str("<p style=\"color:var(--comment)\">No cache data available.</p>");
+        h.push_str(&empty_state(
+            "&#128451;",
+            "No cache data",
+            "Enable the <code>pmu</code> feature for cache hierarchy profiling. \
+             Requires hardware performance counters (L1, L2, L3, TLB).",
+        ));
     }
     h
 }
@@ -367,7 +501,7 @@ fn tab_threads(snap: &BenchSnapshot) -> String {
         h.push_str(&metric_card("Active", &tm.active_threads.to_string(), "info"));
         h.push_str("</div>");
 
-        // Thread table
+        // Thread table (FIX #3: wrap pct_bar and percentage in proper nested elements)
         h.push_str("<table class=\"data-tbl\"><thead><tr>");
         h.push_str("<th>ID</th><th>Name</th><th class=\"r\">Work%</th><th>Function</th><th class=\"r\">Core</th>");
         h.push_str("</tr></thead><tbody>");
@@ -379,7 +513,7 @@ fn tab_threads(snap: &BenchSnapshot) -> String {
             let work_cls = if t.work_percent > 80.0 { "good" } else if t.work_percent > 20.0 { "info" } else { "" };
             let core_str = t.cpu.map_or("--".to_string(), |c| c.to_string());
             h.push_str(&format!(
-                "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"r\">{} <span class=\"mc-value {}\">{:.1}%</span></td><td class=\"mono\">{}</td><td class=\"r\">{}</td></tr>",
+                "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"r\"><div style=\"display:flex;align-items:center;justify-content:flex-end;gap:4px\">{}<span class=\"mc-value {}\">{:.1}%</span></div></td><td class=\"mono\">{}</td><td class=\"r\">{}</td></tr>",
                 escape_html(&t.id), escape_html(&t.name),
                 pct_bar(t.work_percent, 60, "var(--good)"), work_cls, t.work_percent,
                 escape_html(&t.function), core_str
@@ -387,7 +521,12 @@ fn tab_threads(snap: &BenchSnapshot) -> String {
         }
         h.push_str("</tbody></table>");
     } else {
-        h.push_str("<p style=\"color:var(--comment)\">No thread data available.</p>");
+        h.push_str(&empty_state(
+            "&#129525;",
+            "No thread data",
+            "Enable the <code>threads</code> option in <code>ProfilerConfig</code> to monitor thread activity. \
+             Reads from <code>/proc/self/task</code>.",
+        ));
     }
     h
 }
@@ -418,10 +557,13 @@ fn tab_analysis(
         h.push_str("</tbody></table>");
     }
 
-    // Insights
+    // Insights (FIX #7: sort by severity — Critical first, then Warning, then Info)
     if !insights.is_empty() {
+        let mut sorted_insights: Vec<_> = insights.iter().collect();
+        sorted_insights.sort_by(|a, b| severity_ord(&b.severity).cmp(&severity_ord(&a.severity)));
+
         h.push_str(&section("Insights"));
-        for ins in insights {
+        for ins in sorted_insights {
             let cls = severity_class(&ins.severity);
             let sev_label = match ins.severity {
                 crate::analysis::Severity::Critical => "CRITICAL",
@@ -436,7 +578,12 @@ fn tab_analysis(
     }
 
     if bottlenecks.is_empty() && insights.is_empty() {
-        h.push_str("<p style=\"color:var(--comment)\">No analysis data available.</p>");
+        h.push_str(&empty_state(
+            "&#128269;",
+            "No analysis data",
+            "Analysis requires PMU pipeline and cache metrics. Enable the <code>pmu</code> feature \
+             and ensure hardware counters are accessible (<code>perf_event_paranoid &lt;= 1</code>).",
+        ));
     }
     h
 }
@@ -449,7 +596,13 @@ fn tab_senses(snap: &BenchSnapshot) -> String {
     let senses = match snap.sensory_snapshot.as_ref() {
         Some(s) => s,
         None => {
-            h.push_str("<p style=\"color:var(--comment)\">No sensory data available.</p>");
+            h.push_str(&empty_state(
+                "&#129504;",
+                "No sensory data",
+                "The sensory system reads from <code>/proc/self</code> (identity, memory maps, FDs, \
+                 network, scheduler). It activates automatically when the profiler starts. \
+                 Requires Linux.",
+            ));
             return h;
         }
     };
@@ -555,21 +708,40 @@ fn tab_regions(
                 h.push_str("</div>");
             }
             _ => {
-                h.push_str("<p style=\"color:var(--comment)\">No region data. Use <code>region!(\"name\", { ... })</code> or <code>#[profile]</code> to instrument code.</p>");
+                h.push_str(&empty_state(
+                    "&#127795;",
+                    "No region data",
+                    "Use <code>region!(\"name\", { ... })</code> or <code>#[profile]</code> to \
+                     instrument code regions. Regions track per-block PMU counters, wall time, \
+                     and allocation counts.",
+                ));
             }
         }
     }
 
     #[cfg(not(feature = "profiling"))]
     {
-        h.push_str("<p style=\"color:var(--comment)\">Region profiling requires the <code>profiling</code> feature.</p>");
+        h.push_str(&empty_state(
+            "&#127795;",
+            "Region profiling disabled",
+            "Compile with the <code>profiling</code> feature to enable region instrumentation.",
+        ));
     }
 
     h
 }
 
+/// Render a single region tree node recursively, with a depth limit (FIX #5).
 #[cfg(feature = "profiling")]
 fn render_region_node(h: &mut String, node: &crate::regions::RegionNode, total_cycles: u64, depth: u32) {
+    if depth >= MAX_REGION_DEPTH {
+        h.push_str(&format!(
+            "<div class=\"region-node\" style=\"margin-left:{}px\"><div class=\"region-detail\" style=\"color:var(--warning)\">... tree truncated at depth {} ...</div></div>",
+            depth * 16, MAX_REGION_DEPTH
+        ));
+        return;
+    }
+
     let ipc = node.counters.ipc();
     let ipc_cls = ipc_class(ipc);
     let cycle_pct = if total_cycles > 0 {
@@ -633,13 +805,22 @@ fn tab_ebpf(snap: &BenchSnapshot) -> String {
     let ebpf = match snap.ebpf_snapshot.as_ref() {
         Some(e) => e,
         None => {
-            h.push_str("<p style=\"color:var(--comment)\">No eBPF data. Enable the <code>ebpf</code> feature and run as root.</p>");
+            h.push_str(&empty_state(
+                "&#128029;",
+                "No eBPF data",
+                "Enable the <code>ebpf</code> feature and run as root. \
+                 eBPF captures syscall latency, off-CPU stacks, and lock contention \
+                 from kernel-side tracepoints.",
+            ));
             return h;
         }
     };
 
-    // Syscall stats
+    // Syscall stats (FIX #9: sort by total_ns descending)
     if !ebpf.syscall_stats.is_empty() {
+        let mut sorted_syscalls: Vec<_> = ebpf.syscall_stats.iter().collect();
+        sorted_syscalls.sort_by(|a, b| b.total_ns.cmp(&a.total_ns));
+
         h.push_str(&section("Syscall Latency"));
         h.push_str("<div class=\"metric-grid\">");
         h.push_str(&metric_card("Total Syscalls", &format_number(ebpf.total_syscalls), ""));
@@ -647,9 +828,9 @@ fn tab_ebpf(snap: &BenchSnapshot) -> String {
         h.push_str("</div>");
 
         h.push_str("<table class=\"data-tbl\"><thead><tr>");
-        h.push_str("<th>Syscall</th><th class=\"r\">Count</th><th class=\"r\">Total</th><th class=\"r\">Avg</th><th class=\"r\">Max</th>");
+        h.push_str("<th>Syscall</th><th class=\"r\">Count</th><th class=\"r\">Total &#9660;</th><th class=\"r\">Avg</th><th class=\"r\">Max</th>");
         h.push_str("</tr></thead><tbody>");
-        for sc in ebpf.syscall_stats.iter().take(20) {
+        for sc in sorted_syscalls.iter().take(20) {
             h.push_str(&format!(
                 "<tr><td class=\"mono\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
                 escape_html(&sc.name), format_number(sc.count),
@@ -659,7 +840,7 @@ fn tab_ebpf(snap: &BenchSnapshot) -> String {
         h.push_str("</tbody></table>");
     }
 
-    // Off-CPU stacks
+    // Off-CPU stacks (FIX #6: truncate from caller side, keep leaf function)
     if !ebpf.offcpu_stacks.is_empty() {
         h.push_str(&section("Off-CPU Stacks"));
         h.push_str("<div class=\"metric-grid\">");
@@ -671,11 +852,7 @@ fn tab_ebpf(snap: &BenchSnapshot) -> String {
         h.push_str("<th>Stack</th><th class=\"r\">Count</th><th class=\"r\">Total</th><th class=\"r\">Max</th>");
         h.push_str("</tr></thead><tbody>");
         for entry in ebpf.offcpu_stacks.iter().take(15) {
-            let stack = if entry.stack_folded.len() > 80 {
-                format!("...{}", &entry.stack_folded[entry.stack_folded.len()-77..])
-            } else {
-                entry.stack_folded.clone()
-            };
+            let stack = truncate_stack_keep_leaf(&entry.stack_folded, 80);
             let cls = if entry.total_ns > 10_000_000 { " style=\"color:var(--warning)\"" } else { "" };
             h.push_str(&format!(
                 "<tr><td class=\"mono\"{}>{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
@@ -686,7 +863,7 @@ fn tab_ebpf(snap: &BenchSnapshot) -> String {
         h.push_str("</tbody></table>");
     }
 
-    // Lock contentions
+    // Lock contentions (also use safe stack truncation)
     if !ebpf.lock_contentions.is_empty() {
         h.push_str(&section("Lock Contentions"));
         h.push_str("<div class=\"metric-grid\">");
@@ -698,11 +875,7 @@ fn tab_ebpf(snap: &BenchSnapshot) -> String {
         h.push_str("<th>Address</th><th>Stack</th><th class=\"r\">Count</th><th class=\"r\">Total Wait</th><th class=\"r\">Max Wait</th>");
         h.push_str("</tr></thead><tbody>");
         for lock in ebpf.lock_contentions.iter().take(10) {
-            let stack = if lock.stack_folded.len() > 60 {
-                format!("...{}", &lock.stack_folded[lock.stack_folded.len()-57..])
-            } else {
-                lock.stack_folded.clone()
-            };
+            let stack = truncate_stack_keep_leaf(&lock.stack_folded, 60);
             h.push_str(&format!(
                 "<tr><td class=\"mono\">{:#x}</td><td class=\"mono\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
                 lock.addr, escape_html(&stack), format_number(lock.count),
@@ -713,7 +886,13 @@ fn tab_ebpf(snap: &BenchSnapshot) -> String {
     }
 
     if ebpf.syscall_stats.is_empty() && ebpf.offcpu_stacks.is_empty() && ebpf.lock_contentions.is_empty() {
-        h.push_str("<p style=\"color:var(--comment)\">eBPF profiler attached but no events captured yet.</p>");
+        h.push_str(&empty_state(
+            "&#128029;",
+            "eBPF profiler attached but no events captured",
+            "The eBPF probes are loaded but no syscall, scheduling, or lock events \
+             were observed during the profiling window. This can happen for short \
+             compute-only workloads.",
+        ));
     }
 
     h
@@ -726,9 +905,14 @@ pub fn tab_overview_from_snapshot(snap: &BenchSnapshot) -> String {
     tab_overview(snap)
 }
 
-/// Render CPU tab from snapshot only (no attributed functions in live mode).
+/// Render CPU tab from snapshot only (no attributed functions or hot lines in live mode).
 pub fn tab_cpu_from_snapshot(snap: &BenchSnapshot) -> String {
-    tab_cpu(snap, &[])
+    tab_cpu(
+        snap,
+        &[],
+        #[cfg(feature = "line-profiler")]
+        &[],
+    )
 }
 
 /// Render cache tab from snapshot.

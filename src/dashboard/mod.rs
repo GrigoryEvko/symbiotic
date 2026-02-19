@@ -106,7 +106,7 @@ impl DashboardData {
     /// Reads source files from disk, pre-renders all panel tabs.
     #[cfg(feature = "tui")]
     pub fn from_report(data: &crate::tui::report::data::ReportData) -> Self {
-        let mut source_files = Vec::new();
+        let mut source_files: Vec<SourceFile> = Vec::new();
         let mut sample_config = SampleConfig::default();
 
         #[cfg(feature = "line-profiler")]
@@ -121,7 +121,14 @@ impl DashboardData {
                 };
 
                 for ft in &trace.files {
-                    let content = std::fs::read_to_string(&ft.path).ok();
+                    // Only read source for files that have profiling samples.
+                    // Skipping zero-sample files keeps the embedded JSON small.
+                    let has_samples = ft.totals.cycles > 0 || !ft.lines.is_empty();
+                    let content = if has_samples {
+                        std::fs::read_to_string(&ft.path).ok()
+                    } else {
+                        None
+                    };
                     let lines: BTreeMap<u32, LineMetrics> = ft.lines.iter()
                         .map(|(&line, ec)| (line, LineMetrics {
                             cycles: ec.cycles,
@@ -150,6 +157,16 @@ impl DashboardData {
             }
         }
 
+        // Sort files by total cycles descending (hottest first).
+        source_files.sort_by(|a, b| b.total_cycles.cmp(&a.total_cycles));
+
+        // Extract hot lines from line trace for the CPU tab
+        #[cfg(feature = "line-profiler")]
+        let hot_lines: Vec<crate::line_profiler::symbiot::HotLine> = data.line_trace
+            .as_ref()
+            .map(|t| t.hottest_lines.clone())
+            .unwrap_or_default();
+
         // Pre-render all 8 panel tabs from borrowed snapshot
         let panel_tabs = components::render_all_panels(
             &data.snapshot,
@@ -158,6 +175,8 @@ impl DashboardData {
             &data.attributed_fns,
             #[cfg(feature = "profiling")]
             data.region_tree.as_ref(),
+            #[cfg(feature = "line-profiler")]
+            &hot_lines,
         );
 
         DashboardData {
@@ -189,6 +208,8 @@ impl DashboardData {
             &[], // No attributed functions in live mode
             #[cfg(feature = "profiling")]
             region_tree.as_ref(),
+            #[cfg(feature = "line-profiler")]
+            &[], // No hot lines in live mode
         );
 
         DashboardData {
@@ -251,6 +272,7 @@ pub fn render_tab(
 ///
 /// Groups files by directory, sorted by total cycle samples (hottest first).
 /// Each file entry has a heat indicator badge.
+/// Strips the longest common directory prefix so paths are relative and compact.
 fn build_sidebar(files: &[SourceFile]) -> String {
     if files.is_empty() {
         return "<div class=\"ft-item\" style=\"color:var(--comment);padding:12px 16px\">No profiled source files.<br>Enable the <code>line-profiler</code> feature for per-line profiling.</div>".to_string();
@@ -262,10 +284,41 @@ fn build_sidebar(files: &[SourceFile]) -> String {
     let max_cycles = files.iter().map(|f| f.total_cycles).max().unwrap_or(1);
     let total_cycles: u64 = files.iter().map(|f| f.total_cycles).sum::<u64>().max(1);
 
-    // Group by parent directory
+    // Compute longest common directory prefix to strip absolute paths.
+    let common_prefix = {
+        let dirs: Vec<&Path> = files.iter()
+            .filter_map(|f| Path::new(&f.path).parent())
+            .collect();
+        if dirs.is_empty() {
+            std::path::PathBuf::new()
+        } else {
+            let mut prefix = dirs[0].to_path_buf();
+            for d in &dirs[1..] {
+                // Walk prefix components until they diverge
+                let common: std::path::PathBuf = prefix.components()
+                    .zip(d.components())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(a, _)| a)
+                    .collect();
+                prefix = common;
+            }
+            prefix
+        }
+    };
+    let prefix_str = common_prefix.to_string_lossy();
+    let strip_prefix = |path: &str| -> String {
+        if prefix_str.is_empty() { return path.to_string(); }
+        path.strip_prefix(prefix_str.as_ref())
+            .unwrap_or(path)
+            .trim_start_matches('/')
+            .to_string()
+    };
+
+    // Group by parent directory (relative to common prefix)
     let mut dirs: BTreeMap<String, Vec<(usize, &SourceFile)>> = BTreeMap::new();
     for (idx, f) in files.iter().enumerate() {
-        let dir = Path::new(&f.path)
+        let rel = strip_prefix(&f.path);
+        let dir = Path::new(&rel)
             .parent()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -273,10 +326,11 @@ fn build_sidebar(files: &[SourceFile]) -> String {
     }
 
     for (dir, dir_files) in &dirs {
-        let dir_name = Path::new(dir)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| dir.clone());
+        let dir_name = if dir.is_empty() {
+            ".".to_string()
+        } else {
+            dir.clone()
+        };
 
         h.push_str(&format!(
             "<div class=\"ft-item ft-dir\"><span class=\"ft-arrow\">&#9660;</span><span class=\"ft-icon\">&#128193;</span><span class=\"ft-name\">{}</span></div>\n",
@@ -291,9 +345,13 @@ fn build_sidebar(files: &[SourceFile]) -> String {
                 .unwrap_or_else(|| f.path.clone());
             let heat = heat_level(f.total_cycles, max_cycles);
             let heat_badge = if f.total_cycles > 0 {
-                format!("<span class=\"heat-badge h{}\">{:.0}%</span>",
-                    heat,
-                    f.total_cycles as f64 / total_cycles as f64 * 100.0)
+                let pct = f.total_cycles as f64 / total_cycles as f64 * 100.0;
+                // Use 1 decimal place for small percentages, 0 for larger ones
+                if pct < 1.0 {
+                    format!("<span class=\"heat-badge h{}\">{:.1}%</span>", heat, pct)
+                } else {
+                    format!("<span class=\"heat-badge h{}\">{:.0}%</span>", heat, pct)
+                }
             } else {
                 String::new()
             };
