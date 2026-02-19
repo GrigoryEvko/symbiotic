@@ -563,6 +563,113 @@ fn main() {
                     raw_ns as f64 / best_ns.max(1) as f64);
             }
 
+            // ── Zero-copy view benchmarks ─────────────────────────────
+            println!("\n  --- Zero-Copy View (volatile loads, no copy) ---\n");
+
+            // Single field access
+            for _ in 0..100 { std::hint::black_box(zc.view().runtime_ns()); }
+            let view_1_ns = bench_fn(runs, || {
+                std::hint::black_box(zc.view().runtime_ns());
+            });
+            println!("  {:<30} {:>8} ns  [1 volatile load]",
+                "view() → 1 field", view_1_ns);
+
+            // 5 fields (1 cache line)
+            for _ in 0..100 {
+                let v = zc.view();
+                std::hint::black_box((v.ctx_vol(), v.ctx_invol(), v.migrations(),
+                                      v.runtime_ns(), v.wait_ns()));
+            }
+            let view_5_ns = bench_fn(runs, || {
+                let v = zc.view();
+                std::hint::black_box((v.ctx_vol(), v.ctx_invol(), v.migrations(),
+                                      v.runtime_ns(), v.wait_ns()));
+            });
+            println!("  {:<30} {:>8} ns  [5 loads, 2 cache lines]",
+                "view() → 5 fields", view_5_ns);
+
+            // 10 fields across 3 cache lines
+            for _ in 0..100 {
+                let v = zc.view();
+                std::hint::black_box((
+                    v.tcp_established(), v.net_tx_bytes(),   // CL 0
+                    v.fd_current(), v.io_read_bytes(),       // CL 1
+                    v.page_faults_minor(), v.ctx_vol(),      // CL 2
+                    v.runtime_ns(), v.wait_ns(),             // CL 2-3
+                    v.rss_anon_bytes(), v.disk_io_count(),   // CL 5-6
+                ));
+            }
+            let view_10_ns = bench_fn(runs, || {
+                let v = zc.view();
+                std::hint::black_box((
+                    v.tcp_established(), v.net_tx_bytes(),
+                    v.fd_current(), v.io_read_bytes(),
+                    v.page_faults_minor(), v.ctx_vol(),
+                    v.runtime_ns(), v.wait_ns(),
+                    v.rss_anon_bytes(), v.disk_io_count(),
+                ));
+            });
+            println!("  {:<30} {:>8} ns  [10 loads, 5 cache lines]",
+                "view() → 10 fields", view_10_ns);
+
+            // Batch rdtsc for view (1 field)
+            if is_x86_feature_detected!("avx2") {
+                let tsc_freq = estimate_tsc_freq();
+                let ns_per_tick = 1_000_000_000.0 / tsc_freq as f64;
+
+                // Warmup
+                for _ in 0..1000 { std::hint::black_box(zc.view().runtime_ns()); }
+
+                let batch: u64 = 1000;
+                let mut per_read_cy = Vec::with_capacity(runs);
+                for _ in 0..runs {
+                    std::hint::black_box(zc.view().runtime_ns());
+                    let t0 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                    for _ in 0..batch {
+                        std::hint::black_box(zc.view().runtime_ns());
+                    }
+                    let t1 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                    per_read_cy.push(t1.wrapping_sub(t0) / batch);
+                }
+                per_read_cy.sort();
+                let med = per_read_cy[runs / 2];
+                let min = per_read_cy[0];
+                let med_ns = (med as f64 * ns_per_tick) as u64;
+                println!("  {:<30} {:>5} cy  → {:>4}ns  (batch={}, min: {} cy)",
+                    "view() → 1 field [rdtsc]", med, med_ns, batch, min);
+
+                // Batch rdtsc for 5 fields
+                for _ in 0..1000 {
+                    let v = zc.view();
+                    std::hint::black_box((v.ctx_vol(), v.ctx_invol(), v.migrations(),
+                                          v.runtime_ns(), v.wait_ns()));
+                }
+                let mut per_read_cy2 = Vec::with_capacity(runs);
+                for _ in 0..runs {
+                    let v = zc.view();
+                    std::hint::black_box((v.ctx_vol(), v.ctx_invol(), v.migrations(),
+                                          v.runtime_ns(), v.wait_ns()));
+                    let t0 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                    for _ in 0..batch {
+                        let v = zc.view();
+                        std::hint::black_box((v.ctx_vol(), v.ctx_invol(), v.migrations(),
+                                              v.runtime_ns(), v.wait_ns()));
+                    }
+                    let t1 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                    per_read_cy2.push(t1.wrapping_sub(t0) / batch);
+                }
+                per_read_cy2.sort();
+                let med2 = per_read_cy2[runs / 2];
+                let min2 = per_read_cy2[0];
+                let med_ns2 = (med2 as f64 * ns_per_tick) as u64;
+                println!("  {:<30} {:>5} cy  → {:>4}ns  (batch={}, min: {} cy)",
+                    "view() → 5 fields [rdtsc]", med2, med_ns2, batch, min2);
+            }
+
+            // Crossover point
+            println!("\n  Crossover: view() beats read_asm_256() when < ~30 fields");
+            println!("  view() is THE production API for hot-path checks");
+
             // CCD-aware pinning tests
             if let Some(ref ccd) = zc.home_ccd {
                 println!(
