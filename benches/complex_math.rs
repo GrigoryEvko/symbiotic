@@ -77,6 +77,7 @@ fn main() {
         benchmark_name: "complex_math".to_string(),
         server_port: None,
         server_socket: None,
+        server_grpc_port: None,
     };
 
     // Initialize profiling

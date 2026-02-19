@@ -187,6 +187,9 @@ pub struct ProfilerConfig {
     /// Unix domain socket path (None = disabled). Requires `server-uds` feature.
     /// Also reads SYMBIOT_SOCK env var at startup.
     pub server_socket: Option<std::path::PathBuf>,
+    /// gRPC server port (None = disabled). Requires `server-grpc` feature.
+    /// Also reads SYMBIOT_GRPC_PORT env var at startup.
+    pub server_grpc_port: Option<u16>,
 }
 
 impl Default for ProfilerConfig {
@@ -196,6 +199,8 @@ impl Default for ProfilerConfig {
             .and_then(|s| s.parse::<u16>().ok());
         let server_socket = std::env::var("SYMBIOT_SOCK").ok()
             .map(std::path::PathBuf::from);
+        let server_grpc_port = std::env::var("SYMBIOT_GRPC_PORT").ok()
+            .and_then(|s| s.parse::<u16>().ok());
 
         Self {
             sample_interval_ms: 1,    // 1ms = 1000Hz sampling
@@ -206,6 +211,7 @@ impl Default for ProfilerConfig {
             benchmark_name: "benchmark".to_string(),
             server_port,
             server_socket,
+            server_grpc_port,
         }
     }
 }

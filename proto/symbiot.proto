@@ -1,0 +1,30 @@
+syntax = "proto3";
+package symbiot;
+
+// Query any endpoint by name — returns JSON-encoded response.
+// Same data as the HTTP/JSON server, but over gRPC/HTTP2 with streaming.
+service Symbiot {
+  // One-shot query (mirrors GET /endpoint on the HTTP server).
+  rpc Query(QueryRequest) returns (QueryResponse);
+
+  // Streaming watch — polls the endpoint at interval_ms and pushes updates.
+  // Client disconnects to stop. Minimum interval: 100ms.
+  rpc Watch(WatchRequest) returns (stream QueryResponse);
+}
+
+message QueryRequest {
+  // Endpoint name: "snapshot", "senses", "identity", "regions",
+  // "threads", "pmu", "ebpf", "analysis", "config", or "" for index.
+  string endpoint = 1;
+}
+
+message QueryResponse {
+  string endpoint = 1;
+  bytes json = 2;     // JSON-encoded payload
+  double timestamp = 3; // seconds since profiler start
+}
+
+message WatchRequest {
+  string endpoint = 1;
+  uint32 interval_ms = 2; // polling interval (clamped to ≥100ms)
+}

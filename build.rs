@@ -7,6 +7,16 @@
 fn main() {
     #[cfg(feature = "ebpf")]
     compile_bpf_programs();
+
+    #[cfg(feature = "server-grpc")]
+    compile_grpc_protos();
+}
+
+#[cfg(feature = "server-grpc")]
+fn compile_grpc_protos() {
+    println!("cargo:rerun-if-changed=proto/symbiot.proto");
+    tonic_prost_build::compile_protos("proto/symbiot.proto")
+        .expect("Failed to compile gRPC protos. Is protoc installed?");
 }
 
 #[cfg(feature = "ebpf")]

@@ -40,7 +40,10 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 # Optional: Query server (HTTP/JSON, gRPC, Unix socket)
 axum = { version = "0.8", optional = true, default-features = false, features = ["json", "tokio", "http1"] }
 tonic = { version = "0.14", optional = true }
+tonic-prost = { version = "0.14", optional = true }
 prost = { version = "0.14", optional = true }
+tokio-stream = { version = "0.1", optional = true }
+futures-core = { version = "0.3", optional = true }
 
 # Metrics collection
 sysinfo = "0.38"
@@ -115,9 +118,13 @@ html-report = []
 ebpf = ["dep:aya", "dep:aya-log", "dep:blazesym"]
 line-profiler = ["pmu", "dep:blazesym", "dep:zstd"]
 server = ["dep:axum", "tokio/net", "tokio/rt-multi-thread"]
-server-grpc = ["server", "dep:tonic", "dep:prost"]
+server-grpc = ["server", "dep:tonic", "dep:tonic-prost", "dep:prost", "dep:tokio-stream", "dep:futures-core", "dep:tonic-build", "dep:tonic-prost-build"]
 server-uds = ["server"]
 full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report", "ebpf", "line-profiler", "server", "server-uds"]
+
+[build-dependencies]
+tonic-build = { version = "0.14", optional = true }
+tonic-prost-build = { version = "0.14", optional = true }
 
 [dev-dependencies]
 rand = "0.10"
