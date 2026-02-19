@@ -42,7 +42,7 @@ sysinfo = "0.32"
 pprof = { version = "0.14", features = ["flamegraph", "criterion"] }
 
 # Serialization
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 
 # Date/time for report timestamps

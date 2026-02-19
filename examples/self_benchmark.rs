@@ -1,185 +1,232 @@
-//! Recursive self-benchmark — the organism profiles itself profiling itself.
+//! Self-benchmark — nanosecond-precision measurement of the sensory system.
 //!
-//! Each nesting level creates a BenchProfiler + RegionGuard, measures the cost
-//! of the inner profiler's report(), and shows the observer effect: how much
-//! overhead each layer of observation adds.
+//! Measures:
+//! 1. Individual /proc-based sense latencies (fallback path)
+//! 2. Zero-copy BPF mmap read latency (when `ebpf` feature enabled)
+//! 3. Full SensorySnapshot::capture() via the BPF path
+//! 4. Cache topology awareness (CCD locality effects on Zen 3)
 //!
-//! Run with: cargo run --features profiling --example self_benchmark
+//! Run:
+//!   cargo run --release --features profiling --example self_benchmark
+//!   cargo run --release --features "profiling,ebpf" --example self_benchmark
 
 use std::time::Instant;
 
-const MAX_DEPTH: usize = 3;
-
 fn main() {
-    println!("=== Deep Inspector Recursive Self-Benchmark ===\n");
-    println!("Nesting {} levels deep. The organism observes itself", MAX_DEPTH);
-    println!("observing itself observing itself...\n");
+    println!("=== Symbiot Sensory System Benchmark ===\n");
+    println!("Measuring capture latency with nanosecond precision.\n");
 
-    // Phase 1: Raw sense latency (flat, no nesting)
-    println!("--- Phase 1: Raw Sense Capture Latency ---\n");
+    let runs = 1000;
 
-    let runs = 100;
+    // ── Phase 1: Individual /proc senses (direct capture, no SensorySnapshot) ──
+    println!("--- Phase 1: /proc Fallback Path (individual senses) ---\n");
 
     let identity_ns = bench_fn(runs, || {
         std::hint::black_box(deep_inspector::senses::identity::IdentitySense::capture());
     });
-    println!("  Identity:   {:>8.1} us/capture", identity_ns as f64 / 1000.0);
+    println!(
+        "  Identity (Arc clone):  {:>8} ns  ({:.1} μs)",
+        identity_ns,
+        identity_ns as f64 / 1000.0
+    );
+
+    let identity_fast_ns = bench_fn(runs, || {
+        std::hint::black_box(deep_inspector::senses::identity::IdentitySense::capture_fast());
+    });
+    println!(
+        "  Identity (fast/Arc):   {:>8} ns  ({:.1} μs)",
+        identity_fast_ns,
+        identity_fast_ns as f64 / 1000.0
+    );
 
     let memory_ns = bench_fn(runs, || {
         std::hint::black_box(deep_inspector::senses::memory::MemorySense::capture());
     });
-    println!("  Memory:     {:>8.1} us/capture", memory_ns as f64 / 1000.0);
+    println!(
+        "  Memory (/proc):        {:>8} ns  ({:.1} μs)",
+        memory_ns,
+        memory_ns as f64 / 1000.0
+    );
 
     let files_ns = bench_fn(runs, || {
         std::hint::black_box(deep_inspector::senses::files::FileSense::capture());
     });
-    println!("  Files:      {:>8.1} us/capture", files_ns as f64 / 1000.0);
+    println!(
+        "  Files (/proc):         {:>8} ns  ({:.1} μs)",
+        files_ns,
+        files_ns as f64 / 1000.0
+    );
 
     let network_ns = bench_fn(runs, || {
         std::hint::black_box(deep_inspector::senses::network::NetworkSense::capture());
     });
-    println!("  Network:    {:>8.1} us/capture", network_ns as f64 / 1000.0);
+    println!(
+        "  Network (/proc):       {:>8} ns  ({:.1} μs)",
+        network_ns,
+        network_ns as f64 / 1000.0
+    );
 
     let scheduler_ns = bench_fn(runs, || {
         std::hint::black_box(deep_inspector::senses::scheduler::SchedulerSense::capture());
     });
-    println!("  Scheduler:  {:>8.1} us/capture", scheduler_ns as f64 / 1000.0);
+    println!(
+        "  Scheduler (/proc):     {:>8} ns  ({:.1} μs)",
+        scheduler_ns,
+        scheduler_ns as f64 / 1000.0
+    );
 
-    let full_ns = bench_fn(runs, || {
-        std::hint::black_box(deep_inspector::senses::SensorySnapshot::capture());
-    });
-    println!("  ─────────────────────────────────");
-    println!("  Full:       {:>8.1} us/capture", full_ns as f64 / 1000.0);
+    let full_proc_ns = identity_ns + memory_ns + files_ns + network_ns + scheduler_ns;
+    println!("  ─────────────────────────────────────────────");
+    println!(
+        "  Sum (all /proc):       {:>8} ns  ({:.1} μs)",
+        full_proc_ns,
+        full_proc_ns as f64 / 1000.0
+    );
 
-    // Phase 2: Recursive profiling
-    println!("\n--- Phase 2: Recursive Self-Profiling (depth {}) ---\n", MAX_DEPTH);
-    println!("Each level profiles the level below it.");
-    println!("The outermost level captures the total cost of all inner profilers.\n");
+    // ── Phase 2: Zero-copy BPF path ──────────────────────────────────
+    #[cfg(feature = "ebpf")]
+    {
+        println!("\n--- Phase 2: Zero-Copy BPF Path (mmap'd shared memory) ---\n");
 
-    let mut level_times = Vec::new();
-    recursive_profile(0, &mut level_times);
-
-    // Phase 3: Observer effect analysis
-    // level_times[0] = outermost (depth 0, includes all overhead)
-    // level_times[last] = deepest (base case, pure work)
-    println!("\n--- Phase 3: Observer Effect Analysis ---\n");
-    println!("  {:>7}  {:>12}  {:>12}  {:>14}", "Depth", "Wall Time", "Layer Cost", "Description");
-    println!("  {}  {}  {}  {}", "─".repeat(7), "─".repeat(12), "─".repeat(12), "─".repeat(30));
-
-    let n = level_times.len();
-    let base_work_ms = if n > 0 { level_times[n - 1] } else { 0.0 };
-
-    for i in 0..n {
-        let depth = i;
-        let time_ms = level_times[i];
-        // Layer cost = what THIS level added beyond the level inside it
-        let layer_cost = if i < n - 1 {
-            time_ms - level_times[i + 1]
+        // Initialize BPF senses
+        print!("  Initializing BPF sense_hub... ");
+        let init_start = Instant::now();
+        let bpf_ok = deep_inspector::senses::init_zero_copy();
+        let init_us = init_start.elapsed().as_micros();
+        if bpf_ok {
+            println!("OK ({} μs)", init_us);
         } else {
-            time_ms // base case: pure work
-        };
-        let desc = if i == n - 1 {
-            "pure work (base case)"
-        } else {
-            "profiler overhead (report + senses)"
-        };
-        println!("  {:>7}  {:>9.2} ms  {:>9.2} ms  {}",
-            depth, time_ms, layer_cost, desc);
+            println!("FAILED ({} μs) — skipping BPF benchmarks", init_us);
+            println!("\nBenchmark complete.");
+            return;
+        }
+
+        println!();
+
+        // Warm up cache lines
+        for _ in 0..100 {
+            std::hint::black_box(deep_inspector::senses::SensorySnapshot::capture());
+        }
+
+        // Full SensorySnapshot via BPF path (includes Arc<Identity> clone)
+        let zc_full_ns = bench_fn(runs, || {
+            std::hint::black_box(deep_inspector::senses::SensorySnapshot::capture());
+        });
+        println!(
+            "  Full snapshot (BPF):   {:>8} ns  ({:.1} μs)  [Arc<Identity> + mmap read]",
+            zc_full_ns,
+            zc_full_ns as f64 / 1000.0
+        );
+
+        // Raw mmap read only (bypassing identity)
+        if let Some(zc) = deep_inspector::senses::get_zero_copy_for_bench() {
+            let raw_ns = bench_fn(runs, || {
+                std::hint::black_box(zc.read());
+            });
+            println!(
+                "  Raw mmap read:         {:>8} ns           [128 bytes, 2 cache lines]",
+                raw_ns
+            );
+
+            // CCD-aware pinning tests
+            if let Some(ref ccd) = zc.home_ccd {
+                println!(
+                    "\n  CCD topology: home CPUs = {:?}",
+                    &ccd.cpus[..ccd.cpus.len().min(8)]
+                );
+
+                // Pin to first CPU in home CCD
+                let target_cpu = ccd.cpus[0];
+                let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+                unsafe {
+                    libc::CPU_SET(target_cpu as usize, &mut cpuset);
+                    libc::sched_setaffinity(
+                        0,
+                        std::mem::size_of::<libc::cpu_set_t>(),
+                        &cpuset,
+                    );
+                }
+
+                for _ in 0..100 {
+                    std::hint::black_box(zc.read());
+                }
+
+                let pinned_ns = bench_fn(runs, || {
+                    std::hint::black_box(zc.read());
+                });
+                println!(
+                    "  Pinned to CPU {:>2}:      {:>8} ns           [same-CCD L3 hit]",
+                    target_cpu, pinned_ns
+                );
+
+                // Cross-CCD read
+                let other_ccd = detect_other_ccd(target_cpu);
+                if let Some(other_cpu) = other_ccd {
+                    unsafe {
+                        let mut cpuset2: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_SET(other_cpu as usize, &mut cpuset2);
+                        libc::sched_setaffinity(
+                            0,
+                            std::mem::size_of::<libc::cpu_set_t>(),
+                            &cpuset2,
+                        );
+                    }
+
+                    for _ in 0..100 {
+                        std::hint::black_box(zc.read());
+                    }
+
+                    let cross_ns = bench_fn(runs, || {
+                        std::hint::black_box(zc.read());
+                    });
+                    println!(
+                        "  Pinned to CPU {:>2}:      {:>8} ns           [cross-CCD snoop]",
+                        other_cpu, cross_ns
+                    );
+
+                    // Restore affinity
+                    unsafe {
+                        libc::sched_setaffinity(
+                            0,
+                            std::mem::size_of::<libc::cpu_set_t>(),
+                            &cpuset,
+                        );
+                    }
+                }
+            }
+
+            // ── Phase 3: Speedup summary ─────────────────────────────────
+            println!("\n--- Phase 3: Speedup Summary ---\n");
+            let speedup = full_proc_ns as f64 / zc_full_ns.max(1) as f64;
+            println!("  /proc path (sum):    {:>8} ns  ({:.1} μs)", full_proc_ns, full_proc_ns as f64 / 1000.0);
+            println!("  Zero-copy BPF:       {:>8} ns  ({:.1} μs)", zc_full_ns, zc_full_ns as f64 / 1000.0);
+            println!("  Raw mmap read:       {:>8} ns", raw_ns);
+            println!("  Speedup (full):      {:>8.0}x", speedup);
+
+            if zc_full_ns < 50 {
+                println!("\n  *** SUB-50ns FULL SNAPSHOT — NERVOUS SYSTEM IS ALIVE ***");
+            } else if zc_full_ns < 100 {
+                println!("\n  *** SUB-100ns FULL SNAPSHOT ***");
+            } else if zc_full_ns < 1000 {
+                println!("\n  Sub-microsecond achieved ({} ns).", zc_full_ns);
+            }
+        }
     }
 
-    if n > 1 {
-        let total_overhead = level_times[0] - base_work_ms;
-        let overhead_pct = total_overhead / base_work_ms * 100.0;
-        let per_level = total_overhead / (n - 1) as f64;
-        println!("\n  Base work (depth {}):   {:.2} ms", n - 1, base_work_ms);
-        println!("  Total observer effect: {:.2} ms ({:.1}% of base work)", total_overhead, overhead_pct);
-        println!("  Per-level overhead:    {:.2} ms/level", per_level);
-        println!("  Observation layers:    {}", n - 1);
+    #[cfg(not(feature = "ebpf"))]
+    {
+        println!("\n--- Phase 2: Zero-Copy BPF Path ---\n");
+        println!("  (skipped — compile with --features ebpf to enable)\n");
     }
 
-    println!("\nRecursive self-benchmark complete.");
-}
-
-/// Recursive profiler — each level wraps the level below.
-///
-/// At MAX_DEPTH (base case): does actual compute work.
-/// At every level: creates a BenchProfiler + RegionGuard, calls the next level,
-/// then the profiler reports on drop (which is work the parent level measures).
-fn recursive_profile(depth: usize, level_times: &mut Vec<f64>) {
-    // Static region names (RegionGuard needs &str)
-    static NAMES: [&str; 8] = [
-        "depth_0", "depth_1", "depth_2", "depth_3",
-        "depth_4", "depth_5", "depth_6", "depth_7",
-    ];
-
-    let _region_name = NAMES.get(depth).copied().unwrap_or("depth_N");
-    let profiler_name = format!("recursive-depth-{}", depth);
-
-    println!("{}[depth {}] Creating profiler...",
-        "  ".repeat(depth), depth);
-
-    let start = Instant::now();
-
-    // Create profiler at this level — starts background collector
-    let profiler = deep_inspector::BenchProfiler::new(&profiler_name);
-
-    // Create region guard — PMU counters start counting
-    #[cfg(feature = "profiling")]
-    let _region = deep_inspector::RegionGuard::new(_region_name);
-
-    if depth < MAX_DEPTH {
-        // Recurse: the inner profiler's report() is "work" we measure
-        recursive_profile(depth + 1, level_times);
-    } else {
-        // Base case: actual compute work
-        println!("{}[depth {}] === BASE CASE: doing real work ===",
-            "  ".repeat(depth), depth);
-
-        do_work();
-    }
-
-    // Drop region guard before profiler reports (so our region ends cleanly)
-    #[cfg(feature = "profiling")]
-    drop(_region);
-
-    // Profiler reports — this is itself expensive work (senses, display, etc.)
-    // Parent level's profiler captures this cost
-    println!("\n{}[depth {}] Reporting...\n", "  ".repeat(depth), depth);
-    profiler.report();
-
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-    // Store times from base case outward so index 0 = deepest (pure work)
-    // We insert at the front so level_times[0] is always the base case
-    level_times.insert(0, elapsed_ms);
-
-    println!("{}[depth {}] Total time at this level: {:.2} ms\n",
-        "  ".repeat(depth), depth, elapsed_ms);
-}
-
-/// The actual workload at the deepest nesting level.
-fn do_work() {
-    // Sort 1M floats — enough to take a few ms
-    let mut data: Vec<f64> = (0..1_000_000)
-        .map(|i| (i as f64 * 0.001).sin())
-        .collect();
-    data.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
-    std::hint::black_box(&data);
-
-    // Allocation churn
-    for _ in 0..5000 {
-        let v: Vec<u8> = vec![42; 4096];
-        std::hint::black_box(&v);
-    }
-
-    // Some math
-    let total: f64 = data.iter().sum();
-    std::hint::black_box(total);
+    println!("\nBenchmark complete.");
 }
 
 /// Benchmark helper: returns median nanoseconds per call.
 fn bench_fn(n: usize, f: impl Fn()) -> u64 {
-    for _ in 0..3 { f(); } // warmup
+    for _ in 0..10 {
+        f();
+    }
     let mut times = Vec::with_capacity(n);
     for _ in 0..n {
         let start = Instant::now();
@@ -188,4 +235,50 @@ fn bench_fn(n: usize, f: impl Fn()) -> u64 {
     }
     times.sort();
     times[n / 2]
+}
+
+/// Find a CPU on a different CCD than the given CPU.
+#[cfg(feature = "ebpf")]
+fn detect_other_ccd(home_cpu: u32) -> Option<u32> {
+    let home_path = format!(
+        "/sys/devices/system/cpu/cpu{}/cache/index3/shared_cpu_list",
+        home_cpu
+    );
+    let home_cpus = std::fs::read_to_string(&home_path).ok()?;
+    let home_set: std::collections::HashSet<u32> =
+        parse_cpu_list(home_cpus.trim()).into_iter().collect();
+
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").ok()?;
+    for cpu in parse_cpu_list(online.trim()) {
+        if !home_set.contains(&cpu) {
+            return Some(cpu);
+        }
+    }
+    None
+}
+
+/// Parse "0-7,16-23" into a Vec of CPU numbers.
+#[cfg(feature = "ebpf")]
+fn parse_cpu_list(s: &str) -> Vec<u32> {
+    let mut result = Vec::new();
+    for range in s.split(',') {
+        let parts: Vec<&str> = range.split('-').collect();
+        match parts.len() {
+            1 => {
+                if let Ok(cpu) = parts[0].trim().parse::<u32>() {
+                    result.push(cpu);
+                }
+            }
+            2 => {
+                if let (Ok(start), Ok(end)) = (
+                    parts[0].trim().parse::<u32>(),
+                    parts[1].trim().parse::<u32>(),
+                ) {
+                    result.extend(start..=end);
+                }
+            }
+            _ => {}
+        }
+    }
+    result
 }

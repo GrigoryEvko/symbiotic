@@ -96,6 +96,23 @@ pub struct FdSummary {
 }
 
 impl FileSense {
+    /// Construct from BPF zero-copy counters (~0ns, no allocation).
+    #[cfg(feature = "ebpf")]
+    pub fn from_counters(c: &super::zero_copy::SenseCounters) -> Self {
+        Self {
+            summary: FdSummary {
+                total: c.fd_current as usize,
+                regular_files: 0,
+                sockets: 0,
+                pipes: 0,
+                epoll_event: 0,
+                other: c.fd_current as usize,
+            },
+            open_fds: Vec::new(),
+            io_counters: IoCounters::default(),
+        }
+    }
+
     /// Capture a complete file sense snapshot.
     pub fn capture() -> Self {
         let open_fds = Self::read_fds();

@@ -51,6 +51,24 @@ pub struct ThreadSchedStats {
 }
 
 impl SchedulerSense {
+    /// Construct from BPF zero-copy counters (~0ns, no allocation).
+    #[cfg(feature = "ebpf")]
+    pub fn from_counters(c: &super::zero_copy::SenseCounters) -> Self {
+        Self {
+            process: ProcessSchedStats {
+                voluntary_switches: c.ctx_switches,
+                involuntary_switches: 0,
+                run_time_ns: c.runtime_ns,
+                wait_time_ns: c.wait_ns,
+                timeslices: 0,
+                policy: String::new(),
+                nice: 0,
+                nr_migrations: c.migrations,
+            },
+            threads: Vec::new(),
+        }
+    }
+
     /// Capture a complete scheduler snapshot.
     pub fn capture() -> Self {
         let process = Self::read_process_sched();

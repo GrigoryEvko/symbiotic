@@ -93,6 +93,18 @@ pub struct CategorySummary {
 }
 
 impl MemorySense {
+    /// Construct from BPF zero-copy counters (~0ns, no allocation).
+    #[cfg(feature = "ebpf")]
+    pub fn from_counters(c: &super::zero_copy::SenseCounters) -> Self {
+        Self {
+            regions: Vec::new(),
+            aggregate: MemoryAggregate::default(),
+            by_category: Vec::new(),
+            total_virtual_bytes: 0,
+            num_mappings: c.mmap_count.saturating_sub(c.munmap_count) as usize,
+        }
+    }
+
     /// Capture a complete memory snapshot.
     pub fn capture() -> Self {
         let regions = Self::read_maps();
