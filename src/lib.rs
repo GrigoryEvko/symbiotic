@@ -43,6 +43,10 @@ pub mod export;
 // Differential profiling (compare two runs)
 pub mod diff;
 
+// Query server (HTTP/JSON, gRPC, Unix socket)
+#[cfg(feature = "server")]
+pub mod server;
+
 // Allocation tracking (can be used independently or with region profiling)
 #[cfg(feature = "alloc-track")]
 pub mod alloc_tracker;
@@ -177,11 +181,22 @@ pub struct ProfilerConfig {
     pub max_samples: usize,
     /// Benchmark name
     pub benchmark_name: String,
+    /// Query server TCP port (None = disabled). Requires `server` feature.
+    /// Also reads SYMBIOT_PORT env var at startup.
+    pub server_port: Option<u16>,
+    /// Unix domain socket path (None = disabled). Requires `server-uds` feature.
+    /// Also reads SYMBIOT_SOCK env var at startup.
+    pub server_socket: Option<std::path::PathBuf>,
 }
 
 impl Default for ProfilerConfig {
     fn default() -> Self {
-        // Always use the most aggressive/verbose configuration
+        // Check env vars for server config
+        let server_port = std::env::var("SYMBIOT_PORT").ok()
+            .and_then(|s| s.parse::<u16>().ok());
+        let server_socket = std::env::var("SYMBIOT_SOCK").ok()
+            .map(std::path::PathBuf::from);
+
         Self {
             sample_interval_ms: 1,    // 1ms = 1000Hz sampling
             enable_perf: true,         // Enable all hardware counters
@@ -189,6 +204,8 @@ impl Default for ProfilerConfig {
             enable_threads: true,      // Monitor all threads
             max_samples: 1000000,      // Maximum samples for high frequency
             benchmark_name: "benchmark".to_string(),
+            server_port,
+            server_socket,
         }
     }
 }

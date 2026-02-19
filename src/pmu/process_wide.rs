@@ -17,8 +17,17 @@ use perf_event::{Builder, Counter};
 ///
 /// Created once at profiler start, read at end. The delta gives accurate
 /// totals regardless of workload duration or thread count.
+///
+/// Counters are behind a `Mutex` so `read_snapshot()` takes `&self` —
+/// enabling lock-free sharing with the query server. The lock is held
+/// for ~4 microseconds (4 `read()` syscalls).
 #[cfg(feature = "pmu")]
 pub struct ProcessWideCounters {
+    inner: parking_lot::Mutex<PmuInner>,
+}
+
+#[cfg(feature = "pmu")]
+struct PmuInner {
     cycles: Counter,
     instructions: Counter,
     branches: Counter,
@@ -238,29 +247,36 @@ impl ProcessWideCounters {
         };
 
         Some(Self {
-            cycles: build(Hardware::CPU_CYCLES)?,
-            instructions: build(Hardware::INSTRUCTIONS)?,
-            branches: build(Hardware::BRANCH_INSTRUCTIONS)?,
-            branch_misses: build(Hardware::BRANCH_MISSES)?,
+            inner: parking_lot::Mutex::new(PmuInner {
+                cycles: build(Hardware::CPU_CYCLES)?,
+                instructions: build(Hardware::INSTRUCTIONS)?,
+                branches: build(Hardware::BRANCH_INSTRUCTIONS)?,
+                branch_misses: build(Hardware::BRANCH_MISSES)?,
+            }),
         })
     }
 
     /// Read all counters and produce a snapshot with derived metrics.
     ///
-    /// `wall_secs` is the elapsed wall-clock time.
-    /// `cpu_secs` is the CPU seconds from /proc/self/stat delta.
-    /// `user_pct` / `sys_pct` are user/system fractions from /proc delta.
+    /// Takes `&self` — the inner Mutex is held only for the 4 counter reads
+    /// (~4μs total). Safe to call from any thread (inherit-mode counters
+    /// aggregate across all threads in the process).
     pub fn read_snapshot(
-        &mut self,
+        &self,
         wall_secs: f64,
         cpu_secs: f64,
         user_pct: f64,
         sys_pct: f64,
     ) -> ProcessSnapshot {
-        let cycles = self.cycles.read().ok();
-        let instructions = self.instructions.read().ok();
-        let branches = self.branches.read().ok();
-        let branch_misses = self.branch_misses.read().ok();
+        let (cycles, instructions, branches, branch_misses) = {
+            let mut inner = self.inner.lock();
+            (
+                inner.cycles.read().ok(),
+                inner.instructions.read().ok(),
+                inner.branches.read().ok(),
+                inner.branch_misses.read().ok(),
+            )
+        };
 
         let ipc = match (instructions, cycles) {
             (Some(i), Some(c)) if c > 0 => Some(i as f64 / c as f64),

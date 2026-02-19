@@ -50,9 +50,10 @@ struct TimedSample {
 pub struct CollectorManager {
     /// OS-level collectors — safe to read from any thread
     os_collectors: Arc<Mutex<Vec<Box<dyn Collector>>>>,
-    /// PMU collectors — MUST be read on the thread that created them
+    /// PMU collectors — MUST be read on the thread that created them.
+    /// Behind Mutex so `snapshot()` can take `&self`.
     #[cfg(feature = "pmu")]
-    pmu_collectors: Vec<Box<dyn Collector>>,
+    pmu_collectors: Mutex<Vec<Box<dyn Collector>>>,
     config: ProfilerConfig,
     sampling_thread: Option<JoinHandle<()>>,
     running: Arc<AtomicBool>,
@@ -132,7 +133,7 @@ impl CollectorManager {
         Self {
             os_collectors: Arc::new(Mutex::new(os_collectors)),
             #[cfg(feature = "pmu")]
-            pmu_collectors,
+            pmu_collectors: Mutex::new(pmu_collectors),
             config: config.clone(),
             sampling_thread: None,
             running: Arc::new(AtomicBool::new(false)),
@@ -160,7 +161,7 @@ impl CollectorManager {
 
         // Initial baseline for PMU collectors (on THIS thread — the profiled thread)
         #[cfg(feature = "pmu")]
-        for collector in self.pmu_collectors.iter_mut() {
+        for collector in self.pmu_collectors.lock().iter_mut() {
             let _ = collector.collect();
         }
 
@@ -218,7 +219,7 @@ impl CollectorManager {
     }
 
     /// Collect from all collectors (call from profiled thread for PMU accuracy)
-    pub fn collect_all(&mut self) -> HashMap<String, CollectorData> {
+    pub fn collect_all(&self) -> HashMap<String, CollectorData> {
         let mut results = HashMap::new();
 
         let mut os = self.os_collectors.lock();
@@ -230,7 +231,7 @@ impl CollectorManager {
         drop(os);
 
         #[cfg(feature = "pmu")]
-        for collector in self.pmu_collectors.iter_mut() {
+        for collector in self.pmu_collectors.lock().iter_mut() {
             if let Ok(data) = collector.collect() {
                 results.insert(collector.name().to_string(), data);
             }
@@ -241,10 +242,11 @@ impl CollectorManager {
 
     /// Get a snapshot of current metrics.
     ///
-    /// **MUST be called from the profiled thread** for PMU counters to work.
+    /// **Should be called from the profiled thread** for PMU counter accuracy.
     /// OS metrics come from the background sampling thread's latest sample;
     /// PMU metrics are read fresh right here on the calling thread.
-    pub fn snapshot(&mut self) -> BenchSnapshot {
+    /// When called from the server thread, OS metrics work; PMU data may be stale.
+    pub fn snapshot(&self) -> BenchSnapshot {
         let mut snapshot = BenchSnapshot {
             cpu_metrics: None,
             memory_metrics: None,
@@ -296,7 +298,7 @@ impl CollectorManager {
 
         // PMU metrics: read NOW on the caller's thread (this is the profiled thread)
         #[cfg(feature = "pmu")]
-        for collector in self.pmu_collectors.iter_mut() {
+        for collector in self.pmu_collectors.lock().iter_mut() {
             if let Ok(data) = collector.collect() {
                 match data {
                     CollectorData::Pipeline(m) => snapshot.pipeline_metrics = Some(m),

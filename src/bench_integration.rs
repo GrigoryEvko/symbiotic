@@ -60,7 +60,7 @@ pub struct BenchProfiler {
     /// Profiler handle (retained for future use with pprof integration)
     _handle: Option<ProfilerHandle>,
 
-    /// Collector manager
+    /// Collector manager (Arc for cross-thread sharing with query server)
     collector: Arc<parking_lot::Mutex<CollectorManager>>,
 
     /// Start time
@@ -73,22 +73,26 @@ pub struct BenchProfiler {
     reported: AtomicBool,
 
     /// Process-wide inherit-mode PMU counters (cycles, instructions, branches).
-    /// Wrapped in Mutex for interior mutability in report().
+    /// `read_snapshot(&self)` uses interior Mutex — lock-free sharing with server.
     #[cfg(feature = "pmu")]
-    process_counters: parking_lot::Mutex<Option<crate::pmu::process_wide::ProcessWideCounters>>,
+    process_counters: Arc<Option<crate::pmu::process_wide::ProcessWideCounters>>,
 
     /// Baseline /proc/self/stat reading at profiler start
     start_stat: Option<crate::pmu::process_wide::ProcSelfStat>,
 
     /// eBPF kernel-side profiler.
-    /// Wrapped in Mutex for interior mutability in report().
+    /// `snapshot(&self)` uses interior Mutex on symbolizer cache — lock-free.
     #[cfg(feature = "ebpf")]
-    ebpf_profiler: parking_lot::Mutex<Option<crate::ebpf::EbpfProfiler>>,
+    ebpf_profiler: Arc<Option<crate::ebpf::EbpfProfiler>>,
 
     /// Per-line hardware profiler (IP sampling → DWARF → .symbiot trace).
     /// Wrapped in Mutex so report() can take() it via &self.
     #[cfg(feature = "line-profiler")]
     line_profiler: parking_lot::Mutex<Option<crate::line_profiler::LineProfiler>>,
+
+    /// Shutdown signal for the query server (sends () to stop the server thread).
+    #[cfg(feature = "server")]
+    server_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl BenchProfiler {
@@ -142,14 +146,18 @@ impl BenchProfiler {
 
         // Process-wide inherit-mode counters (count across ALL threads)
         #[cfg(feature = "pmu")]
-        let process_counters = crate::pmu::process_wide::ProcessWideCounters::new();
+        let process_counters = Arc::new(
+            crate::pmu::process_wide::ProcessWideCounters::new(),
+        );
 
         // Baseline /proc/self/stat for CPU time delta
         let start_stat = crate::pmu::process_wide::ProcSelfStat::read();
 
         // eBPF kernel-side profiler
         #[cfg(feature = "ebpf")]
-        let ebpf_profiler = Some(crate::ebpf::EbpfProfiler::new());
+        let ebpf_profiler = Arc::new(
+            Some(crate::ebpf::EbpfProfiler::new()),
+        );
 
         // Per-line hardware profiler (IP sampling across all CPUs)
         #[cfg(feature = "line-profiler")]
@@ -174,6 +182,22 @@ impl BenchProfiler {
             }
         };
 
+        // Query server — background thread with its own tokio runtime
+        #[cfg(feature = "server")]
+        let server_shutdown = {
+            let state = crate::server::ServerState {
+                name: name.clone(),
+                start_time: Instant::now(),
+                config: config.clone(),
+                collector: Arc::clone(&collector),
+                #[cfg(feature = "pmu")]
+                process_counters: Arc::clone(&process_counters),
+                #[cfg(feature = "ebpf")]
+                ebpf_profiler: Arc::clone(&ebpf_profiler),
+            };
+            crate::server::try_spawn(state, &config)
+        };
+
         Self {
             name: name.clone(),
             _handle: None,
@@ -182,12 +206,14 @@ impl BenchProfiler {
             config,
             reported: AtomicBool::new(false),
             #[cfg(feature = "pmu")]
-            process_counters: parking_lot::Mutex::new(process_counters),
+            process_counters,
             start_stat,
             #[cfg(feature = "ebpf")]
-            ebpf_profiler: parking_lot::Mutex::new(ebpf_profiler),
+            ebpf_profiler,
             #[cfg(feature = "line-profiler")]
             line_profiler: parking_lot::Mutex::new(line_profiler),
+            #[cfg(feature = "server")]
+            server_shutdown,
         }
     }
 
@@ -239,8 +265,7 @@ impl BenchProfiler {
 
             #[cfg(feature = "pmu")]
             {
-                let mut guard = self.process_counters.lock();
-                if let Some(counters) = guard.as_mut() {
+                if let Some(ref counters) = *self.process_counters {
                     let proc_snap = counters.read_snapshot(wall_secs, cpu_secs, user_pct, sys_pct);
                     snapshot.process_snapshot = Some(proc_snap);
                 } else {
@@ -294,13 +319,10 @@ impl BenchProfiler {
         }
         snapshot.utilization_timeline = timeline;
 
-        // eBPF kernel-side snapshot
+        // eBPF kernel-side snapshot (lock-free — uses interior Mutex)
         #[cfg(feature = "ebpf")]
-        {
-            let mut guard = self.ebpf_profiler.lock();
-            if let Some(ebpf) = guard.as_mut() {
-                snapshot.ebpf_snapshot = Some(ebpf.snapshot());
-            }
+        if let Some(ref ebpf) = *self.ebpf_profiler {
+            snapshot.ebpf_snapshot = Some(ebpf.snapshot());
         }
 
         // Full sensory snapshot — organism knows itself
@@ -520,6 +542,13 @@ impl BenchProfiler {
 
 impl Drop for BenchProfiler {
     fn drop(&mut self) {
+        // Shut down the query server before reporting
+        #[cfg(feature = "server")]
+        {
+            if let Some(tx) = self.server_shutdown.take() {
+                let _ = tx.send(());
+            }
+        }
         // Generate report on drop if not already done
         self.report();
     }

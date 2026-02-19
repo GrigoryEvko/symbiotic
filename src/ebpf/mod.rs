@@ -29,6 +29,10 @@ use stacks::StackSymbolizer;
 
 /// The kernel-side brain. Loads BPF programs, reads their maps,
 /// produces snapshots of what the kernel sees about our process.
+///
+/// `snapshot()` takes `&self` — all internal mutation uses interior
+/// mutability (Mutex on the symbolizer cache). This enables lock-free
+/// reads from the query server thread.
 pub struct EbpfProfiler {
     #[cfg(feature = "ebpf")]
     programs: controller::LoadedPrograms,
@@ -79,7 +83,10 @@ impl EbpfProfiler {
 
     /// Read all BPF maps and produce a complete snapshot.
     /// This is the organism asking itself: "what did the kernel see?"
-    pub fn snapshot(&mut self) -> EbpfSnapshot {
+    ///
+    /// Takes `&self` — the only mutation is the symbolizer's address cache,
+    /// which uses interior mutability (parking_lot::Mutex).
+    pub fn snapshot(&self) -> EbpfSnapshot {
         #[allow(unused_mut)]
         let mut snap = EbpfSnapshot::default();
 
@@ -96,7 +103,7 @@ impl EbpfProfiler {
     // ── Off-CPU (sched_switch) ──────────────────────────────────────
 
     #[cfg(feature = "ebpf")]
-    fn read_offcpu(&mut self, snap: &mut EbpfSnapshot) {
+    fn read_offcpu(&self, snap: &mut EbpfSnapshot) {
         let bpf = match self.programs.sched.as_ref() {
             Some(b) => b,
             None => return,
@@ -152,7 +159,7 @@ impl EbpfProfiler {
     // ── Syscall latency ─────────────────────────────────────────────
 
     #[cfg(feature = "ebpf")]
-    fn read_syscalls(&mut self, snap: &mut EbpfSnapshot) {
+    fn read_syscalls(&self, snap: &mut EbpfSnapshot) {
         let bpf = match self.programs.syscall.as_ref() {
             Some(b) => b,
             None => return,
@@ -197,7 +204,7 @@ impl EbpfProfiler {
     // ── Lock contention ─────────────────────────────────────────────
 
     #[cfg(feature = "ebpf")]
-    fn read_locks(&mut self, snap: &mut EbpfSnapshot) {
+    fn read_locks(&self, snap: &mut EbpfSnapshot) {
         let bpf = match self.programs.lock.as_ref() {
             Some(b) => b,
             None => return,

@@ -23,7 +23,7 @@ impl SysinfoCpuCollector {
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
             false,
-            ProcessRefreshKind::new().with_cpu()
+            ProcessRefreshKind::nothing().with_cpu()
         );
 
         // Wait a bit and refresh again to get initial CPU usage
@@ -32,7 +32,7 @@ impl SysinfoCpuCollector {
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
             false,
-            ProcessRefreshKind::new().with_cpu()
+            ProcessRefreshKind::nothing().with_cpu()
         );
 
         Self {
@@ -68,7 +68,7 @@ impl Collector for SysinfoCpuCollector {
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[self.pid]),
             false,
-            ProcessRefreshKind::new().with_cpu()
+            ProcessRefreshKind::nothing().with_cpu()
         );
 
         // Get process information

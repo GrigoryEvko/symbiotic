@@ -75,6 +75,8 @@ fn main() {
         enable_threads: true,
         max_samples: 50000,
         benchmark_name: "complex_math".to_string(),
+        server_port: None,
+        server_socket: None,
     };
 
     // Initialize profiling

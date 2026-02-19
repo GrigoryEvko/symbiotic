@@ -68,14 +68,14 @@ pub struct PhaseCharacteristics {
     pub io_bound: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Bottleneck {
     pub type_: BottleneckType,
     pub location: String,
     pub impact_percent: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub enum BottleneckType {
     CpuBound,
     MemoryBandwidth,

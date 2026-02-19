@@ -25,7 +25,7 @@ impl SysinfoThreadCollector {
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
             false,
-            ProcessRefreshKind::new().with_cpu()
+            ProcessRefreshKind::nothing().with_cpu()
         );
 
         Self {
@@ -45,7 +45,7 @@ impl Collector for SysinfoThreadCollector {
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[self.pid]),
             false,
-            ProcessRefreshKind::new()
+            ProcessRefreshKind::nothing()
                 .with_cpu()
                 .with_memory()
         );
