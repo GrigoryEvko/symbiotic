@@ -73,7 +73,7 @@ optional = true
 perf-event2 = { version = "0.7", optional = true }
 aya = { version = "0.13", optional = true }
 aya-log = { version = "0.2", optional = true }
-blazesym = { version = "0.2", optional = true, features = ["apk", "dwarf", "gsym"] }
+blazesym = { version = "0.2", optional = true, features = ["apk", "dwarf", "gsym", "zlib", "zstd", "xz"] }
 
 # Optional: jemalloc memory profiling
 [dependencies.tikv-jemalloc-ctl]

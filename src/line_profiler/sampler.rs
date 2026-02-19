@@ -6,10 +6,13 @@
 //!
 //! Uses `any_pid() + one_cpu(N)` (the same approach as `perf record -p PID`) to
 //! capture samples from ALL process threads, including rayon workers.
+//!
+//! AMD Zen doesn't support generic `PERF_COUNT_HW_CACHE_*` events, so we fall back
+//! to CPU-specific raw event codes when generic events fail.
 
 use hashbrown::HashMap;
-use perf_event::events::{Cache, CacheId, CacheOp, CacheResult, Hardware};
-use perf_event::{Builder, SampleFlag, SampleSkid};
+use perf_event::events::{Cache, CacheId, CacheOp, CacheResult, Hardware, Raw};
+use perf_event::{Builder, SampleFlag};
 use std::io;
 
 /// Which hardware event to sample.
@@ -76,7 +79,7 @@ pub struct SamplerConfig {
 impl Default for SamplerConfig {
     fn default() -> Self {
         Self {
-            cycles_period: 1_000_000,  // ~4K samples/s/core at 4GHz
+            cycles_period: 1_000_000, // ~4K samples/s/core at 4GHz
             l1d_period: 10_000,
             llc_period: 1_000,
             branch_period: 100_000,
@@ -98,8 +101,57 @@ impl SamplerConfig {
     }
 }
 
-/// Build a perf_event Builder for the given event kind.
-fn make_builder(kind: EventKind, period: u64) -> Builder<'static> {
+// AMD Zen raw event codes for cache events.
+// Generic PERF_COUNT_HW_CACHE_* events return ENOENT on AMD.
+mod amd_raw {
+    /// L1 Data Cache Misses (PMC event 0x41, unit mask 0x01)
+    pub const L1D_MISS: u64 = 0x0141;
+    /// L2 Cache Misses from DC Misses (PMC event 0x64, unit mask 0x01)
+    pub const L2_MISS: u64 = 0x0164;
+    /// Retired Branch Instructions Mispredicted (event 0xC3, umask 0x00)
+    pub const BR_MISS_RETIRED: u64 = 0x00C3;
+    /// L1 DTLB miss, L2 DTLB hit or miss (event 0x45, umask 0xFF)
+    pub const DTLB_MISS: u64 = 0xFF45;
+}
+
+/// Try to build a sampler for the given event on the given CPU.
+/// Attempts the generic perf event first, then falls back to AMD raw events.
+fn open_one(
+    kind: EventKind,
+    period: u64,
+    cpu: usize,
+    ring_pages: usize,
+) -> io::Result<perf_event::Sampler> {
+    // Try generic event first
+    if let Ok(s) = try_open(build_generic(kind, period), cpu, ring_pages) {
+        return Ok(s);
+    }
+    // Fallback: AMD raw event (for cache events that fail with ENOENT on Zen)
+    if let Some(raw_code) = amd_fallback(kind) {
+        if let Ok(s) = try_open(build_raw(raw_code, period), cpu, ring_pages) {
+            return Ok(s);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Other,
+        format!("{} not supported on this CPU", kind.name()),
+    ))
+}
+
+fn try_open(
+    mut builder: Builder<'static>,
+    cpu: usize,
+    ring_pages: usize,
+) -> io::Result<perf_event::Sampler> {
+    builder.any_pid().one_cpu(cpu);
+    let counter = builder.build()?;
+    let mut sampler = counter.sampled(ring_pages)?;
+    sampler.enable()?;
+    Ok(sampler)
+}
+
+/// Build a generic perf event builder (works on Intel, may fail on AMD for cache events).
+fn build_generic(kind: EventKind, period: u64) -> Builder<'static> {
     let mut b = match kind {
         EventKind::Cycles => Builder::new(Hardware::CPU_CYCLES),
         EventKind::L1dMiss => Builder::new(Cache {
@@ -119,13 +171,30 @@ fn make_builder(kind: EventKind, period: u64) -> Builder<'static> {
             result: CacheResult::MISS,
         }),
     };
-
     b.sample(SampleFlag::IP)
         .sample(SampleFlag::TID)
-        .sample_period(period)
-        .precise_ip(SampleSkid::RequestZero);
-
+        .sample_period(period);
     b
+}
+
+/// Build a raw PMU event builder from a CPU-specific event code.
+fn build_raw(code: u64, period: u64) -> Builder<'static> {
+    let mut b = Builder::new(Raw::new(code));
+    b.sample(SampleFlag::IP)
+        .sample(SampleFlag::TID)
+        .sample_period(period);
+    b
+}
+
+/// Return the AMD raw event code fallback for a given event kind.
+fn amd_fallback(kind: EventKind) -> Option<u64> {
+    match kind {
+        EventKind::Cycles => None, // CPU_CYCLES should always work
+        EventKind::L1dMiss => Some(amd_raw::L1D_MISS),
+        EventKind::LlcMiss => Some(amd_raw::L2_MISS),
+        EventKind::BranchMiss => Some(amd_raw::BR_MISS_RETIRED),
+        EventKind::DtlbMiss => Some(amd_raw::DTLB_MISS),
+    }
 }
 
 impl EventSamplers {
@@ -149,18 +218,15 @@ impl EventSamplers {
                     Ok(s) => {
                         samplers.push(CpuSampler { sampler: s, cpu });
                     }
-                    Err(e) => {
-                        // First CPU failure for an event → skip remaining CPUs for this event
+                    Err(_) => {
+                        // First CPU failure → skip remaining CPUs for this event
                         if samplers.is_empty() {
                             eprintln!(
-                                "[line-profiler] {} sampling unavailable on CPU {}: {}",
+                                "[line-profiler] {} not available on this CPU",
                                 kind.name(),
-                                cpu,
-                                e
                             );
                             break;
                         }
-                        // Non-first failure: just skip this CPU
                     }
                 }
             }
@@ -178,9 +244,11 @@ impl EventSamplers {
             ));
         }
 
+        let event_names: Vec<&str> = groups.iter().map(|g| g.kind.name()).collect();
         eprintln!(
-            "[line-profiler] {} events × {} CPUs = {} samplers active",
+            "[line-profiler] {} active: [{}] × {} CPUs = {} samplers",
             groups.len(),
+            event_names.join(", "),
             online_cpus.len(),
             total_opened
         );
@@ -213,8 +281,7 @@ impl EventSamplers {
                         }
                         // Capture instruction pointer
                         if let Some(ip) = sample.ip() {
-                            // Skip kernel IPs (shouldn't appear with exclude_kernel=true,
-                            // but guard anyway)
+                            // Skip kernel IPs
                             if ip >= 0xFFFF_8000_0000_0000 {
                                 continue;
                             }
@@ -239,22 +306,6 @@ impl EventSamplers {
     }
 }
 
-/// Open a single per-CPU sampler for the given event.
-fn open_one(
-    kind: EventKind,
-    period: u64,
-    cpu: usize,
-    ring_pages: usize,
-) -> io::Result<perf_event::Sampler> {
-    let mut builder = make_builder(kind, period);
-    builder.any_pid().one_cpu(cpu);
-
-    let counter = builder.build()?;
-    let mut sampler = counter.sampled(ring_pages)?;
-    sampler.enable()?;
-    Ok(sampler)
-}
-
 /// Parse online CPUs from /sys/devices/system/cpu/online.
 ///
 /// Format: "0-31" or "0-3,8-15" etc.
@@ -262,7 +313,6 @@ fn online_cpu_list() -> Vec<usize> {
     let text = match std::fs::read_to_string("/sys/devices/system/cpu/online") {
         Ok(t) => t,
         Err(_) => {
-            // Fallback: assume 0..num_cpus
             return (0..num_cpus::get()).collect();
         }
     };
