@@ -20,9 +20,9 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::time::Instant;
 
 use parking_lot::Mutex;
+use hashbrown::HashMap as HbHashMap;
 
 // ─── Sensory integration ────────────────────────────────────────────────────
 
@@ -112,13 +112,80 @@ impl SenseSnap {
     }
 }
 
+// ─── Timeline event types (CLOCK_MONOTONIC aligned with BPF) ────────────────
+
+/// Maximum region events per thread before recording stops.
+/// Prevents unbounded memory growth for tight-loop regions.
+const MAX_REGION_EVENTS_PER_THREAD: usize = 100_000;
+
+/// Read CLOCK_MONOTONIC as raw nanoseconds — same time base as BPF's `bpf_ktime_get_ns()`.
+/// Cost: ~15ns via vDSO (no syscall). We call this ONCE per region entry/exit,
+/// replacing the previous `Instant::now()` — zero additional overhead for timeline.
+#[inline(always)]
+fn clock_monotonic_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// A single region enter/exit event with absolute CLOCK_MONOTONIC timestamps.
+/// Used by the timeline visualizer to render region execution as swimlane blocks.
+/// 24 bytes — stores 100K events per thread in ~2.4MB.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RegionTimestamp {
+    pub enter_ns: u64,
+    pub exit_ns: u64,
+    pub tid: u32,
+    pub name_id: u16,
+    /// Nesting depth (1 = top-level region, 2 = nested, etc.)
+    pub depth: u16,
+}
+
+/// Global region name interner — maps name strings to compact u16 IDs.
+/// Typically <100 unique names. Lock contention negligible (one lock per NEW name).
+struct NameInterner {
+    names: Vec<String>,
+    lookup: HbHashMap<String, u16>,
+}
+
+static NAME_INTERNER: once_cell::sync::Lazy<Mutex<NameInterner>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(NameInterner {
+        names: Vec::new(),
+        lookup: HbHashMap::new(),
+    }));
+
+/// Intern a region name, returning a compact u16 ID.
+/// Fast path (existing name): lock + hashmap lookup (~20ns).
+fn intern_region_name(name: &str) -> u16 {
+    let mut interner = NAME_INTERNER.lock();
+    if let Some(&id) = interner.lookup.get(name) {
+        return id;
+    }
+    let id = interner.names.len() as u16;
+    interner.names.push(name.to_string());
+    interner.lookup.insert(name.to_string(), id);
+    id
+}
+
+/// Resolve a region name ID back to its string.
+pub fn region_name_by_id(id: u16) -> String {
+    NAME_INTERNER.lock().names.get(id as usize)
+        .cloned().unwrap_or_else(|| "?".to_string())
+}
+
+/// Get all interned region names (index = name_id).
+pub fn all_region_names() -> Vec<String> {
+    NAME_INTERNER.lock().names.clone()
+}
+
 // ─── Counter snapshot (raw values at a point in time) ────────────────────────
 
 /// Raw counter values read from the PMU group at a single instant.
-/// Used internally by RegionGuard to compute diffs.
+/// Uses raw CLOCK_MONOTONIC nanoseconds instead of opaque `Instant` —
+/// this lets the timeline reuse the same clock read (zero additional overhead).
 #[derive(Clone, Copy, Debug)]
 struct CounterSnapshot {
-    wall_time: Instant,
+    wall_time_ns: u64,
     cycles: u64,
     instructions: u64,
     branches: u64,
@@ -130,7 +197,7 @@ struct CounterSnapshot {
 impl CounterSnapshot {
     fn zero_now() -> Self {
         Self {
-            wall_time: Instant::now(),
+            wall_time_ns: clock_monotonic_ns(),
             cycles: 0,
             instructions: 0,
             branches: 0,
@@ -296,6 +363,14 @@ struct ThreadRegionState {
     active_stack: Vec<usize>,
     /// Thread ID for reporting
     thread_id: u64,
+    /// Per-invocation timeline events (enter_ns, exit_ns, tid, name_id).
+    /// Drained on flush_thread() to the global registry.
+    region_events: Vec<RegionTimestamp>,
+    /// Pointer-comparison cache for sub-ns name interning on repeated calls.
+    /// Since `#[profile]` names are string literals (&'static str), the pointer
+    /// is stable across calls. Fast path: ~1ns (usize compare + branch).
+    last_name_ptr: usize,
+    last_name_id: u16,
 }
 
 impl ThreadRegionState {
@@ -314,6 +389,9 @@ impl ThreadRegionState {
                         root: RegionNode::new("<thread_root>"),
                         active_stack: Vec::with_capacity(32),
                         thread_id,
+                        region_events: Vec::with_capacity(1024),
+                        last_name_ptr: 0,
+                        last_name_id: 0,
                     };
                 }
                 Err(e) => {
@@ -338,6 +416,9 @@ impl ThreadRegionState {
             root: RegionNode::new("<thread_root>"),
             active_stack: Vec::with_capacity(32),
             thread_id,
+            region_events: Vec::with_capacity(1024),
+            last_name_ptr: 0,
+            last_name_id: 0,
         }
     }
 
@@ -384,12 +465,14 @@ impl ThreadRegionState {
     }
 
     /// Read current counter values without resetting.
+    /// The returned snapshot includes a raw CLOCK_MONOTONIC nanosecond timestamp
+    /// that serves double duty: wall-time diff for counters AND timeline events.
     fn snapshot_counters(&mut self) -> CounterSnapshot {
         #[cfg(feature = "pmu")]
         {
             if let Ok(counts) = self.group.read() {
                 return CounterSnapshot {
-                    wall_time: Instant::now(),
+                    wall_time_ns: clock_monotonic_ns(),
                     cycles: counts[&self.ids.cycles],
                     instructions: counts[&self.ids.instructions],
                     branches: counts[&self.ids.branches],
@@ -410,24 +493,40 @@ impl ThreadRegionState {
     }
 
     /// Enter a region: navigate to or create the child node, push onto stack.
-    /// Returns the counter snapshot at entry time.
-    fn enter_region(&mut self, name: &str) -> CounterSnapshot {
+    /// Returns (counter snapshot, interned name_id).
+    ///
+    /// Name interning uses a pointer-comparison fast path: since `#[profile]`
+    /// names are `&'static str` literals, the pointer is stable. Repeated calls
+    /// to the same region hit the fast path (~1ns usize compare) instead of the
+    /// global mutex (~20ns). This keeps the full entry path under 20ns overhead.
+    fn enter_region(&mut self, name: &str) -> (CounterSnapshot, u16) {
         let snap = self.snapshot_counters();
+
+        // Sub-ns name interning: pointer comparison for repeated calls
+        let name_id = if self.last_name_ptr == name.as_ptr() as usize {
+            self.last_name_id
+        } else {
+            let id = intern_region_name(name);
+            self.last_name_ptr = name.as_ptr() as usize;
+            self.last_name_id = id;
+            id
+        };
 
         // Navigate to the correct node in the tree
         let parent = self.current_node_mut();
         let child_idx = parent.find_or_create_child(name);
         self.active_stack.push(child_idx);
 
-        snap
+        (snap, name_id)
     }
 
     /// Exit a region: diff counters, accumulate into node, pop stack.
-    fn exit_region(&mut self, entry_snap: CounterSnapshot) {
+    /// Returns the exit CLOCK_MONOTONIC timestamp (reused by timeline — zero extra cost).
+    fn exit_region(&mut self, entry_snap: CounterSnapshot) -> u64 {
         let exit_snap = self.snapshot_counters();
 
-        // Compute diffs
-        let wall_ns = exit_snap.wall_time.duration_since(entry_snap.wall_time).as_nanos() as u64;
+        // Compute diffs (raw u64 subtraction — simpler and faster than Instant::duration_since)
+        let wall_ns = exit_snap.wall_time_ns.saturating_sub(entry_snap.wall_time_ns);
         let cycles = exit_snap.cycles.saturating_sub(entry_snap.cycles);
         let instructions = exit_snap.instructions.saturating_sub(entry_snap.instructions);
         let branches = exit_snap.branches.saturating_sub(entry_snap.branches);
@@ -448,6 +547,7 @@ impl ThreadRegionState {
 
         // Pop the stack
         self.active_stack.pop();
+        exit_snap.wall_time_ns
     }
 
     /// Get mutable reference to the currently active node.
@@ -504,6 +604,8 @@ fn ensure_thread_state() {
 pub struct RegionGuard {
     entry_snap: CounterSnapshot,
     entry_sense: Option<SenseSnap>,
+    /// Interned region name ID — used for timeline events (zero-cost lookup on drop).
+    name_id: u16,
     #[cfg(feature = "alloc-track")]
     entry_alloc_snap: (u64, u64, u64, u64), // (alloc_count, alloc_bytes, dealloc_count, dealloc_bytes)
 }
@@ -524,7 +626,11 @@ impl RegionGuard {
             None
         };
 
-        let entry_snap = THREAD_STATE.with(|cell| {
+        // Enter region — snapshot_counters() reads clock_monotonic_ns() internally,
+        // so entry_snap.wall_time_ns IS our timeline enter_ns. Zero extra cost.
+        // Name interning happens inside enter_region() with pointer-comparison
+        // fast path (~1ns) — no mutex hit on repeated calls.
+        let (entry_snap, name_id) = THREAD_STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let state = borrow.as_mut().expect("thread state initialized above");
             state.enter_region(name)
@@ -536,6 +642,7 @@ impl RegionGuard {
         Self {
             entry_snap,
             entry_sense,
+            name_id,
             #[cfg(feature = "alloc-track")]
             entry_alloc_snap,
         }
@@ -572,7 +679,23 @@ impl Drop for RegionGuard {
         THREAD_STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             if let Some(state) = borrow.as_mut() {
-                state.exit_region(self.entry_snap);
+                // Capture depth BEFORE exit pops the stack
+                let depth = state.active_stack.len() as u16;
+
+                // exit_region reads clock_monotonic_ns() internally and returns it —
+                // we reuse that as our timeline exit_ns. Zero additional clock reads.
+                let exit_mono_ns = state.exit_region(self.entry_snap);
+
+                // Push timeline event (thread-local Vec write, ~5ns)
+                if state.region_events.len() < MAX_REGION_EVENTS_PER_THREAD {
+                    state.region_events.push(RegionTimestamp {
+                        enter_ns: self.entry_snap.wall_time_ns,
+                        exit_ns: exit_mono_ns,
+                        tid: state.thread_id as u32,
+                        name_id: self.name_id,
+                        depth,
+                    });
+                }
 
                 // Apply sense deltas and alloc counters to the just-exited node.
                 // exit_region() popped the stack, so the node is a child of current.
@@ -611,11 +734,14 @@ impl Drop for RegionGuard {
 pub struct RegionRegistry {
     /// Merged trees from all threads, keyed by thread ID
     thread_trees: Mutex<Vec<(u64, RegionNode)>>,
+    /// Accumulated timeline events from all threads (drained on flush)
+    timeline_events: Mutex<Vec<RegionTimestamp>>,
 }
 
 static GLOBAL_REGISTRY: once_cell::sync::Lazy<RegionRegistry> =
     once_cell::sync::Lazy::new(|| RegionRegistry {
         thread_trees: Mutex::new(Vec::new()),
+        timeline_events: Mutex::new(Vec::new()),
     });
 
 impl RegionRegistry {
@@ -632,7 +758,10 @@ impl RegionRegistry {
         THREAD_STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             if let Some(state) = borrow.as_mut() {
-                if state.root.children.is_empty() {
+                // Drain timeline events even if tree is empty
+                let events = std::mem::take(&mut state.region_events);
+
+                if state.root.children.is_empty() && events.is_empty() {
                     return; // nothing to flush
                 }
 
@@ -649,6 +778,12 @@ impl RegionRegistry {
                 match existing {
                     Some((_, ref mut root)) => root.merge_from(&tree),
                     None => trees.push((tid, tree)),
+                }
+                drop(trees);
+
+                // Append timeline events to global store
+                if !events.is_empty() {
+                    self.timeline_events.lock().extend(events);
                 }
             }
         });
@@ -675,15 +810,29 @@ impl RegionRegistry {
         self.thread_trees.lock().clone()
     }
 
+    /// Drain all accumulated timeline events. Returns ownership.
+    /// Called by the unified Timeline builder to merge with BPF and PMU events.
+    pub fn drain_timeline_events(&self) -> Vec<RegionTimestamp> {
+        self.flush_thread();
+        std::mem::take(&mut *self.timeline_events.lock())
+    }
+
+    /// Get timeline events without draining (cloned snapshot).
+    pub fn timeline_events(&self) -> Vec<RegionTimestamp> {
+        self.timeline_events.lock().clone()
+    }
+
     /// Clear all collected data.
     pub fn clear(&self) {
         self.thread_trees.lock().clear();
+        self.timeline_events.lock().clear();
         // Also clear the current thread's state
         THREAD_STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             if let Some(state) = borrow.as_mut() {
                 state.root = RegionNode::new("<thread_root>");
                 state.active_stack.clear();
+                state.region_events.clear();
             }
         });
     }

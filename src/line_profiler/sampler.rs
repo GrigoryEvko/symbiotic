@@ -64,6 +64,16 @@ pub struct EventSamplers {
     our_pid: u32,
 }
 
+/// A single PMU sample with timestamp — used for timeline visualization.
+/// The `ts_ns` is the perf clock (typically CLOCK_MONOTONIC on modern kernels).
+#[derive(Clone, Copy, Debug)]
+pub struct TimestampedSample {
+    pub ts_ns: u64,
+    pub ip: u64,
+    pub tid: u32,
+    pub kind: EventKind,
+}
+
 /// Configuration for sample periods per event.
 #[derive(Debug, Clone)]
 pub struct SamplerConfig {
@@ -151,6 +161,7 @@ fn try_open(
 }
 
 /// Build a generic perf event builder (works on Intel, may fail on AMD for cache events).
+/// Samples IP + TID + TIME for per-sample timestamps (aligned with CLOCK_MONOTONIC).
 fn build_generic(kind: EventKind, period: u64) -> Builder<'static> {
     let mut b = match kind {
         EventKind::Cycles => Builder::new(Hardware::CPU_CYCLES),
@@ -173,6 +184,7 @@ fn build_generic(kind: EventKind, period: u64) -> Builder<'static> {
     };
     b.sample(SampleFlag::IP)
         .sample(SampleFlag::TID)
+        .sample(SampleFlag::TIME)
         .sample_period(period);
     b
 }
@@ -182,6 +194,7 @@ fn build_raw(code: u64, period: u64) -> Builder<'static> {
     let mut b = Builder::new(Raw::new(code));
     b.sample(SampleFlag::IP)
         .sample(SampleFlag::TID)
+        .sample(SampleFlag::TIME)
         .sample_period(period);
     b
 }
@@ -293,6 +306,56 @@ impl EventSamplers {
         }
 
         result
+    }
+
+    /// Drain all ring buffers and return both IP histograms AND timestamped samples.
+    ///
+    /// The histograms are the same as `drain_all()` — per-event IP frequency maps.
+    /// The timestamped samples provide per-sample timing for the timeline visualizer.
+    /// Each sample's `ts_ns` comes from the kernel's perf clock (sample.time()).
+    pub fn drain_all_timestamped(
+        &mut self,
+    ) -> (HashMap<EventKind, HashMap<u64, u64>>, Vec<TimestampedSample>) {
+        let mut histograms: HashMap<EventKind, HashMap<u64, u64>> = HashMap::new();
+        let mut timestamped = Vec::new();
+
+        for group in &mut self.groups {
+            let hist = histograms.entry(group.kind).or_default();
+
+            for cs in &mut group.samplers {
+                while let Some(record) = cs.sampler.next_record() {
+                    if record.ty() != 9 {
+                        continue;
+                    }
+                    if let Ok(perf_event::data::Record::Sample(sample)) = record.parse_record() {
+                        if let Some(pid) = sample.pid() {
+                            if pid != self.our_pid {
+                                continue;
+                            }
+                        }
+                        if let Some(ip) = sample.ip() {
+                            if ip >= 0xFFFF_8000_0000_0000 {
+                                continue;
+                            }
+                            *hist.entry(ip).or_insert(0) += 1;
+
+                            // Extract timestamp for timeline
+                            if let Some(ts) = sample.time() {
+                                let tid = sample.tid().unwrap_or(0);
+                                timestamped.push(TimestampedSample {
+                                    ts_ns: ts,
+                                    ip,
+                                    tid,
+                                    kind: group.kind,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (histograms, timestamped)
     }
 
     /// Total number of active samplers.
