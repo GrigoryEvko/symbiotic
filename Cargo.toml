@@ -118,6 +118,11 @@ optional = true
 default-features = false
 features = ["read", "elf"]
 
+# Optional: Rust symbol demangling for multi-level code view
+[dependencies.rustc-demangle]
+version = "0.1"
+optional = true
+
 # Optional: x86-64 disassembly for multi-level code view
 [target.'cfg(target_arch = "x86_64")'.dependencies.iced-x86]
 version = "1.21"
@@ -152,7 +157,7 @@ server = ["dep:axum", "tokio/net", "tokio/rt-multi-thread"]
 server-grpc = ["server", "dep:tonic", "dep:tonic-prost", "dep:prost", "dep:tokio-stream", "dep:futures-core", "dep:tonic-build", "dep:tonic-prost-build"]
 server-uds = ["server"]
 dashboard = ["dep:dioxus", "dep:dioxus-ssr", "dep:tower-http", "server"]
-disasm = ["dep:iced-x86", "dep:object", "line-profiler"]
+disasm = ["dep:iced-x86", "dep:object", "dep:rustc-demangle", "line-profiler"]
 full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report", "ebpf", "line-profiler", "server", "server-uds", "dashboard", "disasm"]
 
 [build-dependencies]

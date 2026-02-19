@@ -72,6 +72,14 @@ impl EventCounts {
     pub fn total(&self) -> u64 {
         self.cycles + self.l1d_misses + self.llc_misses + self.branch_misses + self.dtlb_misses
     }
+
+    pub fn is_zero(&self) -> bool {
+        self.cycles == 0
+            && self.l1d_misses == 0
+            && self.llc_misses == 0
+            && self.branch_misses == 0
+            && self.dtlb_misses == 0
+    }
 }
 
 /// Per-file profiling data.

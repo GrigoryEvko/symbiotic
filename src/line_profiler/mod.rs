@@ -27,6 +27,18 @@ pub mod symbiot;
 #[cfg(feature = "disasm")]
 pub mod disasm;
 
+// Multi-level code view: .rs source → MIR → LLVM IR → x86 ASM
+#[cfg(feature = "disasm")]
+pub mod ir_parser;
+#[cfg(feature = "disasm")]
+pub mod asm_parser;
+#[cfg(feature = "disasm")]
+pub mod mir_parser;
+#[cfg(feature = "disasm")]
+pub mod multi_level;
+#[cfg(feature = "disasm")]
+pub mod embed;
+
 use hashbrown::HashMap;
 use std::collections::BTreeMap;
 use std::io;

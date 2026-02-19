@@ -138,6 +138,8 @@ pub fn profile_group(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn profile(args: TokenStream, input: TokenStream) -> TokenStream {
+    // Capture source text BEFORE parsing consumes the stream
+    let source_text = input.to_string();
     let input_fn = parse_macro_input!(input as ItemFn);
 
     // Parse options
@@ -176,6 +178,20 @@ pub fn profile(args: TokenStream, input: TokenStream) -> TokenStream {
         #(#fn_attrs)*
         #no_inline_attr
         #fn_vis #fn_sig {
+            // Register source text once per function (zero cost after first call)
+            #[cfg(feature = "profiling")]
+            {
+                static __SYMBIOT_SRC: ::std::sync::Once = ::std::sync::Once::new();
+                __SYMBIOT_SRC.call_once(|| {
+                    ::deep_inspector::source_registry::register_source(
+                        #fn_name_str,
+                        file!(),
+                        line!(),
+                        #source_text,
+                    );
+                });
+            }
+
             #[cfg(feature = "profiling")]
             let _region_guard = ::deep_inspector::RegionGuard::new(#fn_name_str);
 

@@ -33,6 +33,9 @@ pub mod regions;
 #[cfg(feature = "line-profiler")]
 pub mod line_profiler;
 
+// Source registry — compile-time function source capture for multi-level view
+pub mod source_registry;
+
 // Sensory system — complete /proc/self self-awareness
 pub mod senses;
 
