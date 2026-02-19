@@ -91,13 +91,23 @@ pub struct DashboardData {
     pub sample_config: SampleConfig,
     /// Whether this is a live dashboard (enables auto-refresh JS).
     pub is_live: bool,
+    /// Unified timeline (nsys-style swimlane data).
+    #[cfg(feature = "profiling")]
+    pub timeline: Option<crate::timeline::Timeline>,
+    /// Disassembled hot functions (multi-level code view).
+    #[cfg(feature = "disasm")]
+    pub assembly: Vec<crate::line_profiler::disasm::FunctionAsm>,
 }
 
-/// Embedded data JSON structure (source files + sample config).
+/// Embedded data JSON structure (source files + sample config + timeline + assembly).
 #[derive(serde::Serialize)]
 struct EmbeddedData<'a> {
     files: &'a [SourceFile],
     sample_config: &'a SampleConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeline: Option<&'a crate::timeline::Timeline>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assembly: Option<&'a [crate::line_profiler::disasm::FunctionAsm]>,
 }
 
 impl DashboardData {
@@ -185,6 +195,10 @@ impl DashboardData {
             source_files,
             sample_config,
             is_live: false,
+            #[cfg(feature = "profiling")]
+            timeline: None, // Caller sets this if timeline was captured
+            #[cfg(feature = "disasm")]
+            assembly: Vec::new(), // Caller sets this after disassembly
         }
     }
 
@@ -218,6 +232,10 @@ impl DashboardData {
             source_files: Vec::new(),
             sample_config: SampleConfig::default(),
             is_live: true,
+            #[cfg(feature = "profiling")]
+            timeline: None,
+            #[cfg(feature = "disasm")]
+            assembly: Vec::new(),
         }
     }
 }
@@ -229,10 +247,18 @@ pub fn render_html(data: &DashboardData) -> String {
     // Build sidebar file tree HTML
     let sidebar_html = build_sidebar(&data.source_files);
 
-    // Serialize source files + sample config as JSON for embedding
+    // Serialize source files + sample config + timeline + assembly as JSON for embedding
     let embedded = EmbeddedData {
         files: &data.source_files,
         sample_config: &data.sample_config,
+        #[cfg(feature = "profiling")]
+        timeline: data.timeline.as_ref(),
+        #[cfg(not(feature = "profiling"))]
+        timeline: None,
+        #[cfg(feature = "disasm")]
+        assembly: if data.assembly.is_empty() { None } else { Some(&data.assembly) },
+        #[cfg(not(feature = "disasm"))]
+        assembly: None,
     };
     let data_json = serde_json::to_string(&embedded).unwrap_or_else(|_| "{}".to_string());
 
@@ -262,6 +288,8 @@ pub fn render_tab(
         "senses" => Some(components::tab_senses_from_snapshot(snap)),
         "regions" => Some(components::tab_regions_live()),
         "ebpf" => Some(components::tab_ebpf_from_snapshot(snap)),
+        "timeline" => Some(components::tab_timeline_live()),
+        "assembly" => Some(components::tab_assembly_live()),
         _ => None,
     }
 }

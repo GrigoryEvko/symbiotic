@@ -957,5 +957,32 @@ body {
   .s-fn  { color: #0277bd; }
   .s-ty  { color: #f57f17; }
   .s-cmt { color: #757575; }
+  .tl-btn, .ml-toggle { display: none; }
 }
+
+/* ─── Timeline Controls ───────────────────────────────── */
+.tl-btn {
+  padding: 2px 10px;
+  background: var(--bg-darker);
+  color: var(--fg-dim);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  user-select: none;
+}
+.tl-btn:hover { background: var(--bg-hover); color: var(--fg); }
+.tl-btn.active { background: var(--selection); color: var(--fg); }
+
+/* ─── Multi-Level Code View ───────────────────────────── */
+.ml-highlight {
+  outline: 1px solid var(--accent) !important;
+  background: rgba(255, 216, 102, 0.12) !important;
+}
+.ml-pane-body::-webkit-scrollbar { width: 6px; }
+.ml-pane-body::-webkit-scrollbar-thumb { background: var(--selection); border-radius: 3px; }
+.ml-pane-body::-webkit-scrollbar-track { background: transparent; }
+.ml-code-table tr:hover { background: var(--line-hl) !important; }
 "#;

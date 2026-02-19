@@ -44,6 +44,8 @@ pub fn render_all_panels(
             region_tree,
         )),
         ("ebpf", tab_ebpf(snapshot)),
+        ("timeline", tab_timeline()),
+        ("assembly", tab_assembly()),
     ]
 }
 
@@ -953,4 +955,139 @@ pub fn tab_regions_live() -> String {
 /// Render eBPF tab from snapshot.
 pub fn tab_ebpf_from_snapshot(snap: &BenchSnapshot) -> String {
     tab_ebpf(snap)
+}
+
+/// Render timeline tab (live mode).
+pub fn tab_timeline_live() -> String {
+    tab_timeline()
+}
+
+/// Render assembly tab (live mode).
+pub fn tab_assembly_live() -> String {
+    tab_assembly()
+}
+
+// ─── Timeline tab (T6) ──────────────────────────────────────────────────────
+
+/// nsys-style timeline — canvas swimlane rendered in JS from embedded JSON.
+///
+/// The HTML here is a container; all rendering is done client-side in JS.
+/// Timeline JSON is embedded in a `<script type="application/json">` block
+/// and painted on a `<canvas>` element.
+fn tab_timeline() -> String {
+    let mut h = String::with_capacity(4096);
+
+    h.push_str(&section("Event Timeline"));
+
+    h.push_str(r#"<div class="timeline-container" style="position:relative;height:100%;min-height:400px">"#);
+
+    // Controls bar
+    h.push_str(r#"<div class="tl-controls" style="display:flex;gap:8px;padding:4px 0;align-items:center;font-size:12px">"#);
+    h.push_str(r#"<button id="tl-zoom-in" class="tl-btn" title="Zoom In">+</button>"#);
+    h.push_str(r#"<button id="tl-zoom-out" class="tl-btn" title="Zoom Out">&minus;</button>"#);
+    h.push_str(r#"<button id="tl-fit" class="tl-btn" title="Fit All">Fit</button>"#);
+    h.push_str(r#"<span id="tl-info" style="color:var(--comment);margin-left:auto"></span>"#);
+    h.push_str("</div>");
+
+    // Canvas for swimlane rendering
+    h.push_str(r#"<canvas id="tl-canvas" style="width:100%;height:calc(100% - 60px);background:var(--bg-dark);border:1px solid var(--border);cursor:crosshair"></canvas>"#);
+
+    // Tooltip (positioned absolutely)
+    h.push_str(r#"<div id="tl-tooltip" style="display:none;position:absolute;background:var(--bg-panel);border:1px solid var(--border);padding:6px 10px;border-radius:4px;font-size:11px;pointer-events:none;z-index:100;max-width:300px;box-shadow:0 2px 8px rgba(0,0,0,0.3)"></div>"#);
+
+    // Overview minimap
+    h.push_str(r#"<canvas id="tl-overview" style="width:100%;height:24px;background:var(--bg-darker);margin-top:4px;cursor:pointer"></canvas>"#);
+
+    h.push_str("</div>");
+
+    // Empty state (shown when no timeline data)
+    h.push_str(r#"<div id="tl-empty" class="empty-state" style="display:none">"#);
+    h.push_str("<div>No timeline data available.</div>");
+    h.push_str("<div style=\"font-size:12px;color:var(--comment);margin-top:8px\">Enable <code>profiling</code> + <code>ebpf</code> features for full timeline capture.</div>");
+    h.push_str("</div>");
+
+    // Legend
+    h.push_str(r#"<div class="tl-legend" style="display:flex;gap:16px;padding:8px 0;font-size:11px;color:var(--comment)">"#);
+    for (color, label) in &[
+        ("#78dce8", "Regions"),
+        ("#7a7a7a", "Off-CPU"),
+        ("#ffd866", "Syscalls"),
+        ("#ff6188", "Locks"),
+        ("#ab9df2", "PMU"),
+    ] {
+        h.push_str(&format!(
+            r#"<span><span style="display:inline-block;width:10px;height:10px;background:{};border-radius:2px;margin-right:4px;vertical-align:middle"></span>{}</span>"#,
+            color, label
+        ));
+    }
+    h.push_str("</div>");
+
+    h
+}
+
+// ─── Assembly tab (V1) ──────────────────────────────────────────────────────
+
+/// Multi-level code view — 4-pane viewer rendered in JS from embedded bundle.
+///
+/// Layout: Source | MIR | LLVM IR | x86 ASM, with bidirectional linking.
+/// The panes are populated client-side from the multi-level bundle JSON.
+fn tab_assembly() -> String {
+    let mut h = String::with_capacity(4096);
+
+    h.push_str(&section("Multi-Level Code View"));
+
+    // Function selector
+    h.push_str(r#"<div class="ml-controls" style="display:flex;gap:8px;padding:4px 0;align-items:center;font-size:12px">"#);
+    h.push_str(r#"<label style="color:var(--comment)">Function:</label>"#);
+    h.push_str(r#"<select id="ml-func-select" style="flex:1;max-width:500px;background:var(--bg-dark);color:var(--fg);border:1px solid var(--border);padding:4px 8px;font-family:inherit;font-size:12px">"#);
+    h.push_str(r#"<option value="">Loading...</option>"#);
+    h.push_str("</select>");
+
+    // Pane toggle buttons
+    h.push_str(r#"<div style="display:flex;gap:4px;margin-left:auto">"#);
+    for (id, label) in &[("src", "Source"), ("mir", "MIR"), ("ir", "IR"), ("asm", "ASM")] {
+        h.push_str(&format!(
+            r#"<button class="tl-btn ml-toggle active" data-pane="{}" title="Toggle {}">{}</button>"#,
+            id, label, label
+        ));
+    }
+    h.push_str("</div>");
+    h.push_str("</div>");
+
+    // 4-pane layout
+    h.push_str(r#"<div id="ml-panes" style="display:grid;grid-template-columns:repeat(4,1fr);gap:2px;height:calc(100% - 80px);min-height:400px">"#);
+
+    for (id, title) in &[
+        ("src", "Source (.rs)"),
+        ("mir", "MIR"),
+        ("ir", "LLVM IR"),
+        ("asm", "x86 ASM"),
+    ] {
+        h.push_str(&format!(
+            r#"<div class="ml-pane" id="ml-pane-{}" style="display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--border)">"#,
+            id
+        ));
+        h.push_str(&format!(
+            r#"<div class="ml-pane-hdr" style="padding:4px 8px;background:var(--bg-dark);font-size:11px;color:var(--comment);border-bottom:1px solid var(--border);flex-shrink:0">{}</div>"#,
+            title
+        ));
+        h.push_str(&format!(
+            r#"<div class="ml-pane-body" id="ml-body-{}" style="flex:1;overflow:auto;font-size:12px;line-height:18px;font-family:'JetBrains Mono',Consolas,monospace;padding:0">"#,
+            id
+        ));
+        h.push_str(r#"<div style="padding:16px;color:var(--comment)">No data</div>"#);
+        h.push_str("</div></div>");
+    }
+
+    h.push_str("</div>");
+
+    // Empty state
+    h.push_str(r#"<div id="ml-empty" class="empty-state" style="display:none">"#);
+    h.push_str("<div>No multi-level data available.</div>");
+    h.push_str("<div style=\"font-size:12px;color:var(--comment);margin-top:8px\">");
+    h.push_str("Build with <code>RUSTFLAGS=\"--emit=llvm-ir --emit=asm\"</code> ");
+    h.push_str("and enable the <code>disasm</code> feature for the full .rs → MIR → IR → ASM view.");
+    h.push_str("</div></div>");
+
+    h
 }

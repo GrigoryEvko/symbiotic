@@ -5,7 +5,7 @@
 //! embedded profiling data + dashboard JS.
 
 use super::style::CSS;
-use super::script::{JS_BASE, JS_LIVE};
+use super::script::{JS_BASE, JS_LIVE, JS_TIMELINE, JS_ASSEMBLY};
 
 /// Activity bar SVG icons (inline, no external deps).
 const ICON_FILES: &str = r#"<svg class="ab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>"#;
@@ -21,6 +21,8 @@ pub const PANEL_TABS: &[(&str, &str)] = &[
     ("senses", "Senses"),
     ("regions", "Regions"),
     ("ebpf", "eBPF"),
+    ("timeline", "Timeline"),
+    ("assembly", "Assembly"),
 ];
 
 /// Build the complete HTML document.
@@ -142,6 +144,10 @@ pub fn build_page(
     // JavaScript
     html.push_str("<script>\n");
     html.push_str(JS_BASE);
+    html.push_str("\n");
+    html.push_str(JS_TIMELINE);
+    html.push_str("\n");
+    html.push_str(JS_ASSEMBLY);
     if is_live {
         html.push_str("\n");
         html.push_str(JS_LIVE);

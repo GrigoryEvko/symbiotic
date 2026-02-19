@@ -1046,7 +1046,7 @@ pub const JS_BASE: &str = r#"
 
     // 1-8 -> Switch panel tabs
     var tabNum = parseInt(e.key, 10);
-    if (tabNum >= 1 && tabNum <= 8 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (tabNum >= 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
       var panelBtns = document.querySelectorAll('.pt-btn[data-tab]');
       if (tabNum <= panelBtns.length) {
         panelBtns[tabNum - 1].click();
@@ -1080,6 +1080,9 @@ pub const JS_BASE: &str = r#"
   } else {
     showWelcome();
   }
+
+  // Expose parsed data for timeline + assembly scripts
+  window.__symbiotData = data;
 })();
 "#;
 
@@ -1117,5 +1120,665 @@ pub const JS_LIVE: &str = r#"
   if (badge) badge.style.display = 'inline-flex';
 
   startRefresh();
+})();
+"#;
+
+/// Canvas-based nsys-style timeline swimlane renderer.
+///
+/// Reads `window.__symbiotData.timeline` and renders:
+/// - Per-thread swimlane rows with colored event blocks
+/// - Mouse wheel zoom, drag pan, hover tooltips
+/// - Overview minimap with viewport indicator
+/// - Zoom/Fit control buttons
+pub const JS_TIMELINE: &str = r#"
+(function() {
+  'use strict';
+  var data = window.__symbiotData;
+  if (!data) return;
+  var tl = data.timeline;
+
+  var canvas = document.getElementById('tl-canvas');
+  var overview = document.getElementById('tl-overview');
+  var ttip = document.getElementById('tl-tooltip');
+  var info = document.getElementById('tl-info');
+  var empty = document.getElementById('tl-empty');
+
+  if (!canvas || !tl || !tl.events || tl.events.length === 0) {
+    if (canvas) canvas.style.display = 'none';
+    if (overview) overview.style.display = 'none';
+    if (empty) empty.style.display = 'flex';
+    return;
+  }
+
+  var events = tl.events;
+  var tids = tl.tids || [];
+  var T0 = tl.start_ns;
+  var T1 = tl.end_ns;
+  var totalDur = T1 - T0 || 1;
+
+  // View state (ns range being displayed)
+  var vStart = T0, vEnd = T1;
+
+  // Layout
+  var ROW_H = 22;
+  var LABEL_W = 72;
+  var HDR_H = 18;
+
+  // Colors by serde tag
+  var COL = {
+    Region:    '#78dce8',
+    OffCpu:    '#7a7a7a',
+    Syscall:   '#ffd866',
+    Lock:      '#ff6188',
+    PmuSample: '#ab9df2'
+  };
+
+  var ctx = canvas.getContext('2d');
+  var ovCtx = overview.getContext('2d');
+
+  // TID → row index
+  var tidIdx = {};
+  tids.forEach(function(t, i) { tidIdx[t] = i; });
+  var numRows = tids.length;
+
+  // ── Helpers ──────────────────────────────────────────────
+  function fmtNs(ns) {
+    if (ns < 0) ns = 0;
+    if (ns < 1000) return ns.toFixed(0) + 'ns';
+    if (ns < 1e6) return (ns / 1e3).toFixed(1) + '\u00B5s';
+    if (ns < 1e9) return (ns / 1e6).toFixed(2) + 'ms';
+    return (ns / 1e9).toFixed(3) + 's';
+  }
+
+  function esc(s) {
+    return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+
+  // ── Canvas sizing (DPR-aware) ────────────────────────────
+  function sizeCanvas(c, cx) {
+    var r = c.getBoundingClientRect();
+    var dpr = window.devicePixelRatio || 1;
+    c.width = r.width * dpr;
+    c.height = r.height * dpr;
+    cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function resize() {
+    sizeCanvas(canvas, ctx);
+    sizeCanvas(overview, ovCtx);
+  }
+
+  // ── Coordinate transforms ────────────────────────────────
+  function dataW() { return canvas.getBoundingClientRect().width - LABEL_W; }
+  function nsToX(ns) { return LABEL_W + (ns - vStart) / (vEnd - vStart) * dataW(); }
+  function xToNs(x) { return vStart + (x - LABEL_W) / dataW() * (vEnd - vStart); }
+
+  // Binary search: first event index with ts_ns >= ns
+  function lowerBound(ns) {
+    var lo = 0, hi = events.length;
+    while (lo < hi) {
+      var mid = (lo + hi) >>> 1;
+      if (events[mid].ts_ns < ns) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+  }
+
+  // ── Main render ──────────────────────────────────────────
+  function render() {
+    var r = canvas.getBoundingClientRect();
+    var w = r.width, h = r.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Header background
+    ctx.fillStyle = '#221f22';
+    ctx.fillRect(LABEL_W, 0, w - LABEL_W, HDR_H);
+
+    // Row backgrounds + TID labels
+    for (var i = 0; i < numRows; i++) {
+      var ry = HDR_H + i * ROW_H;
+      if (i % 2 === 0) {
+        ctx.fillStyle = 'rgba(255,255,255,0.02)';
+        ctx.fillRect(0, ry, w, ROW_H);
+      }
+      ctx.fillStyle = '#727072';
+      ctx.font = '10px monospace';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('T' + tids[i], 4, ry + ROW_H / 2);
+    }
+
+    // Label separator
+    ctx.strokeStyle = '#19181a';
+    ctx.beginPath();
+    ctx.moveTo(LABEL_W, 0);
+    ctx.lineTo(LABEL_W, h);
+    ctx.stroke();
+
+    // Time ticks in header
+    var viewDur = vEnd - vStart;
+    var nTicks = Math.max(2, Math.floor((w - LABEL_W) / 120));
+    ctx.fillStyle = '#727072';
+    ctx.font = '10px monospace';
+    ctx.textBaseline = 'top';
+    for (var t = 0; t <= nTicks; t++) {
+      var ns = vStart + viewDur * t / nTicks;
+      var tx = nsToX(ns);
+      ctx.fillText(fmtNs(ns - T0), tx + 2, 3);
+      ctx.strokeStyle = 'rgba(114,112,114,0.15)';
+      ctx.beginPath();
+      ctx.moveTo(tx, HDR_H);
+      ctx.lineTo(tx, h);
+      ctx.stroke();
+    }
+
+    // Render visible events (use binary search to skip off-screen)
+    var startIdx = Math.max(0, lowerBound(vStart) - 100);
+    var dw = w - LABEL_W;
+
+    for (var ei = startIdx; ei < events.length; ei++) {
+      var ev = events[ei];
+      if (ev.ts_ns > vEnd) break;
+      if (ev.end_ns < vStart) continue;
+
+      var row = tidIdx[ev.tid];
+      if (row === undefined) continue;
+
+      var x1 = nsToX(Math.max(ev.ts_ns, vStart));
+      var x2 = nsToX(Math.min(ev.end_ns, vEnd));
+      var ey = HDR_H + row * ROW_H + 2;
+      var eH = ROW_H - 4;
+      var typ = ev.kind.type;
+
+      ctx.fillStyle = COL[typ] || '#fff';
+
+      if (typ === 'PmuSample') {
+        ctx.globalAlpha = 0.7;
+        ctx.fillRect(x1 - 1, ey + eH / 2 - 1, 3, 3);
+        ctx.globalAlpha = 1;
+      } else {
+        var rw = Math.max(1, x2 - x1);
+        ctx.globalAlpha = 0.8;
+        ctx.fillRect(x1, ey, rw, eH);
+        ctx.globalAlpha = 1;
+        if (rw > 50) {
+          var lbl = typ === 'Region' ? (ev.kind.name || '') :
+                    typ === 'Syscall' ? (ev.kind.name || '') : '';
+          if (lbl) {
+            ctx.fillStyle = '#000';
+            ctx.font = '9px monospace';
+            ctx.textBaseline = 'middle';
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(x1, ey, rw, eH);
+            ctx.clip();
+            ctx.fillText(lbl, x1 + 3, ey + eH / 2);
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    // Info
+    if (info) {
+      info.textContent = events.length + ' events \u2502 ' +
+        fmtNs(viewDur) + ' visible \u2502 ' + numRows + ' threads';
+    }
+
+    renderOverview();
+  }
+
+  // ── Overview minimap ─────────────────────────────────────
+  function renderOverview() {
+    var r = overview.getBoundingClientRect();
+    var w = r.width, h = r.height;
+    ovCtx.clearRect(0, 0, w, h);
+
+    // Density pass: draw all events as tiny marks
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      var x = (ev.ts_ns - T0) / totalDur * w;
+      var x2 = Math.max(x + 0.5, (ev.end_ns - T0) / totalDur * w);
+      ovCtx.fillStyle = COL[ev.kind.type] || '#fff';
+      ovCtx.globalAlpha = 0.4;
+      ovCtx.fillRect(x, 0, Math.max(0.5, x2 - x), h);
+    }
+    ovCtx.globalAlpha = 1;
+
+    // Viewport indicator
+    var vx1 = (vStart - T0) / totalDur * w;
+    var vx2 = (vEnd - T0) / totalDur * w;
+    ovCtx.strokeStyle = '#ffd866';
+    ovCtx.lineWidth = 1;
+    ovCtx.strokeRect(vx1 + 0.5, 0.5, vx2 - vx1 - 1, h - 1);
+    ovCtx.fillStyle = 'rgba(255,216,102,0.08)';
+    ovCtx.fillRect(vx1, 0, vx2 - vx1, h);
+  }
+
+  // ── Zoom + Pan ───────────────────────────────────────────
+  function clamp() {
+    var dur = vEnd - vStart;
+    if (vStart < T0) { vStart = T0; vEnd = T0 + dur; }
+    if (vEnd > T1) { vEnd = T1; vStart = T1 - dur; }
+    if (vStart < T0) vStart = T0;
+  }
+
+  canvas.addEventListener('wheel', function(e) {
+    e.preventDefault();
+    var mx = e.clientX - canvas.getBoundingClientRect().left;
+    var ns = xToNs(mx);
+    var dur = vEnd - vStart;
+    var factor = e.deltaY > 0 ? 1.3 : 1 / 1.3;
+    var newDur = Math.max(100, Math.min(totalDur, dur * factor));
+    var ratio = (ns - vStart) / dur;
+    vStart = ns - ratio * newDur;
+    vEnd = vStart + newDur;
+    clamp();
+    render();
+  }, {passive: false});
+
+  var drag = false, dragX0 = 0, dragV0 = 0;
+  canvas.addEventListener('mousedown', function(e) {
+    drag = true; dragX0 = e.clientX; dragV0 = vStart;
+    canvas.style.cursor = 'grabbing';
+  });
+  window.addEventListener('mousemove', function(e) {
+    if (!drag) return;
+    var dx = e.clientX - dragX0;
+    var dur = vEnd - vStart;
+    var nsPerPx = dur / dataW();
+    vStart = dragV0 - dx * nsPerPx;
+    vEnd = vStart + dur;
+    clamp();
+    render();
+  });
+  window.addEventListener('mouseup', function() {
+    if (drag) { drag = false; canvas.style.cursor = 'crosshair'; }
+  });
+
+  // ── Tooltip ──────────────────────────────────────────────
+  canvas.addEventListener('mousemove', function(e) {
+    if (drag || !ttip) return;
+    var r = canvas.getBoundingClientRect();
+    var mx = e.clientX - r.left;
+    var my = e.clientY - r.top;
+    if (mx < LABEL_W || my < HDR_H) { ttip.style.display = 'none'; return; }
+
+    var ns = xToNs(mx);
+    var row = Math.floor((my - HDR_H) / ROW_H);
+    if (row < 0 || row >= numRows) { ttip.style.display = 'none'; return; }
+    var tid = tids[row];
+
+    // Find hit
+    var hit = null;
+    var idx = lowerBound(ns);
+    // Scan backward (events overlapping cursor)
+    for (var i = Math.min(idx, events.length - 1); i >= Math.max(0, idx - 500); i--) {
+      var ev = events[i];
+      if (ev.ts_ns > ns) continue;
+      if (ev.end_ns < ns) continue;
+      if (ev.tid === tid) { hit = ev; break; }
+    }
+    // Also check forward
+    if (!hit) {
+      for (var i = idx; i < Math.min(events.length, idx + 100); i++) {
+        var ev = events[i];
+        if (ev.ts_ns > ns + (vEnd - vStart) * 0.01) break;
+        if (ev.ts_ns <= ns && ev.end_ns >= ns && ev.tid === tid) { hit = ev; break; }
+      }
+    }
+
+    if (!hit) { ttip.style.display = 'none'; return; }
+
+    var typ = hit.kind.type;
+    var h = '<b style="color:' + (COL[typ]||'#fff') + '">' + esc(typ) + '</b>';
+    h += '<br>Thread: ' + hit.tid;
+    h += '<br>Start: +' + fmtNs(hit.ts_ns - T0);
+    if (hit.end_ns !== hit.ts_ns) h += '<br>Duration: ' + fmtNs(hit.end_ns - hit.ts_ns);
+    if (typ === 'Region')  h += '<br>Name: ' + esc(hit.kind.name || '?');
+    if (typ === 'Syscall') h += '<br>Syscall: ' + esc(hit.kind.name || '#' + hit.kind.nr);
+    if (typ === 'Lock')    h += '<br>Wait: ' + fmtNs(hit.kind.wait_ns || 0);
+    if (typ === 'OffCpu')  h += '<br>Off-CPU: ' + fmtNs(hit.kind.off_cpu_ns || 0);
+
+    ttip.innerHTML = h;
+    ttip.style.display = 'block';
+    ttip.style.left = Math.min(mx + 12, r.width - 220) + 'px';
+    ttip.style.top = (my + 12) + 'px';
+  });
+
+  canvas.addEventListener('mouseleave', function() {
+    if (ttip) ttip.style.display = 'none';
+  });
+
+  // ── Buttons ──────────────────────────────────────────────
+  var btnIn = document.getElementById('tl-zoom-in');
+  var btnOut = document.getElementById('tl-zoom-out');
+  var btnFit = document.getElementById('tl-fit');
+  if (btnIn) btnIn.onclick = function() {
+    var c = (vStart + vEnd) / 2, d = (vEnd - vStart) / 1.5;
+    vStart = c - d/2; vEnd = c + d/2; clamp(); render();
+  };
+  if (btnOut) btnOut.onclick = function() {
+    var c = (vStart + vEnd) / 2, d = (vEnd - vStart) * 1.5;
+    vStart = c - d/2; vEnd = c + d/2; clamp(); render();
+  };
+  if (btnFit) btnFit.onclick = function() {
+    vStart = T0; vEnd = T1; render();
+  };
+
+  // Overview click → center viewport
+  overview.addEventListener('click', function(e) {
+    var r = overview.getBoundingClientRect();
+    var ns = T0 + (e.clientX - r.left) / r.width * totalDur;
+    var dur = vEnd - vStart;
+    vStart = ns - dur / 2; vEnd = vStart + dur;
+    clamp(); render();
+  });
+
+  // ── Tab visibility → first render ────────────────────────
+  var rendered = false;
+  function tryRender() {
+    if (rendered) return;
+    var tab = document.getElementById('tab-timeline');
+    if (tab && tab.classList.contains('active') && tab.offsetWidth > 0) {
+      rendered = true;
+      resize();
+      render();
+    }
+  }
+  var obs = new MutationObserver(function() { setTimeout(tryRender, 60); });
+  var tab = document.getElementById('tab-timeline');
+  if (tab) obs.observe(tab, { attributes: true, attributeFilter: ['class'] });
+  tryRender();
+
+  // Resize handler
+  var resizeT;
+  window.addEventListener('resize', function() {
+    clearTimeout(resizeT);
+    resizeT = setTimeout(function() { resize(); render(); }, 80);
+  });
+})();
+"#;
+
+/// Multi-level code view — 4-pane Source|MIR|IR|ASM viewer.
+///
+/// Reads `window.__symbiotData.assembly` (runtime disasm `FunctionAsm[]`)
+/// and renders interactive panes with:
+/// - Source code with heat bars (from aggregated per-instruction samples)
+/// - Assembly instructions with per-address PMU sample counts
+/// - Bidirectional click-to-highlight between source and ASM
+/// - Function dropdown sorted by cycle count
+/// - Pane toggle buttons
+pub const JS_ASSEMBLY: &str = r#"
+(function() {
+  'use strict';
+  var data = window.__symbiotData;
+  if (!data) return;
+
+  var asm = data.assembly;
+  var funcSel = document.getElementById('ml-func-select');
+  var emptyEl = document.getElementById('ml-empty');
+  var panes = document.getElementById('ml-panes');
+
+  if (!funcSel) return;
+
+  if (!asm || asm.length === 0) {
+    if (panes) panes.style.display = 'none';
+    if (emptyEl) emptyEl.style.display = 'flex';
+    funcSel.innerHTML = '<option value="">No data</option>';
+    return;
+  }
+
+  // ── Helpers ──────────────────────────────────────────────
+  function fmtK(n) {
+    if (n >= 1e9) return (n/1e9).toFixed(1) + 'G';
+    if (n >= 1e6) return (n/1e6).toFixed(1) + 'M';
+    if (n >= 1e3) return (n/1e3).toFixed(1) + 'K';
+    return '' + n;
+  }
+  function esc(s) {
+    return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+  function heatBg(heat) {
+    if (heat <= 0) return 'transparent';
+    var r = Math.round(255 * Math.min(1, heat * 1.8));
+    var g = Math.round(40 * (1 - heat));
+    var b = Math.round(60 * (1 - heat));
+    var a = 0.12 + heat * 0.38;
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + a.toFixed(2) + ')';
+  }
+
+  // ── Populate function dropdown ───────────────────────────
+  funcSel.innerHTML = '';
+  asm.forEach(function(fn, i) {
+    var opt = document.createElement('option');
+    opt.value = i;
+    var cyc = fn.total_samples ? fn.total_samples.cycles || 0 : 0;
+    opt.textContent = fn.name + (cyc > 0 ? ' (' + fmtK(cyc) + ' cy)' : '');
+    funcSel.appendChild(opt);
+  });
+
+  // ── State ────────────────────────────────────────────────
+  var curFn = -1;
+
+  function loadFunction(idx) {
+    if (idx < 0 || idx >= asm.length) return;
+    curFn = idx;
+    var fn = asm[idx];
+    renderSrc(fn);
+    renderAsm(fn);
+    renderIr(fn);
+    renderMir(fn);
+  }
+
+  // ── Source pane ──────────────────────────────────────────
+  function renderSrc(fn) {
+    var body = document.getElementById('ml-body-src');
+    if (!body) return;
+
+    // Aggregate PMU samples per source line from ASM instructions
+    var lineMap = {};
+    var maxCy = 0;
+    (fn.instructions || []).forEach(function(insn) {
+      var ln = insn.source_line;
+      if (!ln) return;
+      var cy = insn.samples ? insn.samples.cycles || 0 : 0;
+      if (!lineMap[ln]) lineMap[ln] = 0;
+      lineMap[ln] += cy;
+      if (lineMap[ln] > maxCy) maxCy = lineMap[ln];
+    });
+
+    // Find matching source content from dashboard files
+    var src = null;
+    var srcFile = fn.source_file || '';
+    var dashFiles = data.files || [];
+    var srcName = srcFile.split('/').pop();
+    for (var i = 0; i < dashFiles.length; i++) {
+      if (dashFiles[i].content && dashFiles[i].path &&
+          dashFiles[i].path.endsWith(srcName)) {
+        src = dashFiles[i].content;
+        break;
+      }
+    }
+
+    var lineNums = Object.keys(lineMap).map(Number).sort(function(a,b){return a-b;});
+    if (!src && lineNums.length === 0) {
+      body.innerHTML = '<div style="padding:16px;color:var(--comment)">No source mapping available</div>';
+      return;
+    }
+
+    var html = '<table style="border-collapse:collapse;width:100%">';
+
+    if (src) {
+      var lines = src.split('\n');
+      var sL = fn.start_line || 1;
+      var minL = Math.max(1, sL - 3);
+      var maxL = Math.min(lines.length, sL + 300);
+      lineNums.forEach(function(n) {
+        if (n < minL) minL = Math.max(1, n - 2);
+        if (n > maxL) maxL = Math.min(lines.length, n + 2);
+      });
+
+      for (var ln = minL; ln <= maxL; ln++) {
+        var txt = lines[ln - 1] || '';
+        var cy = lineMap[ln] || 0;
+        var heat = maxCy > 0 ? cy / maxCy : 0;
+        html += '<tr class="ml-src-line" data-line="' + ln + '" style="background:' + heatBg(heat) + '">';
+        html += '<td style="width:42px;text-align:right;padding:0 6px 0 2px;color:#5b595c;user-select:none;font-size:11px">' + ln + '</td>';
+        html += '<td style="width:52px;text-align:right;padding:0 6px;font-size:10px;color:' + (cy > 0 ? '#ff6188' : 'transparent') + '">' + (cy > 0 ? fmtK(cy) : '') + '</td>';
+        html += '<td style="padding:0 4px;white-space:pre">' + esc(txt) + '</td></tr>';
+      }
+    } else {
+      lineNums.forEach(function(ln) {
+        var cy = lineMap[ln];
+        var heat = maxCy > 0 ? cy / maxCy : 0;
+        html += '<tr class="ml-src-line" data-line="' + ln + '" style="background:' + heatBg(heat) + '">';
+        html += '<td style="width:42px;text-align:right;padding:0 6px;color:#5b595c;font-size:11px">' + ln + '</td>';
+        html += '<td style="width:52px;text-align:right;padding:0 6px;font-size:10px;color:#ff6188">' + fmtK(cy) + '</td>';
+        html += '<td style="padding:0 4px;color:var(--comment)">line ' + ln + '</td></tr>';
+      });
+    }
+
+    html += '</table>';
+    body.innerHTML = html;
+
+    // Click → highlight linked ASM
+    body.querySelectorAll('.ml-src-line').forEach(function(row) {
+      row.style.cursor = 'pointer';
+      row.addEventListener('click', function() {
+        var ln = parseInt(this.getAttribute('data-line'));
+        hlSrc(ln);
+        hlAsmForLine(ln);
+      });
+    });
+  }
+
+  // ── ASM pane ─────────────────────────────────────────────
+  function renderAsm(fn) {
+    var body = document.getElementById('ml-body-asm');
+    if (!body) return;
+
+    var insns = fn.instructions || [];
+    if (insns.length === 0) {
+      body.innerHTML = '<div style="padding:16px;color:var(--comment)">No disassembly</div>';
+      return;
+    }
+
+    var maxCy = 0;
+    insns.forEach(function(insn) {
+      var c = insn.samples ? insn.samples.cycles || 0 : 0;
+      if (c > maxCy) maxCy = c;
+    });
+
+    var html = '<table style="border-collapse:collapse;width:100%">';
+    insns.forEach(function(insn, idx) {
+      var cy = insn.samples ? insn.samples.cycles || 0 : 0;
+      var heat = maxCy > 0 ? cy / maxCy : 0;
+      var srcLn = insn.source_line || 0;
+
+      html += '<tr class="ml-asm-insn" data-idx="' + idx + '" data-srcline="' + srcLn + '" style="background:' + heatBg(heat) + '">';
+
+      // Address
+      var addr = insn.addr;
+      var addrStr = addr ? addr.toString(16) : '';
+      // Truncate to last 4 hex digits for compactness
+      if (addrStr.length > 4) addrStr = '\u2026' + addrStr.slice(-4);
+      html += '<td style="width:42px;text-align:right;padding:0 4px;color:#5b595c;font-size:10px">' + addrStr + '</td>';
+
+      // Samples
+      html += '<td style="width:44px;text-align:right;padding:0 4px;font-size:10px;color:' + (cy > 0 ? '#ff6188' : 'transparent') + '">' + (cy > 0 ? fmtK(cy) : '') + '</td>';
+
+      // Instruction
+      html += '<td style="padding:0 4px;white-space:pre">';
+      html += '<span style="color:#ff6188">' + esc(insn.mnemonic || '') + '</span>';
+      if (insn.operands) html += ' <span style="color:#fcfcfa">' + esc(insn.operands) + '</span>';
+      html += '</td></tr>';
+    });
+    html += '</table>';
+    body.innerHTML = html;
+
+    // Click → highlight source line
+    body.querySelectorAll('.ml-asm-insn').forEach(function(row) {
+      row.style.cursor = 'pointer';
+      row.addEventListener('click', function() {
+        var srcLn = parseInt(this.getAttribute('data-srcline'));
+        if (srcLn > 0) {
+          hlSrc(srcLn);
+          hlAsmForLine(srcLn);
+        }
+      });
+    });
+  }
+
+  // ── IR + MIR panes (placeholder until multi-level bundle) ──
+  function renderIr(fn) {
+    var body = document.getElementById('ml-body-ir');
+    if (!body) return;
+    body.innerHTML = '<div style="padding:16px;color:var(--comment)">Build with <code>RUSTFLAGS="--emit=llvm-ir"</code><br>for LLVM IR view with !dbg mappings</div>';
+  }
+  function renderMir(fn) {
+    var body = document.getElementById('ml-body-mir');
+    if (!body) return;
+    body.innerHTML = '<div style="padding:16px;color:var(--comment)">Build with nightly <code>-Z dump-mir=all</code><br>for MIR view with scope annotations</div>';
+  }
+
+  // ── Cross-pane highlighting ──────────────────────────────
+  function hlSrc(ln) {
+    var body = document.getElementById('ml-body-src');
+    if (!body) return;
+    body.querySelectorAll('.ml-src-line').forEach(function(r) { r.classList.remove('ml-highlight'); });
+    var target = body.querySelector('.ml-src-line[data-line="' + ln + '"]');
+    if (target) {
+      target.classList.add('ml-highlight');
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+
+  function hlAsmForLine(ln) {
+    var body = document.getElementById('ml-body-asm');
+    if (!body) return;
+    var first = null;
+    body.querySelectorAll('.ml-asm-insn').forEach(function(r) {
+      r.classList.remove('ml-highlight');
+      if (parseInt(r.getAttribute('data-srcline')) === ln) {
+        r.classList.add('ml-highlight');
+        if (!first) first = r;
+      }
+    });
+    if (first) first.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+
+  // ── Function selector ────────────────────────────────────
+  funcSel.addEventListener('change', function() {
+    loadFunction(parseInt(this.value));
+  });
+
+  // ── Pane toggles ─────────────────────────────────────────
+  document.querySelectorAll('.ml-toggle').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      var pane = this.getAttribute('data-pane');
+      var el = document.getElementById('ml-pane-' + pane);
+      if (!el) return;
+      var hidden = el.style.display === 'none';
+      el.style.display = hidden ? 'flex' : 'none';
+      this.classList.toggle('active', hidden);
+      var vis = document.querySelectorAll('#ml-panes > .ml-pane').length;
+      var hiddenCount = document.querySelectorAll('#ml-panes > .ml-pane[style*="display: none"]').length;
+      if (panes) panes.style.gridTemplateColumns = 'repeat(' + (vis - hiddenCount) + ', 1fr)';
+    });
+  });
+
+  // ── Tab visibility → first render ────────────────────────
+  var loaded = false;
+  function tryLoad() {
+    if (loaded) return;
+    var tab = document.getElementById('tab-assembly');
+    if (tab && tab.classList.contains('active')) {
+      loaded = true;
+      loadFunction(0);
+    }
+  }
+  var obs = new MutationObserver(function() { setTimeout(tryLoad, 30); });
+  var tab = document.getElementById('tab-assembly');
+  if (tab) obs.observe(tab, { attributes: true, attributeFilter: ['class'] });
+  tryLoad();
 })();
 "#;
