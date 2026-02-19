@@ -132,6 +132,10 @@ impl BenchProfiler {
         );
         println!("{}", "╚══════════════════════════════════════════════════════════════════╝".bright_cyan());
 
+        // Awaken the organism's nervous system — loads BPF sense_hub and
+        // wires sensory deltas into every RegionGuard automatically.
+        crate::init();
+
         // Create collector manager
         let collector = Arc::new(parking_lot::Mutex::new(CollectorManager::new(&config)));
 

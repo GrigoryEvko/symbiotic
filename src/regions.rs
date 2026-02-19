@@ -19,9 +19,98 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Instant;
 
 use parking_lot::Mutex;
+
+// ─── Sensory integration ────────────────────────────────────────────────────
+
+/// Global pointer to the mmap'd BPF counters array.
+/// Set once by `enable_senses()`, read by every `RegionGuard`.
+/// Null = senses not available, skip capture.
+static SENSE_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Enable sensory capture in all subsequent `RegionGuard` instances.
+/// Called by `deep_inspector::init()` after BPF setup.
+pub fn enable_senses(ptr: *const u8) {
+    SENSE_PTR.store(ptr as *mut u8, Ordering::Release);
+}
+
+/// Kernel event deltas captured during a region's execution.
+///
+/// These come from the BPF sensory system — volatile loads from the mmap'd
+/// counter array. Each field is the delta between region entry and exit.
+/// Cost: ~8 volatile loads per snapshot = ~10 cycles total for entry+exit.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct SenseDelta {
+    pub page_faults_minor: u64,
+    pub page_faults_major: u64,
+    pub ctx_voluntary: u64,
+    pub ctx_involuntary: u64,
+    pub futex_wait_ns: u64,
+    pub io_read_bytes: u64,
+    pub io_write_bytes: u64,
+    pub disk_io_latency_ns: u64,
+}
+
+impl SenseDelta {
+    /// True if all fields are zero (no kernel events during this region).
+    pub fn is_empty(&self) -> bool {
+        self.page_faults_minor == 0
+            && self.page_faults_major == 0
+            && self.ctx_voluntary == 0
+            && self.ctx_involuntary == 0
+            && self.futex_wait_ns == 0
+            && self.io_read_bytes == 0
+            && self.io_write_bytes == 0
+            && self.disk_io_latency_ns == 0
+    }
+}
+
+/// Raw sense values at a point in time (indices into the BPF counter array).
+/// Used internally by RegionGuard to compute deltas.
+#[derive(Clone, Copy)]
+struct SenseSnap {
+    page_faults_minor: u64,  // idx 17
+    page_faults_major: u64,  // idx 18
+    ctx_voluntary: u64,      // idx 20
+    ctx_involuntary: u64,    // idx 21
+    futex_wait_ns: u64,      // idx 26
+    io_read_bytes: u64,      // idx 11
+    io_write_bytes: u64,     // idx 12
+    disk_io_latency_ns: u64, // idx 54
+}
+
+impl SenseSnap {
+    /// Read key counters from the mmap'd BPF array via volatile loads.
+    #[inline(always)]
+    unsafe fn capture(ptr: *const u64) -> Self {
+        Self {
+            io_read_bytes:      std::ptr::read_volatile(ptr.add(11)),
+            io_write_bytes:     std::ptr::read_volatile(ptr.add(12)),
+            page_faults_minor:  std::ptr::read_volatile(ptr.add(17)),
+            page_faults_major:  std::ptr::read_volatile(ptr.add(18)),
+            ctx_voluntary:      std::ptr::read_volatile(ptr.add(20)),
+            ctx_involuntary:    std::ptr::read_volatile(ptr.add(21)),
+            futex_wait_ns:      std::ptr::read_volatile(ptr.add(26)),
+            disk_io_latency_ns: std::ptr::read_volatile(ptr.add(54)),
+        }
+    }
+
+    fn delta_to(&self, exit: &SenseSnap) -> SenseDelta {
+        SenseDelta {
+            page_faults_minor:  exit.page_faults_minor.saturating_sub(self.page_faults_minor),
+            page_faults_major:  exit.page_faults_major.saturating_sub(self.page_faults_major),
+            ctx_voluntary:      exit.ctx_voluntary.saturating_sub(self.ctx_voluntary),
+            ctx_involuntary:    exit.ctx_involuntary.saturating_sub(self.ctx_involuntary),
+            futex_wait_ns:      exit.futex_wait_ns.saturating_sub(self.futex_wait_ns),
+            io_read_bytes:      exit.io_read_bytes.saturating_sub(self.io_read_bytes),
+            io_write_bytes:     exit.io_write_bytes.saturating_sub(self.io_write_bytes),
+            disk_io_latency_ns: exit.disk_io_latency_ns.saturating_sub(self.disk_io_latency_ns),
+        }
+    }
+}
 
 // ─── Counter snapshot (raw values at a point in time) ────────────────────────
 
@@ -68,6 +157,8 @@ pub struct RegionCounters {
     pub alloc_bytes: u64,
     pub dealloc_count: u64,
     pub dealloc_bytes: u64,
+    /// Kernel event deltas from BPF sensory system (zero when senses disabled).
+    pub senses: SenseDelta,
 }
 
 impl RegionCounters {
@@ -161,6 +252,14 @@ impl RegionNode {
         self.counters.alloc_bytes += other.counters.alloc_bytes;
         self.counters.dealloc_count += other.counters.dealloc_count;
         self.counters.dealloc_bytes += other.counters.dealloc_bytes;
+        self.counters.senses.page_faults_minor += other.counters.senses.page_faults_minor;
+        self.counters.senses.page_faults_major += other.counters.senses.page_faults_major;
+        self.counters.senses.ctx_voluntary += other.counters.senses.ctx_voluntary;
+        self.counters.senses.ctx_involuntary += other.counters.senses.ctx_involuntary;
+        self.counters.senses.futex_wait_ns += other.counters.senses.futex_wait_ns;
+        self.counters.senses.io_read_bytes += other.counters.senses.io_read_bytes;
+        self.counters.senses.io_write_bytes += other.counters.senses.io_write_bytes;
+        self.counters.senses.disk_io_latency_ns += other.counters.senses.disk_io_latency_ns;
         self.call_count += other.call_count;
 
         // Merge children by name
@@ -404,6 +503,7 @@ fn ensure_thread_state() {
 /// ```
 pub struct RegionGuard {
     entry_snap: CounterSnapshot,
+    entry_sense: Option<SenseSnap>,
     #[cfg(feature = "alloc-track")]
     entry_alloc_snap: (u64, u64, u64, u64), // (alloc_count, alloc_bytes, dealloc_count, dealloc_bytes)
 }
@@ -416,6 +516,14 @@ impl RegionGuard {
     pub fn new(name: &str) -> Self {
         ensure_thread_state();
 
+        // Capture BPF sense snapshot (if senses are enabled)
+        let sense_ptr = SENSE_PTR.load(Ordering::Relaxed);
+        let entry_sense = if !sense_ptr.is_null() {
+            Some(unsafe { SenseSnap::capture(sense_ptr as *const u64) })
+        } else {
+            None
+        };
+
         let entry_snap = THREAD_STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let state = borrow.as_mut().expect("thread state initialized above");
@@ -427,6 +535,7 @@ impl RegionGuard {
 
         Self {
             entry_snap,
+            entry_sense,
             #[cfg(feature = "alloc-track")]
             entry_alloc_snap,
         }
@@ -435,15 +544,28 @@ impl RegionGuard {
 
 impl Drop for RegionGuard {
     fn drop(&mut self) {
+        // Capture BPF sense delta
+        let sense_delta = if let Some(ref entry) = self.entry_sense {
+            let sense_ptr = SENSE_PTR.load(Ordering::Relaxed);
+            if !sense_ptr.is_null() {
+                let exit = unsafe { SenseSnap::capture(sense_ptr as *const u64) };
+                Some(entry.delta_to(&exit))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // Read alloc counters before PMU (alloc tracking is cheaper)
         #[cfg(feature = "alloc-track")]
         let alloc_diff = {
             let exit = crate::alloc_tracker::snapshot_alloc_counters();
             (
-                exit.0.saturating_sub(self.entry_alloc_snap.0), // alloc_count
-                exit.1.saturating_sub(self.entry_alloc_snap.1), // alloc_bytes
-                exit.2.saturating_sub(self.entry_alloc_snap.2), // dealloc_count
-                exit.3.saturating_sub(self.entry_alloc_snap.3), // dealloc_bytes
+                exit.0.saturating_sub(self.entry_alloc_snap.0),
+                exit.1.saturating_sub(self.entry_alloc_snap.1),
+                exit.2.saturating_sub(self.entry_alloc_snap.2),
+                exit.3.saturating_sub(self.entry_alloc_snap.3),
             )
         };
 
@@ -452,13 +574,23 @@ impl Drop for RegionGuard {
             if let Some(state) = borrow.as_mut() {
                 state.exit_region(self.entry_snap);
 
-                // Apply alloc counters to the node we just exited
-                #[cfg(feature = "alloc-track")]
-                {
-                    // We just popped the stack in exit_region, so the node
-                    // is now a child of current_node. Find it.
-                    let parent = state.current_node_mut();
-                    if let Some(child) = parent.children.last_mut() {
+                // Apply sense deltas and alloc counters to the just-exited node.
+                // exit_region() popped the stack, so the node is a child of current.
+                let parent = state.current_node_mut();
+                if let Some(child) = parent.children.last_mut() {
+                    if let Some(sd) = sense_delta {
+                        child.counters.senses.page_faults_minor += sd.page_faults_minor;
+                        child.counters.senses.page_faults_major += sd.page_faults_major;
+                        child.counters.senses.ctx_voluntary += sd.ctx_voluntary;
+                        child.counters.senses.ctx_involuntary += sd.ctx_involuntary;
+                        child.counters.senses.futex_wait_ns += sd.futex_wait_ns;
+                        child.counters.senses.io_read_bytes += sd.io_read_bytes;
+                        child.counters.senses.io_write_bytes += sd.io_write_bytes;
+                        child.counters.senses.disk_io_latency_ns += sd.disk_io_latency_ns;
+                    }
+
+                    #[cfg(feature = "alloc-track")]
+                    {
                         child.counters.alloc_count += alloc_diff.0;
                         child.counters.alloc_bytes += alloc_diff.1;
                         child.counters.dealloc_count += alloc_diff.2;
@@ -467,9 +599,6 @@ impl Drop for RegionGuard {
                 }
             }
         });
-
-        // Register this thread's tree with the global registry
-        // (we do this on every drop for simplicity; the registry deduplicates)
     }
 }
 
@@ -647,6 +776,49 @@ fn print_tree_node(children: &[RegionNode], prefix: &str, width: usize) {
             format_number(node.counters.llc_misses),
             alloc_str,
         );
+
+        // Show non-zero sense deltas on a sub-line
+        if !node.counters.senses.is_empty() {
+            let s = &node.counters.senses;
+            let mut parts = Vec::new();
+            if s.page_faults_minor > 0 { parts.push(format!("{}pgflt", s.page_faults_minor)); }
+            if s.page_faults_major > 0 { parts.push(format!("{}majflt", s.page_faults_major)); }
+            let ctx = s.ctx_voluntary + s.ctx_involuntary;
+            if ctx > 0 { parts.push(format!("{}ctxsw", ctx)); }
+            if s.futex_wait_ns > 0 {
+                if s.futex_wait_ns > 1_000_000 {
+                    parts.push(format!("{:.1}ms futex", s.futex_wait_ns as f64 / 1e6));
+                } else if s.futex_wait_ns > 1_000 {
+                    parts.push(format!("{:.0}μs futex", s.futex_wait_ns as f64 / 1e3));
+                } else {
+                    parts.push(format!("{}ns futex", s.futex_wait_ns));
+                }
+            }
+            let io = s.io_read_bytes + s.io_write_bytes;
+            if io > 0 {
+                if io > 1_048_576 {
+                    parts.push(format!("{:.1}MiB io", io as f64 / 1_048_576.0));
+                } else if io > 1024 {
+                    parts.push(format!("{:.1}KiB io", io as f64 / 1024.0));
+                } else {
+                    parts.push(format!("{}B io", io));
+                }
+            }
+            if s.disk_io_latency_ns > 0 {
+                if s.disk_io_latency_ns > 1_000_000 {
+                    parts.push(format!("{:.1}ms disk", s.disk_io_latency_ns as f64 / 1e6));
+                } else {
+                    parts.push(format!("{:.0}μs disk", s.disk_io_latency_ns as f64 / 1e3));
+                }
+            }
+            if !parts.is_empty() {
+                let sense_line = parts.join("  ");
+                let sense_prefix = format!("{}{}    ", prefix, child_prefix);
+                println!("│  {}{} │",
+                    format!("{}{}", sense_prefix, "↳ ").dimmed(),
+                    sense_line.dimmed());
+            }
+        }
 
         // Recurse into children
         if !node.children.is_empty() {

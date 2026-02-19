@@ -33,7 +33,14 @@ static ZERO_COPY: OnceLock<Option<zero_copy::ZeroCopySenses>> = OnceLock::new();
 /// Returns true if BPF senses are active.
 #[cfg(feature = "ebpf")]
 pub fn init_zero_copy() -> bool {
-    get_zero_copy().is_some()
+    if let Some(zc) = get_zero_copy() {
+        // Auto-enable sensory capture in RegionGuard
+        #[cfg(feature = "profiling")]
+        crate::regions::enable_senses(zc.counters_ptr());
+        true
+    } else {
+        false
+    }
 }
 
 /// Get reference to zero-copy senses (for benchmarking).

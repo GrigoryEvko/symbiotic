@@ -93,6 +93,39 @@ macro_rules! region {
     };
 }
 
+/// Awaken the organism's nervous system.
+///
+/// Call this once at the start of `main()`. It:
+/// 1. Loads the BPF sense_hub (59 tracepoints → 96 kernel counters)
+/// 2. Enables sensory deltas in every `region!()` / `#[profile]` guard
+///
+/// After this call, every `RegionGuard` automatically captures kernel events
+/// (page faults, context switches, I/O, lock contention) alongside PMU counters.
+/// Cost: ~8 volatile loads per region entry+exit = ~10 cycles.
+///
+/// If BPF is unavailable (no `ebpf` feature, no permissions), this is a no-op.
+/// Regions still capture PMU counters and wall time.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// fn main() {
+///     deep_inspector::init();  // ← one call, everything instrumented
+///
+///     region!("my_work", {
+///         do_stuff();
+///     });
+///
+///     deep_inspector::RegionRegistry::global().print_report();
+/// }
+/// ```
+pub fn init() {
+    #[cfg(feature = "ebpf")]
+    {
+        senses::init_zero_copy();
+    }
+}
+
 /// Initialize the profiling subscriber and return a handle to get the report
 pub fn init_profiling() -> ProfilerHandle {
     let profiling_layer = ProfilingLayer::new();
