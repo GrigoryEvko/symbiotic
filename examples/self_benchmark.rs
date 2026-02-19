@@ -242,8 +242,315 @@ fn main() {
                     println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
                         "LOAD ONLY (no stores)", "256b", "24", load_ns,
                         raw_ns as f64 / load_ns.max(1) as f64);
-                    println!("  (if ~5ns: stores are the wall. if ~20ns: cache misses)");
                 }
+
+                // rdtsc-based measurement (eliminates Instant::now() ~15ns overhead)
+                if is_x86_feature_detected!("avx2") {
+                    let tsc_freq = estimate_tsc_freq();
+                    let ns_per_tick = 1_000_000_000.0 / tsc_freq as f64;
+
+                    // Warmup
+                    for _ in 0..1000 { std::hint::black_box(unsafe { zc.read_asm_256() }); }
+
+                    // Measure with rdtsc (tight loop, no Instant::now overhead)
+                    let mut ticks = Vec::with_capacity(runs);
+                    for _ in 0..runs {
+                        let t0 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                        std::hint::black_box(unsafe { zc.read_asm_256() });
+                        let t1 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                        ticks.push(t1.wrapping_sub(t0));
+                    }
+                    ticks.sort();
+                    let med_ticks = ticks[runs / 2];
+                    let min_ticks = ticks[0];
+                    let p1_ticks = ticks[runs / 100]; // 1st percentile
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x  (rdtsc)",
+                        "read_asm_256() [rdtsc]", "256b", "48",
+                        (med_ticks as f64 * ns_per_tick) as u64,
+                        raw_ns as f64 / (med_ticks as f64 * ns_per_tick).max(1.0));
+                    println!("    median: {} cycles, p1: {} cycles, min: {} cycles",
+                        med_ticks, p1_ticks, min_ticks);
+                    println!("    (TSC freq: {:.2} GHz)", tsc_freq as f64 / 1e9);
+
+                    // Load-only with rdtsc
+                    for _ in 0..1000 { std::hint::black_box(unsafe { zc.bench_load_only() }); }
+                    let mut ticks2 = Vec::with_capacity(runs);
+                    for _ in 0..runs {
+                        let t0 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                        std::hint::black_box(unsafe { zc.bench_load_only() });
+                        let t1 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                        ticks2.push(t1.wrapping_sub(t0));
+                    }
+                    ticks2.sort();
+                    let med2 = ticks2[runs / 2];
+                    let min2 = ticks2[0];
+                    let p1_2 = ticks2[runs / 100];
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x  (rdtsc)",
+                        "LOAD ONLY [rdtsc]", "256b", "24",
+                        (med2 as f64 * ns_per_tick) as u64,
+                        raw_ns as f64 / (med2 as f64 * ns_per_tick).max(1.0));
+                    println!("    median: {} cycles, p1: {} cycles, min: {} cycles",
+                        med2, p1_2, min2);
+
+                    // No-prefetch variant (data already in L1d from warmup)
+                    for _ in 0..1000 { std::hint::black_box(unsafe { zc.bench_load_only() }); }
+                    let mut ticks3 = Vec::with_capacity(runs);
+                    for _ in 0..runs {
+                        // Back-to-back reads, no prefetch needed — data is in L1d
+                        let t0 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                        // Inline load-only WITHOUT prefetch
+                        let v: u64;
+                        unsafe { core::arch::asm!(
+                            "vmovdqa ymm0, [{s}]",
+                            "vmovdqa ymm1, [{s} + 32]",
+                            "vmovdqa ymm2, [{s} + 64]",
+                            "vmovdqa ymm3, [{s} + 96]",
+                            "vmovdqa ymm4, [{s} + 128]",
+                            "vmovdqa ymm5, [{s} + 160]",
+                            "vmovdqa ymm6, [{s} + 192]",
+                            "vmovdqa ymm7, [{s} + 224]",
+                            "vmovdqa ymm8, [{s} + 256]",
+                            "vmovdqa ymm9, [{s} + 288]",
+                            "vmovdqa ymm10, [{s} + 320]",
+                            "vmovdqa ymm11, [{s} + 352]",
+                            "vmovdqa ymm12, [{s} + 384]",
+                            "vmovdqa ymm13, [{s} + 416]",
+                            "vmovdqa ymm14, [{s} + 448]",
+                            "vmovdqa ymm15, [{s} + 480]",
+                            "vmovdqa ymm0, [{s} + 512]",
+                            "vmovdqa ymm1, [{s} + 544]",
+                            "vmovdqa ymm2, [{s} + 576]",
+                            "vmovdqa ymm3, [{s} + 608]",
+                            "vmovdqa ymm4, [{s} + 640]",
+                            "vmovdqa ymm5, [{s} + 672]",
+                            "vmovdqa ymm6, [{s} + 704]",
+                            "vmovdqa ymm7, [{s} + 736]",
+                            "vmovq {out}, xmm0",
+                            s = in(reg) zc.counters_ptr(),
+                            out = out(reg) v,
+                            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+                            out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+                            out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
+                            out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
+                            options(nostack, preserves_flags, readonly)
+                        ); }
+                        let t1 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                        std::hint::black_box(v);
+                        ticks3.push(t1.wrapping_sub(t0));
+                    }
+                    ticks3.sort();
+                    let med3 = ticks3[runs / 2];
+                    let min3 = ticks3[0];
+                    let p1_3 = ticks3[runs / 100];
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x  (rdtsc)",
+                        "LOAD no-prefetch [rdtsc]", "256b", "24",
+                        (med3 as f64 * ns_per_tick) as u64,
+                        raw_ns as f64 / (med3 as f64 * ns_per_tick).max(1.0));
+                    println!("    median: {} cycles, p1: {} cycles, min: {} cycles",
+                        med3, p1_3, min3);
+
+                    // ── Batch rdtsc: amortize lfence+rdtsc overhead ─────────
+                println!("  {}", "─".repeat(58));
+                println!("  Batch rdtsc (amortize ~20cy measurement overhead):");
+                println!("  {}", "─".repeat(58));
+
+                // Batch read_asm_256 (full copy: loads + stores)
+                {
+                    let batch: u64 = 100;
+                    // Outer warmup
+                    for _ in 0..1000 { std::hint::black_box(unsafe { zc.read_asm_256() }); }
+
+                    let mut per_read_cy = Vec::with_capacity(runs);
+                    for _ in 0..runs {
+                        // Pre-warm L1d before rdtsc window
+                        std::hint::black_box(unsafe { zc.read_asm_256() });
+                        let t0 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                        for _ in 0..batch {
+                            std::hint::black_box(unsafe { zc.read_asm_256() });
+                        }
+                        let t1 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                        per_read_cy.push(t1.wrapping_sub(t0) / batch);
+                    }
+                    per_read_cy.sort();
+                    let med = per_read_cy[runs / 2];
+                    let min = per_read_cy[0];
+                    let p1 = per_read_cy[runs / 100];
+                    let med_ns = (med as f64 * ns_per_tick) as u64;
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x  (batch={})",
+                        "read_asm_256() [batch]", "256b", "48", med_ns,
+                        raw_ns as f64 / (med as f64 * ns_per_tick).max(1.0), batch);
+                    println!("    median: {} cy, p1: {} cy, min: {} cy → {:.1}ns/read",
+                        med, p1, min, min as f64 * ns_per_tick);
+                }
+
+                // Batch load-only (no stores — pure cache read throughput)
+                {
+                    let batch: u64 = 100;
+                    for _ in 0..1000 { std::hint::black_box(unsafe { zc.bench_load_only() }); }
+
+                    let mut per_read_cy = Vec::with_capacity(runs);
+                    for _ in 0..runs {
+                        std::hint::black_box(unsafe { zc.bench_load_only() });
+                        let t0 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                        for _ in 0..batch {
+                            std::hint::black_box(unsafe { zc.bench_load_only() });
+                        }
+                        let t1 = unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() };
+                        per_read_cy.push(t1.wrapping_sub(t0) / batch);
+                    }
+                    per_read_cy.sort();
+                    let med = per_read_cy[runs / 2];
+                    let min = per_read_cy[0];
+                    let p1 = per_read_cy[runs / 100];
+                    let med_ns = (med as f64 * ns_per_tick) as u64;
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x  (batch={})",
+                        "LOAD ONLY [batch]", "256b", "24", med_ns,
+                        raw_ns as f64 / (med as f64 * ns_per_tick).max(1.0), batch);
+                    println!("    median: {} cy, p1: {} cy, min: {} cy → {:.1}ns/read",
+                        med, p1, min, min as f64 * ns_per_tick);
+                }
+
+                // Pure inline-asm batch: 10 reads in one asm block, zero call overhead
+                {
+                    let ptr = zc.counters_ptr();
+                    for _ in 0..1000 { std::hint::black_box(unsafe { zc.bench_load_only() }); }
+
+                    let mut per_read_cy = Vec::with_capacity(runs);
+                    for _ in 0..runs {
+                        // Warm all 12 lines in L1d
+                        std::hint::black_box(unsafe { zc.bench_load_only() });
+                        let cycles: u64;
+                        unsafe { core::arch::asm!(
+                            "lfence",
+                            "rdtsc",
+                            "shl rdx, 32",
+                            "or rax, rdx",
+                            "mov {t0}, rax",
+                            // 10 × full 768-byte loads (24 ymm loads each), inline
+                            // Read 1-5 (using 4-reg shuttle: load-load-load-load, clobber by overwrite)
+                            "vmovdqa ymm0, [{s}]", "vmovdqa ymm1, [{s}+32]", "vmovdqa ymm2, [{s}+64]", "vmovdqa ymm3, [{s}+96]",
+                            "vmovdqa ymm0, [{s}+128]", "vmovdqa ymm1, [{s}+160]", "vmovdqa ymm2, [{s}+192]", "vmovdqa ymm3, [{s}+224]",
+                            "vmovdqa ymm0, [{s}+256]", "vmovdqa ymm1, [{s}+288]", "vmovdqa ymm2, [{s}+320]", "vmovdqa ymm3, [{s}+352]",
+                            "vmovdqa ymm0, [{s}+384]", "vmovdqa ymm1, [{s}+416]", "vmovdqa ymm2, [{s}+448]", "vmovdqa ymm3, [{s}+480]",
+                            "vmovdqa ymm0, [{s}+512]", "vmovdqa ymm1, [{s}+544]", "vmovdqa ymm2, [{s}+576]", "vmovdqa ymm3, [{s}+608]",
+                            "vmovdqa ymm0, [{s}+640]", "vmovdqa ymm1, [{s}+672]", "vmovdqa ymm2, [{s}+704]", "vmovdqa ymm3, [{s}+736]",
+                            // Read 2
+                            "vmovdqa ymm0, [{s}]", "vmovdqa ymm1, [{s}+32]", "vmovdqa ymm2, [{s}+64]", "vmovdqa ymm3, [{s}+96]",
+                            "vmovdqa ymm0, [{s}+128]", "vmovdqa ymm1, [{s}+160]", "vmovdqa ymm2, [{s}+192]", "vmovdqa ymm3, [{s}+224]",
+                            "vmovdqa ymm0, [{s}+256]", "vmovdqa ymm1, [{s}+288]", "vmovdqa ymm2, [{s}+320]", "vmovdqa ymm3, [{s}+352]",
+                            "vmovdqa ymm0, [{s}+384]", "vmovdqa ymm1, [{s}+416]", "vmovdqa ymm2, [{s}+448]", "vmovdqa ymm3, [{s}+480]",
+                            "vmovdqa ymm0, [{s}+512]", "vmovdqa ymm1, [{s}+544]", "vmovdqa ymm2, [{s}+576]", "vmovdqa ymm3, [{s}+608]",
+                            "vmovdqa ymm0, [{s}+640]", "vmovdqa ymm1, [{s}+672]", "vmovdqa ymm2, [{s}+704]", "vmovdqa ymm3, [{s}+736]",
+                            // Read 3
+                            "vmovdqa ymm0, [{s}]", "vmovdqa ymm1, [{s}+32]", "vmovdqa ymm2, [{s}+64]", "vmovdqa ymm3, [{s}+96]",
+                            "vmovdqa ymm0, [{s}+128]", "vmovdqa ymm1, [{s}+160]", "vmovdqa ymm2, [{s}+192]", "vmovdqa ymm3, [{s}+224]",
+                            "vmovdqa ymm0, [{s}+256]", "vmovdqa ymm1, [{s}+288]", "vmovdqa ymm2, [{s}+320]", "vmovdqa ymm3, [{s}+352]",
+                            "vmovdqa ymm0, [{s}+384]", "vmovdqa ymm1, [{s}+416]", "vmovdqa ymm2, [{s}+448]", "vmovdqa ymm3, [{s}+480]",
+                            "vmovdqa ymm0, [{s}+512]", "vmovdqa ymm1, [{s}+544]", "vmovdqa ymm2, [{s}+576]", "vmovdqa ymm3, [{s}+608]",
+                            "vmovdqa ymm0, [{s}+640]", "vmovdqa ymm1, [{s}+672]", "vmovdqa ymm2, [{s}+704]", "vmovdqa ymm3, [{s}+736]",
+                            // Read 4
+                            "vmovdqa ymm0, [{s}]", "vmovdqa ymm1, [{s}+32]", "vmovdqa ymm2, [{s}+64]", "vmovdqa ymm3, [{s}+96]",
+                            "vmovdqa ymm0, [{s}+128]", "vmovdqa ymm1, [{s}+160]", "vmovdqa ymm2, [{s}+192]", "vmovdqa ymm3, [{s}+224]",
+                            "vmovdqa ymm0, [{s}+256]", "vmovdqa ymm1, [{s}+288]", "vmovdqa ymm2, [{s}+320]", "vmovdqa ymm3, [{s}+352]",
+                            "vmovdqa ymm0, [{s}+384]", "vmovdqa ymm1, [{s}+416]", "vmovdqa ymm2, [{s}+448]", "vmovdqa ymm3, [{s}+480]",
+                            "vmovdqa ymm0, [{s}+512]", "vmovdqa ymm1, [{s}+544]", "vmovdqa ymm2, [{s}+576]", "vmovdqa ymm3, [{s}+608]",
+                            "vmovdqa ymm0, [{s}+640]", "vmovdqa ymm1, [{s}+672]", "vmovdqa ymm2, [{s}+704]", "vmovdqa ymm3, [{s}+736]",
+                            // Read 5
+                            "vmovdqa ymm0, [{s}]", "vmovdqa ymm1, [{s}+32]", "vmovdqa ymm2, [{s}+64]", "vmovdqa ymm3, [{s}+96]",
+                            "vmovdqa ymm0, [{s}+128]", "vmovdqa ymm1, [{s}+160]", "vmovdqa ymm2, [{s}+192]", "vmovdqa ymm3, [{s}+224]",
+                            "vmovdqa ymm0, [{s}+256]", "vmovdqa ymm1, [{s}+288]", "vmovdqa ymm2, [{s}+320]", "vmovdqa ymm3, [{s}+352]",
+                            "vmovdqa ymm0, [{s}+384]", "vmovdqa ymm1, [{s}+416]", "vmovdqa ymm2, [{s}+448]", "vmovdqa ymm3, [{s}+480]",
+                            "vmovdqa ymm0, [{s}+512]", "vmovdqa ymm1, [{s}+544]", "vmovdqa ymm2, [{s}+576]", "vmovdqa ymm3, [{s}+608]",
+                            "vmovdqa ymm0, [{s}+640]", "vmovdqa ymm1, [{s}+672]", "vmovdqa ymm2, [{s}+704]", "vmovdqa ymm3, [{s}+736]",
+                            // Read 6
+                            "vmovdqa ymm0, [{s}]", "vmovdqa ymm1, [{s}+32]", "vmovdqa ymm2, [{s}+64]", "vmovdqa ymm3, [{s}+96]",
+                            "vmovdqa ymm0, [{s}+128]", "vmovdqa ymm1, [{s}+160]", "vmovdqa ymm2, [{s}+192]", "vmovdqa ymm3, [{s}+224]",
+                            "vmovdqa ymm0, [{s}+256]", "vmovdqa ymm1, [{s}+288]", "vmovdqa ymm2, [{s}+320]", "vmovdqa ymm3, [{s}+352]",
+                            "vmovdqa ymm0, [{s}+384]", "vmovdqa ymm1, [{s}+416]", "vmovdqa ymm2, [{s}+448]", "vmovdqa ymm3, [{s}+480]",
+                            "vmovdqa ymm0, [{s}+512]", "vmovdqa ymm1, [{s}+544]", "vmovdqa ymm2, [{s}+576]", "vmovdqa ymm3, [{s}+608]",
+                            "vmovdqa ymm0, [{s}+640]", "vmovdqa ymm1, [{s}+672]", "vmovdqa ymm2, [{s}+704]", "vmovdqa ymm3, [{s}+736]",
+                            // Read 7
+                            "vmovdqa ymm0, [{s}]", "vmovdqa ymm1, [{s}+32]", "vmovdqa ymm2, [{s}+64]", "vmovdqa ymm3, [{s}+96]",
+                            "vmovdqa ymm0, [{s}+128]", "vmovdqa ymm1, [{s}+160]", "vmovdqa ymm2, [{s}+192]", "vmovdqa ymm3, [{s}+224]",
+                            "vmovdqa ymm0, [{s}+256]", "vmovdqa ymm1, [{s}+288]", "vmovdqa ymm2, [{s}+320]", "vmovdqa ymm3, [{s}+352]",
+                            "vmovdqa ymm0, [{s}+384]", "vmovdqa ymm1, [{s}+416]", "vmovdqa ymm2, [{s}+448]", "vmovdqa ymm3, [{s}+480]",
+                            "vmovdqa ymm0, [{s}+512]", "vmovdqa ymm1, [{s}+544]", "vmovdqa ymm2, [{s}+576]", "vmovdqa ymm3, [{s}+608]",
+                            "vmovdqa ymm0, [{s}+640]", "vmovdqa ymm1, [{s}+672]", "vmovdqa ymm2, [{s}+704]", "vmovdqa ymm3, [{s}+736]",
+                            // Read 8
+                            "vmovdqa ymm0, [{s}]", "vmovdqa ymm1, [{s}+32]", "vmovdqa ymm2, [{s}+64]", "vmovdqa ymm3, [{s}+96]",
+                            "vmovdqa ymm0, [{s}+128]", "vmovdqa ymm1, [{s}+160]", "vmovdqa ymm2, [{s}+192]", "vmovdqa ymm3, [{s}+224]",
+                            "vmovdqa ymm0, [{s}+256]", "vmovdqa ymm1, [{s}+288]", "vmovdqa ymm2, [{s}+320]", "vmovdqa ymm3, [{s}+352]",
+                            "vmovdqa ymm0, [{s}+384]", "vmovdqa ymm1, [{s}+416]", "vmovdqa ymm2, [{s}+448]", "vmovdqa ymm3, [{s}+480]",
+                            "vmovdqa ymm0, [{s}+512]", "vmovdqa ymm1, [{s}+544]", "vmovdqa ymm2, [{s}+576]", "vmovdqa ymm3, [{s}+608]",
+                            "vmovdqa ymm0, [{s}+640]", "vmovdqa ymm1, [{s}+672]", "vmovdqa ymm2, [{s}+704]", "vmovdqa ymm3, [{s}+736]",
+                            // Read 9
+                            "vmovdqa ymm0, [{s}]", "vmovdqa ymm1, [{s}+32]", "vmovdqa ymm2, [{s}+64]", "vmovdqa ymm3, [{s}+96]",
+                            "vmovdqa ymm0, [{s}+128]", "vmovdqa ymm1, [{s}+160]", "vmovdqa ymm2, [{s}+192]", "vmovdqa ymm3, [{s}+224]",
+                            "vmovdqa ymm0, [{s}+256]", "vmovdqa ymm1, [{s}+288]", "vmovdqa ymm2, [{s}+320]", "vmovdqa ymm3, [{s}+352]",
+                            "vmovdqa ymm0, [{s}+384]", "vmovdqa ymm1, [{s}+416]", "vmovdqa ymm2, [{s}+448]", "vmovdqa ymm3, [{s}+480]",
+                            "vmovdqa ymm0, [{s}+512]", "vmovdqa ymm1, [{s}+544]", "vmovdqa ymm2, [{s}+576]", "vmovdqa ymm3, [{s}+608]",
+                            "vmovdqa ymm0, [{s}+640]", "vmovdqa ymm1, [{s}+672]", "vmovdqa ymm2, [{s}+704]", "vmovdqa ymm3, [{s}+736]",
+                            // Read 10
+                            "vmovdqa ymm0, [{s}]", "vmovdqa ymm1, [{s}+32]", "vmovdqa ymm2, [{s}+64]", "vmovdqa ymm3, [{s}+96]",
+                            "vmovdqa ymm0, [{s}+128]", "vmovdqa ymm1, [{s}+160]", "vmovdqa ymm2, [{s}+192]", "vmovdqa ymm3, [{s}+224]",
+                            "vmovdqa ymm0, [{s}+256]", "vmovdqa ymm1, [{s}+288]", "vmovdqa ymm2, [{s}+320]", "vmovdqa ymm3, [{s}+352]",
+                            "vmovdqa ymm0, [{s}+384]", "vmovdqa ymm1, [{s}+416]", "vmovdqa ymm2, [{s}+448]", "vmovdqa ymm3, [{s}+480]",
+                            "vmovdqa ymm0, [{s}+512]", "vmovdqa ymm1, [{s}+544]", "vmovdqa ymm2, [{s}+576]", "vmovdqa ymm3, [{s}+608]",
+                            "vmovdqa ymm0, [{s}+640]", "vmovdqa ymm1, [{s}+672]", "vmovdqa ymm2, [{s}+704]", "vmovdqa ymm3, [{s}+736]",
+                            "lfence",
+                            "rdtsc",
+                            "shl rdx, 32",
+                            "or rax, rdx",
+                            "sub rax, {t0}",
+                            s = in(reg) ptr,
+                            t0 = out(reg) _,
+                            out("rax") cycles,
+                            out("rdx") _,
+                            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+                            options(nostack, preserves_flags)
+                        ); }
+                        per_read_cy.push(cycles / 10);
+                    }
+                    per_read_cy.sort();
+                    let med = per_read_cy[runs / 2];
+                    let min = per_read_cy[0];
+                    let p1 = per_read_cy[runs / 100];
+                    let med_ns = (med as f64 * ns_per_tick) as u64;
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x  (10×asm)",
+                        "PURE ASM batch [L1d-hot]", "256b", "240", med_ns,
+                        raw_ns as f64 / (med as f64 * ns_per_tick).max(1.0));
+                    println!("    median: {} cy, p1: {} cy, min: {} cy → {:.1}ns/read",
+                        med, p1, min, min as f64 * ns_per_tick);
+                }
+
+                // ── Cache level histogram ──────────────────────────────
+                println!("  {}", "─".repeat(58));
+                println!("  Cycle histogram (1000 single-read rdtsc samples):");
+                {
+                    // Already have ticks from single-read rdtsc above — reuse
+                    let mut buckets = [0u32; 8]; // 0-19, 20-39, 40-59, 60-79, 80-99, 100-149, 150-199, 200+
+                    let labels = ["  0-19", " 20-39", " 40-59", " 60-79", " 80-99", "100-149", "150-199", "  200+"];
+                    for &t in &ticks {
+                        let idx = match t {
+                            0..=19 => 0,
+                            20..=39 => 1,
+                            40..=59 => 2,
+                            60..=79 => 3,
+                            80..=99 => 4,
+                            100..=149 => 5,
+                            150..=199 => 6,
+                            _ => 7,
+                        };
+                        buckets[idx] += 1;
+                    }
+                    let max_count = *buckets.iter().max().unwrap_or(&1);
+                    for (label, &count) in labels.iter().zip(&buckets) {
+                        let bar_len = (count as f64 / max_count as f64 * 30.0) as usize;
+                        println!("    {} cy: {:>4} {}", label, count,
+                            "#".repeat(bar_len));
+                    }
+                }
+                } // end is_x86_feature_detected!("avx2") for rdtsc
 
                 // Runtime dispatch
                 println!("  {}", "─".repeat(58));
@@ -597,6 +904,17 @@ fn format_value(name: &str, val: u64) -> String {
     } else {
         format!("{}", val)
     }
+}
+
+/// Estimate TSC frequency by comparing rdtsc with Instant over 10ms.
+fn estimate_tsc_freq() -> u64 {
+    let start = Instant::now();
+    let tsc_start = unsafe { core::arch::x86_64::_rdtsc() };
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let tsc_end = unsafe { core::arch::x86_64::_rdtsc() };
+    let elapsed = start.elapsed();
+    let ticks = tsc_end.wrapping_sub(tsc_start);
+    (ticks as f64 / elapsed.as_secs_f64()) as u64
 }
 
 /// Benchmark helper: returns median nanoseconds per call.

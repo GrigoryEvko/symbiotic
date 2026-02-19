@@ -795,6 +795,11 @@ impl ZeroCopySenses {
         self.read()
     }
 
+    /// Raw pointer to the mmap'd counters (for inline asm in benchmarks).
+    pub fn counters_ptr(&self) -> *const u8 {
+        self.counters_ptr
+    }
+
     /// Refresh the our_tids map (call after new threads are created,
     /// e.g. after rayon pool initialization).
     pub fn refresh_tids(&mut self) -> Result<(), String> {
