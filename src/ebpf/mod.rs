@@ -22,6 +22,7 @@ pub mod stacks;
 pub mod controller;
 pub mod events;
 pub mod maps;
+pub mod timeline;
 
 pub use events::EbpfSnapshot;
 
@@ -72,6 +73,9 @@ pub struct EbpfProfiler {
     symbolizer: StackSymbolizer,
 
     cache: parking_lot::Mutex<EbpfCache>,
+
+    /// Zero-copy timeline reader (mmap'd circular buffers, sub-ns reads).
+    pub timeline: timeline::TimelineReader,
 }
 
 /// Minimum interval between raw map reads (avoid BPF map iteration storms).
@@ -94,12 +98,22 @@ impl EbpfProfiler {
             }
         }
 
+        #[cfg(feature = "ebpf")]
+        let tl_reader = timeline::TimelineReader::from_programs(
+            programs.sched.as_ref(),
+            programs.syscall.as_ref(),
+            programs.lock.as_ref(),
+        );
+        #[cfg(not(feature = "ebpf"))]
+        let tl_reader = timeline::TimelineReader::empty();
+
         Self {
             #[cfg(feature = "ebpf")]
             programs,
             #[cfg(feature = "ebpf")]
             symbolizer: StackSymbolizer::new(pid),
             cache: parking_lot::Mutex::new(EbpfCache::default()),
+            timeline: tl_reader,
         }
     }
 

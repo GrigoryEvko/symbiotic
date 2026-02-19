@@ -65,3 +65,85 @@ pub struct LockVal {
 
 #[cfg(feature = "ebpf")]
 unsafe impl Pod for LockVal {}
+
+// ─── Zero-copy timeline types (mmap'd circular buffers) ───────────
+
+/// Number of events per timeline category. Must match TIMELINE_CAPACITY in common.h.
+pub const TIMELINE_CAPACITY: usize = 4096;
+pub const TIMELINE_MASK: u64 = (TIMELINE_CAPACITY as u64) - 1;
+
+/// Circular buffer header. `write_idx` is atomically incremented by BPF.
+/// Padded to 64 bytes (one cache line) so events array starts aligned.
+/// Layout matches `struct timeline_header` in bpf/common.h.
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TimelineHeader {
+    pub write_idx: u64,
+    pub _pad: [u64; 7],
+}
+
+/// Sched switch event. `ts_ns` written last by BPF (non-zero = complete).
+/// Layout matches `struct timeline_sched_event` in bpf/common.h.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TimelineSchedEvent {
+    pub off_cpu_ns: u64,
+    pub tid: u32,
+    pub on_cpu: u32,
+    pub ts_ns: u64,
+}
+
+/// Syscall completion event. `ts_ns` written last.
+/// Layout matches `struct timeline_syscall_event` in bpf/common.h.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TimelineSyscallEvent {
+    pub duration_ns: u64,
+    pub tid: u32,
+    pub syscall_nr: u32,
+    pub ts_ns: u64,
+}
+
+/// Lock contention event. `ts_ns` written last.
+/// Layout matches `struct timeline_lock_event` in bpf/common.h.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TimelineLockEvent {
+    pub futex_addr: u64,
+    pub wait_ns: u64,
+    pub tid: u32,
+    pub _pad: u32,
+    pub ts_ns: u64,
+}
+
+/// Full sched timeline buffer (header + 4096 events).
+/// Directly mmap'd from BPF — read via volatile loads.
+#[repr(C)]
+pub struct SchedTimeline {
+    pub hdr: TimelineHeader,
+    pub events: [TimelineSchedEvent; TIMELINE_CAPACITY],
+}
+
+/// Full syscall timeline buffer.
+#[repr(C)]
+pub struct SyscallTimeline {
+    pub hdr: TimelineHeader,
+    pub events: [TimelineSyscallEvent; TIMELINE_CAPACITY],
+}
+
+/// Full lock timeline buffer.
+#[repr(C)]
+pub struct LockTimeline {
+    pub hdr: TimelineHeader,
+    pub events: [TimelineLockEvent; TIMELINE_CAPACITY],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<TimelineHeader>() == 64);
+    assert!(std::mem::size_of::<TimelineSchedEvent>() == 24);
+    assert!(std::mem::size_of::<TimelineSyscallEvent>() == 24);
+    assert!(std::mem::size_of::<TimelineLockEvent>() == 32);
+    assert!(std::mem::size_of::<SchedTimeline>() == 64 + 24 * TIMELINE_CAPACITY);
+    assert!(std::mem::size_of::<SyscallTimeline>() == 64 + 24 * TIMELINE_CAPACITY);
+    assert!(std::mem::size_of::<LockTimeline>() == 64 + 32 * TIMELINE_CAPACITY);
+};

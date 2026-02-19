@@ -111,6 +111,13 @@ version = "0.6"
 optional = true
 features = ["cors"]
 
+# Optional: x86-64 disassembly for multi-level code view
+[target.'cfg(target_arch = "x86_64")'.dependencies.iced-x86]
+version = "1.21"
+optional = true
+default-features = false
+features = ["std", "decoder", "intel", "gas", "instr_info"]
+
 # Optional: Dashboard (SSR HTML report + live web UI)
 [dependencies.dioxus]
 version = "0.7"
@@ -138,7 +145,8 @@ server = ["dep:axum", "tokio/net", "tokio/rt-multi-thread"]
 server-grpc = ["server", "dep:tonic", "dep:tonic-prost", "dep:prost", "dep:tokio-stream", "dep:futures-core", "dep:tonic-build", "dep:tonic-prost-build"]
 server-uds = ["server"]
 dashboard = ["dep:dioxus", "dep:dioxus-ssr", "dep:tower-http", "server"]
-full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report", "ebpf", "line-profiler", "server", "server-uds", "dashboard"]
+disasm = ["dep:iced-x86", "line-profiler"]
+full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report", "ebpf", "line-profiler", "server", "server-uds", "dashboard", "disasm"]
 
 [build-dependencies]
 tonic-build = { version = "0.14", optional = true }

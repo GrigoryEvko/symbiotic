@@ -67,6 +67,73 @@ struct fault_val {
     __u64 major_count;
 };
 
+/* ─── BPF_F_MMAPABLE for zero-copy shared memory ─────────────────────── */
+
+#ifndef BPF_F_MMAPABLE
+#define BPF_F_MMAPABLE (1U << 10)
+#endif
+
+/* ─── Timeline circular buffer (mmap'd zero-copy, sub-ns reads) ──────── */
+
+#define TIMELINE_CAPACITY 4096          /* events per category, power of 2 */
+#define TIMELINE_MASK     (TIMELINE_CAPACITY - 1)
+
+/*
+ * Per-event records. Write ts_ns LAST — non-zero signals completion.
+ * Reader checks ts_ns != 0 before trusting other fields.
+ * x86_64 TSO guarantees: if reader sees ts_ns write, all prior
+ * field stores from that CPU are visible.
+ */
+struct timeline_sched_event {
+    __u64 off_cpu_ns;  /* how long thread was off-CPU */
+    __u32 tid;
+    __u32 on_cpu;      /* CPU core switched onto */
+    __u64 ts_ns;       /* bpf_ktime_get_ns() — WRITTEN LAST */
+};
+
+struct timeline_syscall_event {
+    __u64 duration_ns;
+    __u32 tid;
+    __u32 syscall_nr;
+    __u64 ts_ns;       /* bpf_ktime_get_ns() — WRITTEN LAST */
+};
+
+struct timeline_lock_event {
+    __u64 futex_addr;
+    __u64 wait_ns;
+    __u32 tid;
+    __u32 _pad;
+    __u64 ts_ns;       /* bpf_ktime_get_ns() — WRITTEN LAST */
+};
+
+/*
+ * Circular buffer header: write_idx is atomically incremented.
+ * Slot = write_idx & TIMELINE_MASK.
+ * Padded to 64 bytes (one cache line) so events start cache-aligned.
+ */
+struct timeline_header {
+    __u64 write_idx;   /* monotonically increasing, never resets */
+    __u64 _pad[7];     /* pad to 64 bytes */
+};
+
+/* Full timeline buffer for sched events (header + ring) */
+struct sched_timeline {
+    struct timeline_header hdr;
+    struct timeline_sched_event events[TIMELINE_CAPACITY];
+};
+
+/* Full timeline buffer for syscall events */
+struct syscall_timeline {
+    struct timeline_header hdr;
+    struct timeline_syscall_event events[TIMELINE_CAPACITY];
+};
+
+/* Full timeline buffer for lock events */
+struct lock_timeline {
+    struct timeline_header hdr;
+    struct timeline_lock_event events[TIMELINE_CAPACITY];
+};
+
 /* ─── Helper: check if current task belongs to our target process ───── */
 
 static __always_inline bool is_target(void)

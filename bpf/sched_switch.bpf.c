@@ -66,6 +66,15 @@ struct {
     __type(value, __u64);
 } cs_count SEC(".maps");
 
+/* Zero-copy timeline: mmap'd circular buffer (sub-ns reads from Rust) */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, __u32);
+    __type(value, struct sched_timeline);
+} sched_timeline SEC(".maps");
+
 /* ─── Tracepoint handler ───────────────────────────────────────────── */
 
 /*
@@ -135,6 +144,20 @@ int handle_sched_switch(struct trace_event_raw_sched_switch *ctx)
                     .max_ns = delta,
                 };
                 bpf_map_update_elem(&offcpu, &key, &new_val, BPF_NOEXIST);
+            }
+
+            /* Emit to zero-copy timeline (ts_ns written last for ordering) */
+            __u32 tl_zero = 0;
+            struct sched_timeline *tl = bpf_map_lookup_elem(&sched_timeline, &tl_zero);
+            if (tl) {
+                __u64 idx = __sync_fetch_and_add(&tl->hdr.write_idx, 1);
+                __u32 slot = (__u32)(idx & TIMELINE_MASK);
+                if (slot < TIMELINE_CAPACITY) {
+                    tl->events[slot].off_cpu_ns = delta;
+                    tl->events[slot].tid = next_pid;
+                    tl->events[slot].on_cpu = bpf_get_smp_processor_id();
+                    tl->events[slot].ts_ns = ts; /* completion marker */
+                }
             }
 
             bpf_map_delete_elem(&switch_start, &next_pid);

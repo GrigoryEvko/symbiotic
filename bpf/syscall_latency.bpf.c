@@ -44,6 +44,15 @@ struct {
     __type(value, __u64);
 } total_syscalls SEC(".maps");
 
+/* Zero-copy timeline: mmap'd circular buffer (sub-ns reads from Rust) */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, __u32);
+    __type(value, struct syscall_timeline);
+} syscall_timeline SEC(".maps");
+
 /* ─── Tracepoint handlers ──────────────────────────────────────────── */
 
 SEC("tracepoint/raw_syscalls/sys_enter")
@@ -95,6 +104,20 @@ int handle_sys_exit(struct trace_event_raw_sys_exit *ctx)
             .min_ns = delta,
         };
         bpf_map_update_elem(&syscall_latency, &nr, &new_stats, BPF_NOEXIST);
+    }
+
+    /* Emit to zero-copy timeline (ts_ns written last for ordering) */
+    __u32 tl_zero = 0;
+    struct syscall_timeline *tl = bpf_map_lookup_elem(&syscall_timeline, &tl_zero);
+    if (tl) {
+        __u64 idx = __sync_fetch_and_add(&tl->hdr.write_idx, 1);
+        __u32 slot = (__u32)(idx & TIMELINE_MASK);
+        if (slot < TIMELINE_CAPACITY) {
+            tl->events[slot].duration_ns = delta;
+            tl->events[slot].tid = tid;
+            tl->events[slot].syscall_nr = nr;
+            tl->events[slot].ts_ns = bpf_ktime_get_ns(); /* completion marker */
+        }
     }
 
     /* Increment total counter */
