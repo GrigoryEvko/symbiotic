@@ -124,9 +124,100 @@ fn main() {
                 std::hint::black_box(zc.read());
             });
             println!(
-                "  Raw mmap read:         {:>8} ns           [768 bytes, 12 cache lines]",
+                "  Raw scalar read:       {:>8} ns           [96 × MOV, 768 bytes]",
                 raw_ns
             );
+
+            // ── ISA Read Path Comparison ──────────────────────────────────
+            #[cfg(target_arch = "x86_64")]
+            {
+                println!("\n  --- ISA Read Path Comparison (768 bytes = 12 cache lines) ---\n");
+                println!("  {:<30} {:>5} {:>5} {:>6} {:>7}",
+                    "Path", "Width", "Insns", "ns", "Speedup");
+                println!("  {}", "─".repeat(58));
+
+                // Scalar baseline (already measured)
+                println!("  {:<30} {:>5} {:>5} {:>6} {:>7}",
+                    "read() [volatile scalar]", "64b", "192", raw_ns, "1.0x");
+
+                // LLVM-generated chunked volatile (read_simd)
+                for _ in 0..100 { std::hint::black_box(unsafe { zc.read_simd() }); }
+                let simd_ns = bench_fn(runs, || {
+                    std::hint::black_box(unsafe { zc.read_simd() });
+                });
+                println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
+                    "read_simd() [LLVM vmovaps]", "256b", "~56", simd_ns,
+                    raw_ns as f64 / simd_ns.max(1) as f64);
+
+                // LLVM-generated intrinsic paths
+                if is_x86_feature_detected!("sse2") {
+                    for _ in 0..100 { std::hint::black_box(unsafe { zc.read_sse2() }); }
+                    let ns = bench_fn(runs, || {
+                        std::hint::black_box(unsafe { zc.read_sse2() });
+                    });
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
+                        "read_sse2() [intrinsic]", "128b", "~96", ns,
+                        raw_ns as f64 / ns.max(1) as f64);
+                }
+
+                if is_x86_feature_detected!("avx2") {
+                    for _ in 0..100 { std::hint::black_box(unsafe { zc.read_avx2() }); }
+                    let ns = bench_fn(runs, || {
+                        std::hint::black_box(unsafe { zc.read_avx2() });
+                    });
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
+                        "read_avx2() [intrinsic]", "256b", "~56", ns,
+                        raw_ns as f64 / ns.max(1) as f64);
+                }
+
+                println!("  {}", "─".repeat(58));
+                println!("  Inline asm (exact insn control, zero register spills):");
+                println!("  {}", "─".repeat(58));
+
+                // Inline asm paths — exact instruction control
+                if is_x86_feature_detected!("avx2") {
+                    for _ in 0..100 { std::hint::black_box(unsafe { zc.read_asm_128() }); }
+                    let ns = bench_fn(runs, || {
+                        std::hint::black_box(unsafe { zc.read_asm_128() });
+                    });
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
+                        "read_asm_128() [vmovdqa xmm]", "128b", "96", ns,
+                        raw_ns as f64 / ns.max(1) as f64);
+                }
+
+                if is_x86_feature_detected!("avx2") {
+                    for _ in 0..100 { std::hint::black_box(unsafe { zc.read_asm_256() }); }
+                    let ns = bench_fn(runs, || {
+                        std::hint::black_box(unsafe { zc.read_asm_256() });
+                    });
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
+                        "read_asm_256() [vmovdqa ymm]", "256b", "48", ns,
+                        raw_ns as f64 / ns.max(1) as f64);
+                }
+
+                if is_x86_feature_detected!("avx512f") {
+                    for _ in 0..100 { std::hint::black_box(unsafe { zc.read_asm_512() }); }
+                    let ns = bench_fn(runs, || {
+                        std::hint::black_box(unsafe { zc.read_asm_512() });
+                    });
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
+                        "read_asm_512() [vmovdqa64]", "512b", "24", ns,
+                        raw_ns as f64 / ns.max(1) as f64);
+                } else {
+                    println!("  {:<30}  (no AVX-512F — Zen 4+/Skylake-X+)",
+                        "read_asm_512()");
+                }
+
+                // Runtime dispatch
+                println!("  {}", "─".repeat(58));
+                for _ in 0..100 { std::hint::black_box(zc.read_best()); }
+                let best_ns = bench_fn(runs, || {
+                    std::hint::black_box(zc.read_best());
+                });
+                println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
+                    "read_best() [auto dispatch]", "auto", "auto", best_ns,
+                    raw_ns as f64 / best_ns.max(1) as f64);
+            }
 
             // CCD-aware pinning tests
             if let Some(ref ccd) = zc.home_ccd {

@@ -22,7 +22,7 @@ use std::os::fd::{AsFd, AsRawFd};
 
 /// 96 u64 counters = 768 bytes = exactly 12 cache lines on x86_64.
 /// Layout MUST match `enum sense_idx` in `bpf/sense_hub.bpf.c`.
-#[repr(C)]
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SenseCounters {
     // ── Cache line 0 (bytes 0-63): Network State ──────────────────────
@@ -246,35 +246,417 @@ impl ZeroCopySenses {
         Ok(zc)
     }
 
-    /// Read all 96 counters in one shot. ~180ns on same CCD.
+    /// Prefetch all 12 cache lines (768 bytes) into L1d.
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn prefetch_all(&self) {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let p = self.counters_ptr as *const i8;
+        _mm_prefetch(p, _MM_HINT_T0);
+        _mm_prefetch(p.add(64), _MM_HINT_T0);
+        _mm_prefetch(p.add(128), _MM_HINT_T0);
+        _mm_prefetch(p.add(192), _MM_HINT_T0);
+        _mm_prefetch(p.add(256), _MM_HINT_T0);
+        _mm_prefetch(p.add(320), _MM_HINT_T0);
+        _mm_prefetch(p.add(384), _MM_HINT_T0);
+        _mm_prefetch(p.add(448), _MM_HINT_T0);
+        _mm_prefetch(p.add(512), _MM_HINT_T0);
+        _mm_prefetch(p.add(576), _MM_HINT_T0);
+        _mm_prefetch(p.add(640), _MM_HINT_T0);
+        _mm_prefetch(p.add(704), _MM_HINT_T0);
+    }
+
+    /// Monolithic volatile read of all 96 counters. ~40ns.
     ///
-    /// Uses volatile read to prevent compiler caching. On x86_64,
-    /// aligned u64 reads are inherently atomic (no torn reads).
-    /// Prefetches all 12 cache lines before reading.
+    /// Single `read_volatile<SenseCounters>` (768 bytes). The CPU serializes
+    /// the entire load since it's one volatile access. See `read_simd()` for
+    /// chunked variant with better OoO scheduling.
     #[inline(always)]
     pub fn read(&self) -> SenseCounters {
         unsafe {
-            // Prefetch all 12 cache lines into L1d
             #[cfg(target_arch = "x86_64")]
-            {
-                use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                let p = self.counters_ptr as *const i8;
-                _mm_prefetch(p, _MM_HINT_T0);              // CL 0: 0-63
-                _mm_prefetch(p.add(64), _MM_HINT_T0);      // CL 1: 64-127
-                _mm_prefetch(p.add(128), _MM_HINT_T0);     // CL 2: 128-191
-                _mm_prefetch(p.add(192), _MM_HINT_T0);     // CL 3: 192-255
-                _mm_prefetch(p.add(256), _MM_HINT_T0);     // CL 4: 256-319
-                _mm_prefetch(p.add(320), _MM_HINT_T0);     // CL 5: 320-383
-                _mm_prefetch(p.add(384), _MM_HINT_T0);     // CL 6: 384-447
-                _mm_prefetch(p.add(448), _MM_HINT_T0);     // CL 7: 448-511
-                _mm_prefetch(p.add(512), _MM_HINT_T0);     // CL 8: 512-575
-                _mm_prefetch(p.add(576), _MM_HINT_T0);     // CL 9: 576-639
-                _mm_prefetch(p.add(640), _MM_HINT_T0);     // CL 10: 640-703
-                _mm_prefetch(p.add(704), _MM_HINT_T0);     // CL 11: 704-767
-            }
-
+            self.prefetch_all();
             std::ptr::read_volatile(self.counters_ptr as *const SenseCounters)
         }
+    }
+
+    /// Chunked volatile read: 24 × `read_volatile<Simd<u64,4>>`. ~20ns.
+    ///
+    /// LLVM scalarizes each volatile Simd to 4 × MOV, but 24 independent
+    /// volatile accesses let the OoO engine pipeline far better than
+    /// the monolithic `read()`. Fastest volatile-correct production path.
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn read_simd(&self) -> SenseCounters {
+        use std::simd::Simd;
+        self.prefetch_all();
+
+        // 24 independent volatile reads (32 bytes each = 768 total)
+        let p = self.counters_ptr as *const Simd<u64, 4>;
+        let chunks: [Simd<u64, 4>; 24] = [
+            std::ptr::read_volatile(p),
+            std::ptr::read_volatile(p.add(1)),
+            std::ptr::read_volatile(p.add(2)),
+            std::ptr::read_volatile(p.add(3)),
+            std::ptr::read_volatile(p.add(4)),
+            std::ptr::read_volatile(p.add(5)),
+            std::ptr::read_volatile(p.add(6)),
+            std::ptr::read_volatile(p.add(7)),
+            std::ptr::read_volatile(p.add(8)),
+            std::ptr::read_volatile(p.add(9)),
+            std::ptr::read_volatile(p.add(10)),
+            std::ptr::read_volatile(p.add(11)),
+            std::ptr::read_volatile(p.add(12)),
+            std::ptr::read_volatile(p.add(13)),
+            std::ptr::read_volatile(p.add(14)),
+            std::ptr::read_volatile(p.add(15)),
+            std::ptr::read_volatile(p.add(16)),
+            std::ptr::read_volatile(p.add(17)),
+            std::ptr::read_volatile(p.add(18)),
+            std::ptr::read_volatile(p.add(19)),
+            std::ptr::read_volatile(p.add(20)),
+            std::ptr::read_volatile(p.add(21)),
+            std::ptr::read_volatile(p.add(22)),
+            std::ptr::read_volatile(p.add(23)),
+        ];
+        std::mem::transmute::<[Simd<u64, 4>; 24], SenseCounters>(chunks)
+    }
+
+    /// 24 × AVX2 VMOVDQA (256-bit) intrinsic loads. Non-volatile.
+    ///
+    /// Guaranteed `vmovdqa ymm, [mem]` — for ISA benchmarking vs `read_simd()`.
+    /// 24 loads × 32 bytes = 768 bytes.
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn read_avx2(&self) -> SenseCounters {
+        use core::arch::x86_64::*;
+        self.prefetch_all();
+        let p = self.counters_ptr as *const __m256i;
+        let mut buf: [__m256i; 24] = std::mem::zeroed();
+        let mut i = 0;
+        while i < 24 {
+            buf[i] = _mm256_load_si256(p.add(i));
+            i += 1;
+        }
+        std::mem::transmute::<[__m256i; 24], SenseCounters>(buf)
+    }
+
+    /// 48 × SSE2 MOVDQA (128-bit) intrinsic loads. Non-volatile.
+    ///
+    /// Guaranteed `movdqa xmm, [mem]` — baseline x86_64, every 64-bit CPU.
+    /// 48 loads × 16 bytes = 768 bytes.
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn read_sse2(&self) -> SenseCounters {
+        use core::arch::x86_64::*;
+        self.prefetch_all();
+        let p = self.counters_ptr as *const __m128i;
+        let mut buf: [__m128i; 48] = std::mem::zeroed();
+        let mut i = 0;
+        while i < 48 {
+            buf[i] = _mm_load_si128(p.add(i));
+            i += 1;
+        }
+        std::mem::transmute::<[__m128i; 48], SenseCounters>(buf)
+    }
+
+    /// 12 × AVX-512 VMOVDQA64 (512-bit) intrinsic loads. Non-volatile.
+    ///
+    /// Each load fetches one full 64-byte cache line — theoretical minimum
+    /// instruction count. 12 loads × 64 bytes = 768 bytes.
+    /// Requires AVX-512F (Zen 4+, Skylake-X+).
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn read_avx512(&self) -> SenseCounters {
+        use core::arch::x86_64::*;
+        self.prefetch_all();
+        let p = self.counters_ptr as *const __m512i;
+        let mut buf: [__m512i; 12] = std::mem::zeroed();
+        let mut i = 0;
+        while i < 12 {
+            buf[i] = _mm512_load_si512(p.add(i));
+            i += 1;
+        }
+        std::mem::transmute::<[__m512i; 12], SenseCounters>(buf)
+    }
+
+    // ── Inline asm paths: exact instruction control, zero spill overhead ──
+    //
+    // LLVM scalarizes `read_volatile<SenseCounters>` (768-byte aggregate)
+    // into 96 × MOV pairs. For `read_volatile<Simd<u64,4>>`, LLVM emits
+    // proper vmovaps ymm — but uses all 16 YMM registers then spills the
+    // excess 8 values to stack. Inline asm with 4 shuttle registers avoids
+    // ALL spills: load 4 chunks → store 4 chunks → repeat.
+
+    /// 48 × vmovdqa xmm via inline asm. 128-bit loads, zero spills.
+    ///
+    /// 12 groups of 4 loads + 4 stores = 96 instructions.
+    /// VEX-encoded (no SSE-AVX transition penalty).
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn read_asm_128(&self) -> SenseCounters {
+        let mut buf = std::mem::MaybeUninit::<SenseCounters>::uninit();
+        let s = self.counters_ptr;
+        let d = buf.as_mut_ptr() as *mut u8;
+        self.prefetch_all();
+        core::arch::asm!(
+            // CL 0
+            "vmovdqa xmm0, [{s}]",
+            "vmovdqa xmm1, [{s} + 16]",
+            "vmovdqa xmm2, [{s} + 32]",
+            "vmovdqa xmm3, [{s} + 48]",
+            "vmovdqa [{d}], xmm0",
+            "vmovdqa [{d} + 16], xmm1",
+            "vmovdqa [{d} + 32], xmm2",
+            "vmovdqa [{d} + 48], xmm3",
+            // CL 1
+            "vmovdqa xmm0, [{s} + 64]",
+            "vmovdqa xmm1, [{s} + 80]",
+            "vmovdqa xmm2, [{s} + 96]",
+            "vmovdqa xmm3, [{s} + 112]",
+            "vmovdqa [{d} + 64], xmm0",
+            "vmovdqa [{d} + 80], xmm1",
+            "vmovdqa [{d} + 96], xmm2",
+            "vmovdqa [{d} + 112], xmm3",
+            // CL 2
+            "vmovdqa xmm0, [{s} + 128]",
+            "vmovdqa xmm1, [{s} + 144]",
+            "vmovdqa xmm2, [{s} + 160]",
+            "vmovdqa xmm3, [{s} + 176]",
+            "vmovdqa [{d} + 128], xmm0",
+            "vmovdqa [{d} + 144], xmm1",
+            "vmovdqa [{d} + 160], xmm2",
+            "vmovdqa [{d} + 176], xmm3",
+            // CL 3
+            "vmovdqa xmm0, [{s} + 192]",
+            "vmovdqa xmm1, [{s} + 208]",
+            "vmovdqa xmm2, [{s} + 224]",
+            "vmovdqa xmm3, [{s} + 240]",
+            "vmovdqa [{d} + 192], xmm0",
+            "vmovdqa [{d} + 208], xmm1",
+            "vmovdqa [{d} + 224], xmm2",
+            "vmovdqa [{d} + 240], xmm3",
+            // CL 4
+            "vmovdqa xmm0, [{s} + 256]",
+            "vmovdqa xmm1, [{s} + 272]",
+            "vmovdqa xmm2, [{s} + 288]",
+            "vmovdqa xmm3, [{s} + 304]",
+            "vmovdqa [{d} + 256], xmm0",
+            "vmovdqa [{d} + 272], xmm1",
+            "vmovdqa [{d} + 288], xmm2",
+            "vmovdqa [{d} + 304], xmm3",
+            // CL 5
+            "vmovdqa xmm0, [{s} + 320]",
+            "vmovdqa xmm1, [{s} + 336]",
+            "vmovdqa xmm2, [{s} + 352]",
+            "vmovdqa xmm3, [{s} + 368]",
+            "vmovdqa [{d} + 320], xmm0",
+            "vmovdqa [{d} + 336], xmm1",
+            "vmovdqa [{d} + 352], xmm2",
+            "vmovdqa [{d} + 368], xmm3",
+            // CL 6
+            "vmovdqa xmm0, [{s} + 384]",
+            "vmovdqa xmm1, [{s} + 400]",
+            "vmovdqa xmm2, [{s} + 416]",
+            "vmovdqa xmm3, [{s} + 432]",
+            "vmovdqa [{d} + 384], xmm0",
+            "vmovdqa [{d} + 400], xmm1",
+            "vmovdqa [{d} + 416], xmm2",
+            "vmovdqa [{d} + 432], xmm3",
+            // CL 7
+            "vmovdqa xmm0, [{s} + 448]",
+            "vmovdqa xmm1, [{s} + 464]",
+            "vmovdqa xmm2, [{s} + 480]",
+            "vmovdqa xmm3, [{s} + 496]",
+            "vmovdqa [{d} + 448], xmm0",
+            "vmovdqa [{d} + 464], xmm1",
+            "vmovdqa [{d} + 480], xmm2",
+            "vmovdqa [{d} + 496], xmm3",
+            // CL 8
+            "vmovdqa xmm0, [{s} + 512]",
+            "vmovdqa xmm1, [{s} + 528]",
+            "vmovdqa xmm2, [{s} + 544]",
+            "vmovdqa xmm3, [{s} + 560]",
+            "vmovdqa [{d} + 512], xmm0",
+            "vmovdqa [{d} + 528], xmm1",
+            "vmovdqa [{d} + 544], xmm2",
+            "vmovdqa [{d} + 560], xmm3",
+            // CL 9
+            "vmovdqa xmm0, [{s} + 576]",
+            "vmovdqa xmm1, [{s} + 592]",
+            "vmovdqa xmm2, [{s} + 608]",
+            "vmovdqa xmm3, [{s} + 624]",
+            "vmovdqa [{d} + 576], xmm0",
+            "vmovdqa [{d} + 592], xmm1",
+            "vmovdqa [{d} + 608], xmm2",
+            "vmovdqa [{d} + 624], xmm3",
+            // CL 10
+            "vmovdqa xmm0, [{s} + 640]",
+            "vmovdqa xmm1, [{s} + 656]",
+            "vmovdqa xmm2, [{s} + 672]",
+            "vmovdqa xmm3, [{s} + 688]",
+            "vmovdqa [{d} + 640], xmm0",
+            "vmovdqa [{d} + 656], xmm1",
+            "vmovdqa [{d} + 672], xmm2",
+            "vmovdqa [{d} + 688], xmm3",
+            // CL 11
+            "vmovdqa xmm0, [{s} + 704]",
+            "vmovdqa xmm1, [{s} + 720]",
+            "vmovdqa xmm2, [{s} + 736]",
+            "vmovdqa xmm3, [{s} + 752]",
+            "vmovdqa [{d} + 704], xmm0",
+            "vmovdqa [{d} + 720], xmm1",
+            "vmovdqa [{d} + 736], xmm2",
+            "vmovdqa [{d} + 752], xmm3",
+            s = in(reg) s,
+            d = in(reg) d,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+            options(nostack, preserves_flags)
+        );
+        buf.assume_init()
+    }
+
+    /// 24 × vmovdqa ymm via inline asm. 256-bit loads, zero spills.
+    ///
+    /// 6 groups of 4 loads + 4 stores = 48 instructions.
+    /// Eliminates LLVM's register-spill overhead (~20 extra moves).
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn read_asm_256(&self) -> SenseCounters {
+        let mut buf = std::mem::MaybeUninit::<SenseCounters>::uninit();
+        let s = self.counters_ptr;
+        let d = buf.as_mut_ptr() as *mut u8;
+        self.prefetch_all();
+        core::arch::asm!(
+            // CL 0-1
+            "vmovdqa ymm0, [{s}]",
+            "vmovdqa ymm1, [{s} + 32]",
+            "vmovdqa ymm2, [{s} + 64]",
+            "vmovdqa ymm3, [{s} + 96]",
+            "vmovdqa [{d}], ymm0",
+            "vmovdqa [{d} + 32], ymm1",
+            "vmovdqa [{d} + 64], ymm2",
+            "vmovdqa [{d} + 96], ymm3",
+            // CL 2-3
+            "vmovdqa ymm0, [{s} + 128]",
+            "vmovdqa ymm1, [{s} + 160]",
+            "vmovdqa ymm2, [{s} + 192]",
+            "vmovdqa ymm3, [{s} + 224]",
+            "vmovdqa [{d} + 128], ymm0",
+            "vmovdqa [{d} + 160], ymm1",
+            "vmovdqa [{d} + 192], ymm2",
+            "vmovdqa [{d} + 224], ymm3",
+            // CL 4-5
+            "vmovdqa ymm0, [{s} + 256]",
+            "vmovdqa ymm1, [{s} + 288]",
+            "vmovdqa ymm2, [{s} + 320]",
+            "vmovdqa ymm3, [{s} + 352]",
+            "vmovdqa [{d} + 256], ymm0",
+            "vmovdqa [{d} + 288], ymm1",
+            "vmovdqa [{d} + 320], ymm2",
+            "vmovdqa [{d} + 352], ymm3",
+            // CL 6-7
+            "vmovdqa ymm0, [{s} + 384]",
+            "vmovdqa ymm1, [{s} + 416]",
+            "vmovdqa ymm2, [{s} + 448]",
+            "vmovdqa ymm3, [{s} + 480]",
+            "vmovdqa [{d} + 384], ymm0",
+            "vmovdqa [{d} + 416], ymm1",
+            "vmovdqa [{d} + 448], ymm2",
+            "vmovdqa [{d} + 480], ymm3",
+            // CL 8-9
+            "vmovdqa ymm0, [{s} + 512]",
+            "vmovdqa ymm1, [{s} + 544]",
+            "vmovdqa ymm2, [{s} + 576]",
+            "vmovdqa ymm3, [{s} + 608]",
+            "vmovdqa [{d} + 512], ymm0",
+            "vmovdqa [{d} + 544], ymm1",
+            "vmovdqa [{d} + 576], ymm2",
+            "vmovdqa [{d} + 608], ymm3",
+            // CL 10-11
+            "vmovdqa ymm0, [{s} + 640]",
+            "vmovdqa ymm1, [{s} + 672]",
+            "vmovdqa ymm2, [{s} + 704]",
+            "vmovdqa ymm3, [{s} + 736]",
+            "vmovdqa [{d} + 640], ymm0",
+            "vmovdqa [{d} + 672], ymm1",
+            "vmovdqa [{d} + 704], ymm2",
+            "vmovdqa [{d} + 736], ymm3",
+            s = in(reg) s,
+            d = in(reg) d,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+            options(nostack, preserves_flags)
+        );
+        buf.assume_init()
+    }
+
+    /// 12 × vmovdqa64 zmm via inline asm. 512-bit loads, zero spills.
+    ///
+    /// Each load = one full cache line (64 bytes). 3 groups of 4 = 24 insns.
+    /// Theoretical minimum. Requires AVX-512F (Zen 4+, Skylake-X+).
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn read_asm_512(&self) -> SenseCounters {
+        let mut buf = std::mem::MaybeUninit::<SenseCounters>::uninit();
+        let s = self.counters_ptr;
+        let d = buf.as_mut_ptr() as *mut u8;
+        self.prefetch_all();
+        core::arch::asm!(
+            // CL 0-3
+            "vmovdqa64 zmm0, [{s}]",
+            "vmovdqa64 zmm1, [{s} + 64]",
+            "vmovdqa64 zmm2, [{s} + 128]",
+            "vmovdqa64 zmm3, [{s} + 192]",
+            "vmovdqa64 [{d}], zmm0",
+            "vmovdqa64 [{d} + 64], zmm1",
+            "vmovdqa64 [{d} + 128], zmm2",
+            "vmovdqa64 [{d} + 192], zmm3",
+            // CL 4-7
+            "vmovdqa64 zmm0, [{s} + 256]",
+            "vmovdqa64 zmm1, [{s} + 320]",
+            "vmovdqa64 zmm2, [{s} + 384]",
+            "vmovdqa64 zmm3, [{s} + 448]",
+            "vmovdqa64 [{d} + 256], zmm0",
+            "vmovdqa64 [{d} + 320], zmm1",
+            "vmovdqa64 [{d} + 384], zmm2",
+            "vmovdqa64 [{d} + 448], zmm3",
+            // CL 8-11
+            "vmovdqa64 zmm0, [{s} + 512]",
+            "vmovdqa64 zmm1, [{s} + 576]",
+            "vmovdqa64 zmm2, [{s} + 640]",
+            "vmovdqa64 zmm3, [{s} + 704]",
+            "vmovdqa64 [{d} + 512], zmm0",
+            "vmovdqa64 [{d} + 576], zmm1",
+            "vmovdqa64 [{d} + 640], zmm2",
+            "vmovdqa64 [{d} + 704], zmm3",
+            s = in(reg) s,
+            d = in(reg) d,
+            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+            options(nostack, preserves_flags)
+        );
+        buf.assume_init()
+    }
+
+    /// Runtime-dispatched read — picks fastest volatile-correct path.
+    ///
+    /// Uses inline-asm paths that avoid LLVM register spill overhead.
+    /// Branch prediction cost: ~1ns after first call.
+    #[inline(always)]
+    pub fn read_best(&self) -> SenseCounters {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                return unsafe { self.read_asm_256() };
+            }
+        }
+        self.read()
     }
 
     /// Refresh the our_tids map (call after new threads are created,
