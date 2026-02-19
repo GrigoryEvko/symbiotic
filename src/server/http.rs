@@ -1,10 +1,16 @@
 //! HTTP/JSON endpoint handlers — thin wrappers around shared query logic.
+//!
+//! Hot endpoints (snapshot, senses, ebpf, analysis, threads) serialize
+//! directly from `Arc<T>` to bytes — single-pass, no intermediate
+//! `serde_json::Value` allocation.
 
 use axum::{
     Router,
     Json,
     extract::{State, Query},
     routing::get,
+    response::IntoResponse,
+    http::{header, StatusCode},
 };
 use super::state::ServerState;
 use super::queries;
@@ -26,8 +32,26 @@ pub fn router(state: ServerState) -> Router {
         .with_state(state)
 }
 
+/// Serialize directly to JSON bytes, bypassing serde_json::Value.
+/// This eliminates the intermediate allocation of a Value tree.
+fn json_bytes<T: serde::Serialize>(val: &T) -> impl IntoResponse {
+    match serde_json::to_vec(val) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            bytes,
+        ).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "application/json")],
+            format!(r#"{{"error":"{}"}}"#, e).into_bytes(),
+        ).into_response(),
+    }
+}
+
 /// Query params for endpoints that support options.
 #[derive(serde::Deserialize, Default)]
+#[allow(dead_code)]
 struct EbpfParams {
     #[serde(default)]
     resolve: bool,
@@ -37,43 +61,67 @@ async fn index(State(s): State<ServerState>) -> Json<serde_json::Value> {
     Json(queries::index(&s).unwrap_or_default())
 }
 
-async fn snapshot(State(s): State<ServerState>) -> Json<serde_json::Value> {
-    Json(queries::snapshot(&s).unwrap_or_default())
+/// Full snapshot — direct serialization from Arc<BenchSnapshot>.
+async fn snapshot(State(s): State<ServerState>) -> impl IntoResponse {
+    let cache = s.cached();
+    json_bytes(cache.snapshot.as_ref())
 }
 
-async fn senses() -> Json<serde_json::Value> {
-    Json(queries::senses().unwrap_or_default())
+/// Senses — direct serialization from Arc<SensorySnapshot>.
+async fn senses(State(s): State<ServerState>) -> impl IntoResponse {
+    let cache = s.cached();
+    json_bytes(cache.senses.as_ref())
 }
 
-async fn identity() -> Json<serde_json::Value> {
-    Json(queries::identity().unwrap_or_default())
+/// Identity — direct serialization from Arc<IdentitySense>.
+async fn identity(State(s): State<ServerState>) -> impl IntoResponse {
+    let cache = s.cached();
+    json_bytes(cache.senses.identity.as_ref())
 }
 
 async fn regions() -> Json<serde_json::Value> {
     Json(queries::regions().unwrap_or_default())
 }
 
-async fn threads(State(s): State<ServerState>) -> Json<serde_json::Value> {
-    Json(queries::threads(&s).unwrap_or_default())
+/// Threads — direct serialization from cached thread_metrics.
+async fn threads(State(s): State<ServerState>) -> axum::response::Response {
+    let cache = s.cached();
+    match cache.snapshot.thread_metrics {
+        Some(ref tm) => json_bytes(tm).into_response(),
+        None => json_bytes(&serde_json::json!({ "error": "no thread data available" })).into_response(),
+    }
 }
 
 async fn pmu(State(s): State<ServerState>) -> Json<serde_json::Value> {
     Json(queries::pmu(&s).unwrap_or_default())
 }
 
+/// eBPF — direct serialization from Arc<EbpfSnapshot>.
 async fn ebpf(
     State(s): State<ServerState>,
     Query(params): Query<EbpfParams>,
-) -> Json<serde_json::Value> {
-    if params.resolve {
-        Json(queries::ebpf_resolved(&s).unwrap_or_default())
-    } else {
-        Json(queries::ebpf(&s).unwrap_or_default())
+) -> impl IntoResponse {
+    #[cfg(feature = "ebpf")]
+    {
+        let cache = s.cached();
+        let snap = if params.resolve {
+            &cache.ebpf_resolved
+        } else {
+            &cache.ebpf_raw
+        };
+        json_bytes(snap.as_ref())
+    }
+    #[cfg(not(feature = "ebpf"))]
+    {
+        let _ = (s, params);
+        json_bytes(&serde_json::json!({ "error": "ebpf feature not enabled" }))
     }
 }
 
-async fn analysis(State(s): State<ServerState>) -> Json<serde_json::Value> {
-    Json(queries::analysis(&s).unwrap_or_default())
+/// Analysis — direct serialization from Arc<AnalysisCache>.
+async fn analysis(State(s): State<ServerState>) -> impl IntoResponse {
+    let cache = s.cached();
+    json_bytes(cache.analysis.as_ref())
 }
 
 async fn config(State(s): State<ServerState>) -> Json<serde_json::Value> {

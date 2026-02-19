@@ -7,6 +7,12 @@
 //! - **Unix domain socket** (`server-uds` feature) — same API, local only
 //! - **gRPC** (`server-grpc` feature) — proto-based, streaming capable
 //!
+//! ## Caching
+//!
+//! A background task refreshes all cached data every 50ms. Request handlers
+//! read from cache via `Arc::clone()` (~5ns). No request ever blocks on
+//! /proc reads, BPF map iterations, mutex contention, or analysis computation.
+//!
 //! # Usage
 //!
 //! ```rust,ignore
@@ -16,7 +22,7 @@
 //! // SYMBIOT_GRPC_PORT=9877 cargo run --features server,server-grpc
 //! ```
 
-mod state;
+pub mod state;
 mod queries;
 mod http;
 #[cfg(feature = "server-grpc")]
@@ -26,6 +32,11 @@ pub use state::ServerState;
 
 use crate::ProfilerConfig;
 use colored::Colorize;
+
+/// How often the background task refreshes cached data (ms).
+/// 50ms gives ~20Hz refresh rate — fast enough for live monitoring,
+/// slow enough to avoid wasting CPU on cache rebuilds.
+const CACHE_REFRESH_MS: u64 = 50;
 
 /// Try to spawn the query server based on config. Returns a shutdown sender if started.
 pub fn try_spawn(
@@ -141,17 +152,53 @@ async fn server_main(
         }));
     }
 
-    // ── Background eBPF symbolization (refresh resolved cache) ────
-    #[cfg(feature = "ebpf")]
-    if let Some(ref ebpf) = *state.ebpf_profiler {
-        let ebpf = std::sync::Arc::clone(&state.ebpf_profiler);
+    // ── Background cache + eBPF refresh ─────────────────────────────
+    // Single task that refreshes ALL cached data at a fixed interval.
+    // Also refreshes eBPF symbolized stacks (replaces the old separate task).
+    {
+        let cache_lock = std::sync::Arc::clone(&state.cache);
+        let collector = std::sync::Arc::clone(&state.collector);
+        let start_time = state.start_time;
+        #[cfg(feature = "pmu")]
+        let process_counters = std::sync::Arc::clone(&state.process_counters);
+        #[cfg(feature = "ebpf")]
+        let ebpf_profiler = std::sync::Arc::clone(&state.ebpf_profiler);
+
+        // eBPF symbolization counter: resolve stacks every ~500ms (10 ticks)
+        #[cfg(feature = "ebpf")]
+        let ebpf_resolve_every = (500 / CACHE_REFRESH_MS).max(1) as u32;
+
         handles.push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            let mut interval = tokio::time::interval(
+                std::time::Duration::from_millis(CACHE_REFRESH_MS),
+            );
+            #[cfg(feature = "ebpf")]
+            let mut tick_count: u32 = 0;
+
             loop {
                 interval.tick().await;
-                if let Some(ref profiler) = *ebpf {
-                    profiler.refresh_resolved();
+
+                // eBPF symbolization (expensive, every ~500ms)
+                #[cfg(feature = "ebpf")]
+                {
+                    tick_count = tick_count.wrapping_add(1);
+                    if tick_count % ebpf_resolve_every == 0 {
+                        if let Some(ref profiler) = *ebpf_profiler {
+                            profiler.refresh_resolved();
+                        }
+                    }
                 }
+
+                // Refresh all cached data
+                let new_cache = state::CachedState::refresh(
+                    &collector,
+                    start_time,
+                    #[cfg(feature = "pmu")]
+                    &process_counters,
+                    #[cfg(feature = "ebpf")]
+                    &ebpf_profiler,
+                );
+                *cache_lock.write() = std::sync::Arc::new(new_cache);
             }
         }));
     }

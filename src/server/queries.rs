@@ -1,7 +1,10 @@
 //! Shared query logic — called by both HTTP and gRPC handlers.
 //!
-//! Each function returns `serde_json::Value` so the transport layer
-//! can serialize to JSON (HTTP) or bytes (gRPC) as needed.
+//! Every query reads from the pre-computed `CachedState` via `Arc::clone()`
+//! (~5ns pointer copy). No query ever blocks on /proc reads, BPF map
+//! iterations, mutex contention, or analysis computation.
+//!
+//! The background task in `server_main` refreshes the cache every ~50ms.
 
 use std::time::Instant;
 use serde_json::Value;
@@ -12,8 +15,8 @@ pub fn dispatch(state: &ServerState, endpoint: &str) -> Result<Value, String> {
     match endpoint {
         "" | "index" => index(state),
         "snapshot" => snapshot(state),
-        "senses" => senses(),
-        "identity" => identity(),
+        "senses" => senses(state),
+        "identity" => identity(state),
         "regions" => regions(),
         "threads" => threads(state),
         "pmu" => pmu(state),
@@ -63,11 +66,16 @@ pub fn bench(state: &ServerState) -> Result<Value, String> {
         b_us.cmp(&a_us)
     });
 
+    // Cache age tells us how fresh the data is
+    let cache = state.cached();
+    let cache_age_us = cache.refreshed_at.elapsed().as_micros() as u64;
+
     Ok(serde_json::json!({
         "total_us": total_us,
         "total_ms": format!("{:.2}", total_us as f64 / 1000.0),
+        "cache_age_us": cache_age_us,
         "endpoints": results,
-        "note": "Without ebpf feature, /senses uses /proc fallback (~10ms). With ebpf: <1us.",
+        "note": "All endpoints read from pre-computed cache. Background refresh every 50ms.",
     }))
 }
 
@@ -85,40 +93,22 @@ pub fn index(state: &ServerState) -> Result<Value, String> {
     }))
 }
 
+/// Full snapshot — reads from cache (~5ns Arc clone + serialization).
 pub fn snapshot(state: &ServerState) -> Result<Value, String> {
-    let mut snap = state.collector.lock().snapshot();
-
-    #[cfg(feature = "pmu")]
-    if let Some(ref counters) = *state.process_counters {
-        let wall_secs = state.uptime_secs();
-        let end_stat = crate::pmu::process_wide::ProcSelfStat::read();
-        let (cpu_secs, user_pct, sys_pct) = end_stat
-            .map(|e| {
-                let tps = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-                ((e.utime + e.stime) as f64 / tps, 0.0, 0.0)
-            })
-            .unwrap_or((0.0, 0.0, 0.0));
-        snap.process_snapshot = Some(counters.read_snapshot(wall_secs, cpu_secs, user_pct, sys_pct));
-    }
-
-    #[cfg(feature = "ebpf")]
-    if let Some(ref ebpf) = *state.ebpf_profiler {
-        snap.ebpf_snapshot = Some(ebpf.snapshot_raw());
-    }
-
-    snap.sensory_snapshot = Some(crate::senses::SensorySnapshot::capture());
-
-    serde_json::to_value(&snap).map_err(|e| e.to_string())
+    let cache = state.cached();
+    serde_json::to_value(cache.snapshot.as_ref()).map_err(|e| e.to_string())
 }
 
-pub fn senses() -> Result<Value, String> {
-    let snapshot = crate::senses::SensorySnapshot::capture();
-    serde_json::to_value(&snapshot).map_err(|e| e.to_string())
+/// Sensory snapshot — reads from cache.
+pub fn senses(state: &ServerState) -> Result<Value, String> {
+    let cache = state.cached();
+    serde_json::to_value(cache.senses.as_ref()).map_err(|e| e.to_string())
 }
 
-pub fn identity() -> Result<Value, String> {
-    let id = crate::senses::identity::IdentitySense::capture_fast();
-    serde_json::to_value(id.as_ref()).map_err(|e| e.to_string())
+/// Identity — always fast (OnceLock-cached), reads from senses cache.
+pub fn identity(state: &ServerState) -> Result<Value, String> {
+    let cache = state.cached();
+    serde_json::to_value(cache.senses.identity.as_ref()).map_err(|e| e.to_string())
 }
 
 pub fn regions() -> Result<Value, String> {
@@ -133,30 +123,22 @@ pub fn regions() -> Result<Value, String> {
     }
 }
 
+/// Thread metrics — extracted from cached snapshot.
 pub fn threads(state: &ServerState) -> Result<Value, String> {
-    let snap = state.collector.lock().snapshot();
-    match snap.thread_metrics {
+    let cache = state.cached();
+    match cache.snapshot.thread_metrics {
         Some(ref tm) => serde_json::to_value(tm).map_err(|e| e.to_string()),
         None => Ok(serde_json::json!({ "error": "no thread data available" })),
     }
 }
 
+/// PMU counters — reads from cache.
 pub fn pmu(state: &ServerState) -> Result<Value, String> {
     #[cfg(feature = "pmu")]
     {
-        match *state.process_counters {
-            Some(ref counters) => {
-                let wall_secs = state.uptime_secs();
-                let end_stat = crate::pmu::process_wide::ProcSelfStat::read();
-                let (cpu_secs, user_pct, sys_pct) = end_stat
-                    .map(|e| {
-                        let tps = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-                        ((e.utime + e.stime) as f64 / tps, 0.0, 0.0)
-                    })
-                    .unwrap_or((0.0, 0.0, 0.0));
-                let ps = counters.read_snapshot(wall_secs, cpu_secs, user_pct, sys_pct);
-                serde_json::to_value(&ps).map_err(|e| e.to_string())
-            }
+        let cache = state.cached();
+        match cache.pmu.as_ref() {
+            Some(ref ps) => serde_json::to_value(ps).map_err(|e| e.to_string()),
             None => Ok(serde_json::json!({ "error": "PMU counters not initialized" })),
         }
     }
@@ -171,24 +153,22 @@ pub fn ebpf(state: &ServerState) -> Result<Value, String> {
     ebpf_inner(state, false)
 }
 
+#[allow(dead_code)]
 pub fn ebpf_resolved(state: &ServerState) -> Result<Value, String> {
     ebpf_inner(state, true)
 }
 
+/// eBPF snapshot — reads from cache. Arc clone is ~5ns.
 fn ebpf_inner(state: &ServerState, resolve: bool) -> Result<Value, String> {
     #[cfg(feature = "ebpf")]
     {
-        match *state.ebpf_profiler {
-            Some(ref ebpf) => {
-                let snap = if resolve {
-                    ebpf.snapshot_resolved()
-                } else {
-                    ebpf.snapshot_raw()
-                };
-                serde_json::to_value(&snap).map_err(|e| e.to_string())
-            }
-            None => Ok(serde_json::json!({ "error": "eBPF profiler not initialized" })),
-        }
+        let cache = state.cached();
+        let snap = if resolve {
+            &cache.ebpf_resolved
+        } else {
+            &cache.ebpf_raw
+        };
+        serde_json::to_value(snap.as_ref()).map_err(|e| e.to_string())
     }
     #[cfg(not(feature = "ebpf"))]
     {
@@ -197,22 +177,10 @@ fn ebpf_inner(state: &ServerState, resolve: bool) -> Result<Value, String> {
     }
 }
 
+/// Analysis — reads from cache. No re-computation per request.
 pub fn analysis(state: &ServerState) -> Result<Value, String> {
-    let snap = state.collector.lock().snapshot();
-
-    let bottleneck_analyzer = crate::analysis::bottleneck::BottleneckAnalyzer::new();
-    let bottlenecks = bottleneck_analyzer.analyze_from_metrics(
-        snap.pipeline_metrics.as_ref(),
-        snap.cache_metrics.as_ref(),
-    );
-
-    let engine = crate::analysis::insights::InsightEngine::new();
-    let insights = engine.analyze_global(&snap);
-
-    Ok(serde_json::json!({
-        "bottlenecks": bottlenecks,
-        "insights": insights,
-    }))
+    let cache = state.cached();
+    serde_json::to_value(cache.analysis.as_ref()).map_err(|e| e.to_string())
 }
 
 pub fn config(state: &ServerState) -> Result<Value, String> {

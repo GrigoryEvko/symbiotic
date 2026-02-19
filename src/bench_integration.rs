@@ -185,15 +185,30 @@ impl BenchProfiler {
         // Query server — background thread with its own tokio runtime
         #[cfg(feature = "server")]
         let server_shutdown = {
+            let start_time = Instant::now();
+
+            // Build initial cache from current state
+            let initial_cache = crate::server::state::CachedState::initial(
+                &collector,
+                &config,
+                start_time,
+                #[cfg(feature = "pmu")]
+                &process_counters,
+                #[cfg(feature = "ebpf")]
+                &ebpf_profiler,
+            );
+            let cache = Arc::new(parking_lot::RwLock::new(Arc::new(initial_cache)));
+
             let state = crate::server::ServerState {
                 name: name.clone(),
-                start_time: Instant::now(),
+                start_time,
                 config: config.clone(),
                 collector: Arc::clone(&collector),
                 #[cfg(feature = "pmu")]
                 process_counters: Arc::clone(&process_counters),
                 #[cfg(feature = "ebpf")]
                 ebpf_profiler: Arc::clone(&ebpf_profiler),
+                cache,
             };
             crate::server::try_spawn(state, &config)
         };

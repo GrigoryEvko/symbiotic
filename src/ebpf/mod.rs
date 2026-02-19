@@ -35,13 +35,16 @@ use aya::maps::{
 #[cfg(feature = "ebpf")]
 use stacks::StackSymbolizer;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Cached snapshots — raw (fast) and resolved (symbolized).
+/// Inner data is `Arc`-wrapped so consumers get pointer copies (~5ns)
+/// instead of deep clones of Vec<OffCpuEntry>, Vec<SyscallEntry>, etc.
 struct EbpfCache {
-    raw: EbpfSnapshot,
+    raw: Arc<EbpfSnapshot>,
     raw_at: Instant,
-    resolved: EbpfSnapshot,
+    resolved: Arc<EbpfSnapshot>,
     resolved_at: Instant,
 }
 
@@ -49,9 +52,9 @@ impl Default for EbpfCache {
     fn default() -> Self {
         let now = Instant::now();
         Self {
-            raw: EbpfSnapshot::default(),
+            raw: Arc::new(EbpfSnapshot::default()),
             raw_at: now - std::time::Duration::from_secs(3600), // force first refresh
-            resolved: EbpfSnapshot::default(),
+            resolved: Arc::new(EbpfSnapshot::default()),
             resolved_at: now - std::time::Duration::from_secs(3600),
         }
     }
@@ -116,22 +119,33 @@ impl EbpfProfiler {
 
     /// Fast snapshot — reads BPF maps but skips symbolization.
     /// Returns cached data if fresh (< 200ms old), otherwise refreshes.
-    /// Typically ~100μs when maps need reading, ~0 when cached.
-    pub fn snapshot_raw(&self) -> EbpfSnapshot {
+    /// Returns `Arc` — clone is a pointer copy (~5ns), no allocation.
+    pub fn snapshot_raw_arc(&self) -> Arc<EbpfSnapshot> {
         let mut cache = self.cache.lock();
         if cache.raw_at.elapsed().as_millis() < RAW_REFRESH_MS as u128 {
-            return cache.raw.clone();
+            return Arc::clone(&cache.raw);
         }
-        let snap = self.read_maps_raw();
-        cache.raw = snap.clone();
+        let snap = Arc::new(self.read_maps_raw());
+        cache.raw = Arc::clone(&snap);
         cache.raw_at = Instant::now();
         snap
+    }
+
+    /// Fast snapshot — convenience method that returns owned data.
+    /// Prefer `snapshot_raw_arc()` when you only need to serialize.
+    pub fn snapshot_raw(&self) -> EbpfSnapshot {
+        (*self.snapshot_raw_arc()).clone()
+    }
+
+    /// Resolved snapshot as Arc — pointer copy, zero allocation.
+    pub fn snapshot_resolved_arc(&self) -> Arc<EbpfSnapshot> {
+        Arc::clone(&self.cache.lock().resolved)
     }
 
     /// Resolved snapshot — returns pre-symbolized data from cache.
     /// Never blocks on symbolization. Call `refresh_resolved()` to update.
     pub fn snapshot_resolved(&self) -> EbpfSnapshot {
-        self.cache.lock().resolved.clone()
+        (*self.snapshot_resolved_arc()).clone()
     }
 
     /// Full refresh: read maps + symbolize. Updates both raw and resolved caches.
@@ -139,10 +153,11 @@ impl EbpfProfiler {
     pub fn refresh_resolved(&self) {
         let mut snap = self.read_maps_raw();
         self.resolve_stacks(&mut snap);
+        let arc = Arc::new(snap);
         let mut cache = self.cache.lock();
-        cache.raw = snap.clone();
+        cache.raw = Arc::clone(&arc);
         cache.raw_at = Instant::now();
-        cache.resolved = snap;
+        cache.resolved = arc;
         cache.resolved_at = Instant::now();
     }
 
