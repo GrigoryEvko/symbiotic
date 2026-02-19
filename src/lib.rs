@@ -1,4 +1,3 @@
-#![feature(portable_simd)]
 #![feature(target_feature_inline_always)]
 //! Performance profiling for Polars benchmarks
 //!

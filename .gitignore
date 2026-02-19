@@ -1,3 +1,6 @@
 /target
 *.profraw
 bench_*_profile_*.txt
+bpf/*.o
+bpf/vmlinux.h
+docs/kernel-*.txt
