@@ -345,7 +345,7 @@ impl BenchProfiler {
 
         // Per-line profiling: stop sampling, resolve IPs, export .symbiot
         #[cfg(feature = "line-profiler")]
-        let (line_trace, line_ip_histograms) = {
+        let (line_trace, line_ip_histograms, line_pmu_samples) = {
             let lp = self.line_profiler.lock().take();
             match lp {
                 Some(profiler) => {
@@ -355,16 +355,17 @@ impl BenchProfiler {
                         eprintln!("[line-profiler] Failed to write {}: {}", path.display(), e);
                     } else {
                         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        eprintln!("[line-profiler] Wrote {} ({}, {} lines across {} files)",
+                        eprintln!("[line-profiler] Wrote {} ({}, {} lines across {} files, {} timestamped samples)",
                             path.display(),
                             humansize::format_size(size, humansize::BINARY),
                             result.trace.hottest_lines.len(),
                             result.trace.files.len(),
+                            result.timestamped_samples.len(),
                         );
                     }
-                    (Some(result.trace), result.ip_histograms)
+                    (Some(result.trace), result.ip_histograms, result.timestamped_samples)
                 }
-                None => (None, hashbrown::HashMap::new()),
+                None => (None, hashbrown::HashMap::new(), Vec::new()),
             }
         };
 
@@ -430,12 +431,37 @@ impl BenchProfiler {
                     #[cfg(not(feature = "ebpf"))]
                     let ebpf_tl: Option<&crate::ebpf::timeline::TimelineReader> = None;
 
-                    let sources = crate::timeline::TimelineSources::collect(
+                    let mut sources = crate::timeline::TimelineSources::collect(
                         ebpf_tl,
                         &mut last_s,
                         &mut last_sc,
                         &mut last_l,
                     );
+
+                    // Inject PMU timestamped samples as point events
+                    #[cfg(feature = "line-profiler")]
+                    {
+                        use crate::line_profiler::EventKind;
+                        sources.pmu_samples = line_pmu_samples.iter().map(|s| {
+                            crate::timeline::PmuSampleEvent {
+                                ts_ns: s.ts_ns,
+                                ip: s.ip,
+                                tid: s.tid,
+                                event_type: match s.kind {
+                                    EventKind::Cycles => 0,
+                                    EventKind::L1dMiss => 1,
+                                    EventKind::LlcMiss => 2,
+                                    EventKind::BranchMiss => 3,
+                                    EventKind::DtlbMiss => 4,
+                                },
+                            }
+                        }).collect();
+
+                        if !sources.pmu_samples.is_empty() {
+                            eprintln!("[timeline] injecting {} PMU samples into timeline",
+                                sources.pmu_samples.len());
+                        }
+                    }
 
                     let tl = crate::timeline::Timeline::build(sources);
                     if !tl.is_empty() {
@@ -512,7 +538,7 @@ impl BenchProfiler {
         {
             let _ = (&bottlenecks, &contentions, &attributed_fns);
             #[cfg(feature = "line-profiler")]
-            let _ = (&line_trace, &line_ip_histograms);
+            let _ = (&line_trace, &line_ip_histograms, &line_pmu_samples);
             // Compact ~30-line summary when ratatui is not available
             println!("\n═══ {} ═══ {} ═══", self.name, format_duration(duration));
 

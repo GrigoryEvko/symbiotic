@@ -47,14 +47,17 @@ use std::path::Path;
 pub use sampler::{EventKind, SamplerConfig};
 pub use symbiot::SymbiotTrace;
 
-/// Result of stopping the line profiler: resolved trace + raw IP histograms.
+/// Result of stopping the line profiler: resolved trace + raw IP histograms + timestamped samples.
 ///
 /// The trace contains per-(file, line) aggregated sample counts.
 /// The IP histograms are the raw per-event, per-instruction-pointer counts
 /// needed by the disassembler to annotate individual machine instructions.
+/// The timestamped samples carry per-sample CLOCK_MONOTONIC timestamps for
+/// the timeline swimlane — each sample becomes a point event in Perfetto.
 pub struct LineProfileResult {
     pub trace: SymbiotTrace,
     pub ip_histograms: HashMap<EventKind, HashMap<u64, u64>>,
+    pub timestamped_samples: Vec<sampler::TimestampedSample>,
 }
 
 /// Per-line hardware profiler.
@@ -83,8 +86,10 @@ impl LineProfiler {
     /// Returns both the resolved trace and the raw IP histograms. The histograms
     /// are needed by the disassembler to annotate individual instructions.
     pub fn stop_and_resolve(mut self, name: &str, duration_secs: f64) -> LineProfileResult {
-        // 1. Drain all ring buffers → per-event IP histograms
-        let ip_histograms = self.samplers.drain_all();
+        // 1. Drain all ring buffers → per-event IP histograms + timestamped samples.
+        //    drain_all_timestamped gives us both the frequency maps (for DWARF
+        //    resolution + disassembly) and per-sample timestamps (for the timeline).
+        let (ip_histograms, timestamped_samples) = self.samplers.drain_all_timestamped();
 
         // 2. Collect unique IPs across all events
         let mut all_ips: hashbrown::HashSet<u64> = hashbrown::HashSet::new();
@@ -163,7 +168,7 @@ impl LineProfiler {
             resolution.unresolved_count as u64,
         );
 
-        LineProfileResult { trace, ip_histograms }
+        LineProfileResult { trace, ip_histograms, timestamped_samples }
     }
 
     /// Export a `.symbiot` trace file (zstd-compressed) after stopping.

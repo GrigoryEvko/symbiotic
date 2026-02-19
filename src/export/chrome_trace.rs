@@ -90,32 +90,32 @@ pub fn generate_chrome_trace_from_timeline(
         let dur_ns = ev.end_ns.saturating_sub(ev.ts_ns);
         let dur_us = dur_ns as f64 / 1000.0;
 
-        // Skip zero-duration point events (PMU samples don't map to "X" events)
-        if dur_ns == 0 {
-            continue;
-        }
-
-        let (name, cat, args) = match &ev.kind {
+        let (name, cat, ph, args) = match &ev.kind {
             TimelineEventKind::Region { name, .. } => {
-                (name.clone(), "region", TraceArgs::default())
+                if dur_ns == 0 { continue; }
+                (name.clone(), "region", "X", TraceArgs::default())
             }
             TimelineEventKind::OffCpu { off_cpu_ns, .. } => {
+                if dur_ns == 0 { continue; }
                 let mut args = TraceArgs::default();
                 args.cycles = Some(*off_cpu_ns);
                 (
                     format!("off-cpu ({})", fmt_ns(*off_cpu_ns)),
                     "sched",
+                    "X",
                     args,
                 )
             }
             TimelineEventKind::Syscall {
                 name, duration_ns, ..
             } => {
+                if dur_ns == 0 { continue; }
                 let mut args = TraceArgs::default();
                 args.syscall = Some(name.clone());
                 (
                     format!("{} ({})", name, fmt_ns(*duration_ns)),
                     "syscall",
+                    "X",
                     args,
                 )
             }
@@ -123,23 +123,38 @@ pub fn generate_chrome_trace_from_timeline(
                 futex_addr,
                 wait_ns,
             } => {
+                if dur_ns == 0 { continue; }
                 let mut args = TraceArgs::default();
                 args.futex_addr = Some(format!("0x{:x}", futex_addr));
                 (
                     format!("lock wait ({})", fmt_ns(*wait_ns)),
                     "lock",
+                    "X",
                     args,
                 )
             }
-            TimelineEventKind::PmuSample { .. } => continue,
+            // PMU samples → Perfetto instant events ("i" phase, thread scope)
+            TimelineEventKind::PmuSample { ip, event_type } => {
+                let etype = match event_type {
+                    0 => "cycles",
+                    1 => "L1D-miss",
+                    2 => "LLC-miss",
+                    3 => "branch-miss",
+                    4 => "DTLB-miss",
+                    _ => "pmu",
+                };
+                let mut args = TraceArgs::default();
+                args.cycles = Some(*ip); // stash IP in cycles field for tooltip
+                (format!("sample:{}", etype), "pmu", "i", args)
+            }
         };
 
         events.push(TraceEvent {
             name,
             cat,
-            ph: "X",
+            ph,
             ts: ts_us,
-            dur: dur_us.max(0.001), // Perfetto needs dur > 0
+            dur: if ph == "i" { 0.0 } else { dur_us.max(0.001) },
             pid: 1,
             tid: ev.tid as u64,
             args,
