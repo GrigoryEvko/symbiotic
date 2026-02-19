@@ -15,21 +15,79 @@ pub mod metrics;
 pub mod display;
 pub mod bench_integration;
 
-// New advanced profiling modules
+// New advanced profiling modules (some are stubs awaiting implementation)
+#[allow(unused)]
 pub mod ebpf;
 pub mod pmu;
+#[allow(unused)]
 pub mod correlation;
 pub mod analysis;
 pub mod report;
+#[allow(unused)]
 pub mod hybrid;
+#[cfg(feature = "tui")]
+pub mod tui;
 
-// Re-export the procedural macro
+// Region profiling engine (per-function hardware counter attribution)
+#[cfg(feature = "profiling")]
+pub mod regions;
+
+// Export formats (JSON, Chrome Trace)
+pub mod export;
+
+// Allocation tracking (can be used independently or with region profiling)
+#[cfg(feature = "alloc-track")]
+pub mod alloc_tracker;
+
+// Re-export the procedural macros
 pub use deep_inspector_macros::profile_bench;
+pub use deep_inspector_macros::profile;
 
 // Re-export key types
 pub use layer::ProfilingLayer;
 pub use metrics::{MetricsSnapshot, ProfileReport, CollectorData};
 pub use bench_integration::BenchProfiler;
+
+// Re-export region profiling types
+#[cfg(feature = "profiling")]
+pub use regions::{RegionGuard, RegionRegistry, RegionCounters, RegionNode};
+
+/// Profile a named code block with hardware counters.
+///
+/// When the `profiling` feature is enabled, wraps the body in a `RegionGuard`
+/// that measures cycles, instructions, cache misses, etc. When disabled,
+/// compiles to a zero-cost pass-through.
+///
+/// # Example
+///
+/// ```rust,no_run
+/// # use deep_inspector::region;
+/// fn process(data: &mut [f64]) -> f64 {
+///     region!("sort", {
+///         data.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+///     });
+///     region!("sum", {
+///         data.iter().sum()
+///     })
+/// }
+/// ```
+#[cfg(feature = "profiling")]
+#[macro_export]
+macro_rules! region {
+    ($name:expr, $body:expr) => {{
+        let _guard = $crate::RegionGuard::new($name);
+        $body
+    }};
+}
+
+/// No-op version when profiling is disabled.
+#[cfg(not(feature = "profiling"))]
+#[macro_export]
+macro_rules! region {
+    ($name:expr, $body:expr) => {
+        $body
+    };
+}
 
 /// Initialize the profiling subscriber and return a handle to get the report
 pub fn init_profiling() -> ProfilerHandle {
@@ -142,14 +200,14 @@ impl ProfilerHandle {
         self.layer.dump_heap_profile().await
     }
 
-    /// Dump a heap flamegraph in SVG format (requires jemalloc and flamegraph features)
+    /// Dump a heap flamegraph in SVG format (requires jemalloc feature)
     ///
     /// Returns an interactive SVG that can be viewed in a browser:
     /// ```ignore
     /// let svg = profiler.dump_heap_flamegraph().await?;
     /// std::fs::write("heap_flamegraph.svg", svg)?;
     /// ```
-    #[cfg(all(feature = "jemalloc", feature = "flamegraph"))]
+    #[cfg(feature = "jemalloc")]
     pub async fn dump_heap_flamegraph(&self) -> Result<Vec<u8>, String> {
         self.layer.dump_heap_flamegraph().await
     }

@@ -99,24 +99,18 @@ impl PprofCollector {
     }
 
     pub fn dump_flamegraph(&self) -> Result<Vec<u8>, String> {
-        #[cfg(feature = "flamegraph")]
-        {
-            let guard = self.guard.as_ref()
-                .ok_or_else(|| "Profiler not started".to_string())?;
+        let guard = self.guard.as_ref()
+            .ok_or_else(|| "Profiler not started".to_string())?;
 
-            let guard = guard.lock();
-            let report = guard.report().build()
-                .map_err(|e| format!("Failed to build report: {}", e))?;
+        let guard = guard.lock();
+        let report = guard.report().build()
+            .map_err(|e| format!("Failed to build report: {}", e))?;
 
-            let mut flamegraph_bytes = Vec::new();
-            report.flamegraph(&mut flamegraph_bytes)
-                .map_err(|e| format!("Failed to generate flamegraph: {}", e))?;
+        let mut flamegraph_bytes = Vec::new();
+        report.flamegraph(&mut flamegraph_bytes)
+            .map_err(|e| format!("Failed to generate flamegraph: {}", e))?;
 
-            Ok(flamegraph_bytes)
-        }
-
-        #[cfg(not(feature = "flamegraph"))]
-        Err("Flamegraph feature not enabled".to_string())
+        Ok(flamegraph_bytes)
     }
 }
 

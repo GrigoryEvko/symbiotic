@@ -2,9 +2,12 @@
 //!
 //! Multiple output formats for different use cases
 
+#[allow(unused, private_interfaces)]
 pub mod extreme_detail;
 pub mod beautiful;
+#[allow(unused)]
 pub mod hierarchical;
+#[allow(unused)]
 pub mod traditional;
 
 // pub use extreme_detail::ExtremeDetailReport;  // TODO: implement
@@ -51,7 +54,7 @@ impl ReportGenerator {
         "JSON output not yet implemented".to_string()
     }
 
-    fn generate_flamegraph(&self, profile: &CorrelatedProfile) -> String {
+    fn generate_flamegraph(&self, _profile: &CorrelatedProfile) -> String {
         // TODO: Flamegraph format
         String::new()
     }

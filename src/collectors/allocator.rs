@@ -1,7 +1,7 @@
 //! Allocator metrics collector (jemalloc)
 
 use crate::collectors::Collector;
-use crate::metrics::{CollectorData, AllocatorMetrics};
+use crate::metrics::CollectorData;
 
 pub struct AllocatorCollector;
 

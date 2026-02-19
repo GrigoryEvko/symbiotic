@@ -2,7 +2,8 @@
 
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{parse_macro_input, ItemFn};
+use syn::{parse_macro_input, ItemFn, Meta, Token};
+use syn::punctuated::Punctuated;
 
 /// Attribute macro that automatically profiles a Criterion benchmark function.
 ///
@@ -102,4 +103,85 @@ pub fn profile_group(input: TokenStream) -> TokenStream {
     // This is a bit hacky but works for simple cases
     // In a real implementation, we'd parse the tokens properly
     output.to_string().parse().unwrap()
+}
+
+
+/// Attribute macro for lightweight per-function hardware counter profiling.
+///
+/// Inserts a `RegionGuard` that measures cycles, instructions, cache misses,
+/// and other PMU counters for the function's execution. Counters are accumulated
+/// in a per-thread call tree and reported via `RegionRegistry`.
+///
+/// **Zero cost** when the `profiling` feature is disabled — compiles away completely.
+///
+/// # Options
+///
+/// - `no_inline`: Add `#[inline(never)]` when profiling is enabled, ensuring the
+///   function boundary is visible to sampling profilers. The attribute is removed
+///   when profiling is disabled, allowing normal inlining in production.
+///
+/// # Examples
+///
+/// ```rust,ignore
+/// use deep_inspector_macros::profile;
+///
+/// #[profile]
+/// fn compute(data: &[f64]) -> f64 {
+///     data.iter().sum()
+/// }
+///
+/// #[profile(no_inline)]
+/// fn process(data: &mut [f64]) -> f64 {
+///     data.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+///     data.iter().sum()
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn profile(args: TokenStream, input: TokenStream) -> TokenStream {
+    let input_fn = parse_macro_input!(input as ItemFn);
+
+    // Parse options
+    let mut no_inline = false;
+    if !args.is_empty() {
+        let meta_list = syn::parse::Parser::parse(
+            Punctuated::<Meta, Token![,]>::parse_terminated,
+            args,
+        );
+        if let Ok(metas) = meta_list {
+            for meta in metas {
+                if let Meta::Path(path) = &meta {
+                    if path.is_ident("no_inline") {
+                        no_inline = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Build the fully qualified region name: "module::function"
+    let fn_name = &input_fn.sig.ident;
+    let fn_name_str = fn_name.to_string();
+    let fn_vis = &input_fn.vis;
+    let fn_sig = &input_fn.sig;
+    let fn_block = &input_fn.block;
+    let fn_attrs = &input_fn.attrs;
+
+    let no_inline_attr = if no_inline {
+        quote! { #[cfg_attr(feature = "profiling", inline(never))] }
+    } else {
+        quote! {}
+    };
+
+    let output = quote! {
+        #(#fn_attrs)*
+        #no_inline_attr
+        #fn_vis #fn_sig {
+            #[cfg(feature = "profiling")]
+            let _region_guard = ::deep_inspector::RegionGuard::new(#fn_name_str);
+
+            #fn_block
+        }
+    };
+
+    TokenStream::from(output)
 }

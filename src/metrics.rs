@@ -43,10 +43,12 @@ pub enum CollectorData {
     Bandwidth(BandwidthMetrics),
     /// PMU SIMD utilization metrics (scalar/SSE/AVX2/AVX512 ops)
     Simd(SimdMetrics),
+    /// Off-CPU profiling metrics (context switches, wait channels, callchains)
+    OffCpu(crate::collectors::offcpu::OffCpuMetrics),
 }
 
 /// Summary jemalloc metrics (crate-independent — no tikv_jemalloc_ctl types)
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct JemallocSummaryMetrics {
     pub allocated_bytes: usize,
     pub active_bytes: usize,
@@ -59,7 +61,7 @@ pub struct JemallocSummaryMetrics {
 }
 
 /// CPU metrics
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct CpuMetrics {
     pub total_usage_percent: f64,
     pub per_core_usage: Vec<f64>,
@@ -73,7 +75,7 @@ pub struct CpuMetrics {
 }
 
 /// Memory metrics
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct MemoryMetrics {
     pub rss_bytes: u64,
     pub virtual_bytes: u64,
@@ -90,7 +92,7 @@ pub struct MemoryMetrics {
 }
 
 /// Memory bandwidth metrics
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct BandwidthMetrics {
     pub read_gb_per_sec: f64,
     pub write_gb_per_sec: f64,
@@ -101,7 +103,7 @@ pub struct BandwidthMetrics {
 }
 
 /// Cache hierarchy metrics
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct CacheMetrics {
     pub l1d_refs: u64,
     pub l1d_misses: u64,
@@ -126,7 +128,7 @@ pub struct CacheMetrics {
 }
 
 /// Thread pool metrics
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct ThreadMetrics {
     pub active_threads: usize,
     pub total_threads: usize,
@@ -138,7 +140,7 @@ pub struct ThreadMetrics {
     pub threads: Vec<ThreadInfo>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct ThreadInfo {
     pub id: String,
     pub name: String,
@@ -204,7 +206,7 @@ impl ThreadMetrics {
 }
 
 /// Allocator metrics (jemalloc)
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct AllocatorMetrics {
     pub allocated_bytes: u64,
     pub deallocated_bytes: u64,
@@ -222,7 +224,7 @@ pub struct AllocatorMetrics {
 }
 
 /// Hardware performance counter metrics
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct PerfMetrics {
     pub instructions: u64,
     pub cycles: u64,
@@ -237,19 +239,28 @@ pub struct PerfMetrics {
     pub uop_cache_hit_percent: f64,
 }
 
-/// SIMD utilization metrics
-#[derive(Clone, Debug)]
+/// SIMD utilization metrics (architecture-neutral)
+///
+/// x86_64: scalar/SSE/AVX2/AVX512 via FP_ARITH_INST_RETIRED
+/// aarch64: neon/SVE (when PMU events are available)
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct SimdMetrics {
+    // x86 SIMD tiers
     pub scalar_ops: u64,
     pub sse_ops: u64,
     pub avx2_ops: u64,
     pub avx512_ops: u64,
+    // aarch64 SIMD tiers
+    pub neon_ops: u64,
+    pub sve_ops: u64,
+    /// Weighted vectorization efficiency (0-100%)
     pub vector_efficiency: f64,
+    /// Ratio of packed (vector) to total FP ops (0-100%)
     pub packed_ratio: f64,
 }
 
 /// I/O and syscall metrics
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct IoMetrics {
     pub read_mb_per_sec: f64,
     pub read_ops_per_sec: u64,
@@ -268,7 +279,7 @@ pub struct IoMetrics {
 }
 
 /// Hot functions from profiling
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct HotFunction {
     pub rank: usize,
     pub name: String,

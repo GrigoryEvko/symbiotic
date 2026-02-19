@@ -6,22 +6,33 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use crate::{ProfilerConfig, ProfilerHandle, init_with_config};
+use crate::{ProfilerConfig, ProfilerHandle};
 use crate::collectors::CollectorManager;
-use crate::metrics::{CpuMetrics, MemoryMetrics, ThreadMetrics, JemallocSummaryMetrics};
+use crate::metrics::{
+    CpuMetrics, MemoryMetrics, ThreadMetrics, JemallocSummaryMetrics,
+    PerfMetrics, CacheMetrics, SimdMetrics,
+};
 use crate::display::{
     format_bytes, format_number, format_duration,
     gradient_progress_bar as create_progress_bar_impl,
 };
 use colored::Colorize;
+use crate::analysis::bottleneck::BottleneckAnalyzer;
+use crate::analysis::contention::ContentionAnalyzer;
+use crate::analysis::BottleneckType;
 
 /// Simplified snapshot for benchmark profiling
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct BenchSnapshot {
     pub cpu_metrics: Option<CpuMetrics>,
     pub memory_metrics: Option<MemoryMetrics>,
     pub thread_metrics: Option<ThreadMetrics>,
     pub jemalloc_metrics: Option<JemallocSummaryMetrics>,
+    pub pipeline_metrics: Option<PerfMetrics>,
+    pub cache_metrics: Option<CacheMetrics>,
+    pub simd_metrics: Option<SimdMetrics>,
+    pub hot_functions: Option<Vec<crate::metrics::HotFunction>>,
+    pub offcpu_metrics: Option<crate::collectors::offcpu::OffCpuMetrics>,
 }
 
 /// Wrapper for gradient progress bar from display module
@@ -37,8 +48,8 @@ pub struct BenchProfiler {
     /// Benchmark name
     name: String,
 
-    /// Profiler handle
-    handle: Option<ProfilerHandle>,
+    /// Profiler handle (retained for future use with pprof integration)
+    _handle: Option<ProfilerHandle>,
 
     /// Collector manager
     collector: Arc<parking_lot::Mutex<CollectorManager>>,
@@ -100,7 +111,7 @@ impl BenchProfiler {
 
         Self {
             name: name.clone(),
-            handle: None, // We'll use direct collector access instead
+            _handle: None, // We'll use direct collector access instead
             collector,
             start_time: Instant::now(),
             config,
@@ -198,12 +209,14 @@ impl BenchProfiler {
             let mem_header = format!("{}", "MEMORY".bright_yellow().bold());
             println!("│ {:<width$} │", mem_header, width = width - 2);
 
-            let total_memory = 64000u64; // Assume 64GB for percentage calc
-            let rss_percent = (mem.rss_bytes as f64 / (total_memory * 1_000_000) as f64) * 100.0;
+            let total_memory = crate::collectors::memory::total_memory_bytes();
+            let rss_percent = if total_memory > 0 {
+                (mem.rss_bytes as f64 / total_memory as f64) * 100.0
+            } else { 0.0 };
 
             println!("│  RSS:     {:>6} / {} ({:>4.1}%)   Virtual: {:>6} {:<22} │",
                 format_bytes(mem.rss_bytes),
-                "64 GB",
+                format_bytes(total_memory),
                 rss_percent,
                 format_bytes(mem.virtual_bytes),
                 ""
@@ -305,52 +318,251 @@ impl BenchProfiler {
             }
         }
 
-        // WARNINGS & SUGGESTIONS Section
+        // CPU PIPELINE Section (from PMU counters)
+        if let Some(pipe) = snapshot.pipeline_metrics.as_ref() {
+            println!("├{}┤", "─".repeat(width).bright_cyan());
+            let pipe_header = format!("{}", "CPU PIPELINE (PMU)".bright_yellow().bold());
+            println!("│ {:<width$} │", pipe_header, width = width - 2);
+
+            let ipc_indicator = if pipe.ipc > 2.0 {
+                "✓ EXCELLENT".bright_green()
+            } else if pipe.ipc > 1.0 {
+                "✓ GOOD".bright_green()
+            } else {
+                "⚠ LOW".bright_yellow()
+            };
+
+            println!("│  IPC: {:.2} {}  CPI: {:.2}  Instructions: {}  Cycles: {} {:>5} │",
+                pipe.ipc, ipc_indicator, pipe.cpi,
+                format_number(pipe.instructions),
+                format_number(pipe.cycles),
+                ""
+            );
+            println!("│  Branches: {}  Misses: {} ({:.3}%)  Frontend stall: {:.1}%  Backend: {:.1}% {:>3} │",
+                format_number(pipe.branches),
+                format_number(pipe.branch_misses),
+                pipe.branch_miss_rate * 100.0,
+                pipe.frontend_stalls_percent,
+                pipe.backend_stalls_percent,
+                ""
+            );
+        }
+
+        // CACHE HIERARCHY Section (from PMU counters)
+        if let Some(cache) = snapshot.cache_metrics.as_ref() {
+            println!("├{}┤", "─".repeat(width).bright_cyan());
+            let cache_header = format!("{}", "CACHE HIERARCHY (PMU)".bright_yellow().bold());
+            println!("│ {:<width$} │", cache_header, width = width - 2);
+
+            let l1d_indicator = if cache.l1d_miss_rate < 1.0 { "✓".bright_green() } else { "⚠".bright_yellow() };
+            let l3_indicator = if cache.l3_miss_rate < 5.0 { "✓".bright_green() } else { "✗".bright_red() };
+
+            println!("│  L1D: {} refs / {} misses ({:.2}% miss) {}  {:<30} │",
+                format_number(cache.l1d_refs),
+                format_number(cache.l1d_misses),
+                cache.l1d_miss_rate,
+                l1d_indicator,
+                ""
+            );
+            if cache.l2_refs > 0 {
+                println!("│  L2:  {} refs / {} misses ({:.2}% miss)    {:<34} │",
+                    format_number(cache.l2_refs),
+                    format_number(cache.l2_misses),
+                    cache.l2_miss_rate,
+                    ""
+                );
+            }
+            println!("│  L3:  {} refs / {} misses ({:.2}% miss) {}  {:<30} │",
+                format_number(cache.l3_refs),
+                format_number(cache.l3_misses),
+                cache.l3_miss_rate,
+                l3_indicator,
+                ""
+            );
+            if cache.dtlb_refs > 0 {
+                println!("│  DTLB: {} refs / {} misses ({:.4}% miss) {:<34} │",
+                    format_number(cache.dtlb_refs),
+                    format_number(cache.dtlb_misses),
+                    cache.dtlb_miss_rate,
+                    ""
+                );
+            }
+        }
+
+        // SIMD Section
+        if let Some(simd) = snapshot.simd_metrics.as_ref() {
+            let x86_total = simd.scalar_ops + simd.sse_ops + simd.avx2_ops + simd.avx512_ops;
+            let arm_total = simd.neon_ops + simd.sve_ops;
+            if x86_total > 0 || arm_total > 0 {
+                println!("├{}┤", "─".repeat(width).bright_cyan());
+                let simd_header = format!("{}", "SIMD UTILIZATION (PMU)".bright_yellow().bold());
+                println!("│ {:<width$} │", simd_header, width = width - 2);
+                if x86_total > 0 {
+                    println!("│  Scalar: {}  SSE: {}  AVX2: {}  AVX512: {}  Efficiency: {:.1}% {:<8} │",
+                        format_number(simd.scalar_ops),
+                        format_number(simd.sse_ops),
+                        format_number(simd.avx2_ops),
+                        format_number(simd.avx512_ops),
+                        simd.vector_efficiency,
+                        ""
+                    );
+                } else {
+                    println!("│  NEON: {}  SVE: {}  Efficiency: {:.1}% {:<40} │",
+                        format_number(simd.neon_ops),
+                        format_number(simd.sve_ops),
+                        simd.vector_efficiency,
+                        ""
+                    );
+                }
+            }
+        }
+
+        // ANALYSIS Section — real TMA bottleneck analysis
         println!("├{}┤", "─".repeat(width).bright_cyan());
-        let analysis_header = format!("{}", "ANALYSIS & SUGGESTIONS".bright_yellow().bold());
+        let analysis_header = format!("{}", "ANALYSIS (TMA + heuristics)".bright_yellow().bold());
         println!("│ {:<width$} │", analysis_header, width = width - 2);
 
-        // Analyze and provide suggestions
-        if let Some(cpu) = snapshot.cpu_metrics.as_ref() {
-            if cpu.total_usage_percent < 50.0 {
-                println!("│  {} CPU utilization low ({:.1}%) - possible I/O or lock contention {:<18} │",
-                    "⚠".bright_yellow(),
-                    cpu.total_usage_percent,
-                    ""
-                );
-            } else if cpu.total_usage_percent > 90.0 * cpu.per_core_usage.len() as f64 {
-                println!("│  {} Excellent CPU utilization ({:.1}%) {:<46} │",
-                    "✓".bright_green(),
-                    cpu.total_usage_percent,
-                    ""
-                );
+        // Run bottleneck analysis from PMU data
+        let bottleneck_analyzer = BottleneckAnalyzer::new();
+        let bottlenecks = bottleneck_analyzer.analyze_from_metrics(
+            snapshot.pipeline_metrics.as_ref(),
+            snapshot.cache_metrics.as_ref(),
+        );
+
+        if bottlenecks.is_empty() {
+            println!("│  {} No significant bottlenecks detected {:<49} │",
+                "✓".bright_green(), "");
+        } else {
+            for b in bottlenecks.iter().take(5) {
+                let icon = match b.type_ {
+                    BottleneckType::CpuBound => "⚠".bright_yellow(),
+                    BottleneckType::MemoryBandwidth => "⚠".bright_red(),
+                    BottleneckType::CacheMisses => "✗".bright_red(),
+                    BottleneckType::LockContention => "⚡".bright_blue(),
+                    BottleneckType::IoWait => "⏳".bright_cyan(),
+                };
+                let msg = format!("{} ({:.1}% impact)", b.location, b.impact_percent);
+                let pad = width.saturating_sub(msg.len() + 5);
+                println!("│  {} {}{:>pad$} │", icon, msg, "", pad = pad);
             }
         }
 
+        // Run contention analysis
+        let contention_analyzer = ContentionAnalyzer::new();
+        let contentions = contention_analyzer.analyze_from_metrics(
+            snapshot.cpu_metrics.as_ref(),
+            snapshot.thread_metrics.as_ref(),
+            None, // IoMetrics not in bench snapshot
+        );
+
+        for c in contentions.iter().take(3) {
+            let msg = format!("{}", c.resource);
+            let pad = width.saturating_sub(msg.len() + 5);
+            println!("│  {} {}{:>pad$} │", "⚡".bright_blue(), msg, "", pad = pad);
+        }
+
+        // HOT FUNCTIONS (attributed) — proportionally distribute PMU counters
+        if let Some(hot_fns) = snapshot.hot_functions.as_ref() {
+            if !hot_fns.is_empty() {
+                println!("├{}┤", "─".repeat(width).bright_cyan());
+                let hf_header = format!("{}", "HOT FUNCTIONS (attributed)".bright_yellow().bold());
+                println!("│ {:<width$} │", hf_header, width = width - 2);
+
+                let attributed = crate::correlation::attribution::attribute(
+                    hot_fns,
+                    snapshot.pipeline_metrics.as_ref(),
+                    snapshot.cache_metrics.as_ref(),
+                );
+
+                for line in crate::correlation::attribution::format_report(&attributed) {
+                    let pad = width.saturating_sub(line.len() + 2);
+                    println!("│{}{:>pad$}│", line, "", pad = pad);
+                }
+            }
+        }
+
+        // OFF-CPU Section
+        if let Some(offcpu) = snapshot.offcpu_metrics.as_ref() {
+            if offcpu.context_switches_per_sec > 0 || offcpu.estimated_offcpu_percent > 1.0 {
+                println!("├{}┤", "─".repeat(width).bright_cyan());
+                let offcpu_header = format!("{}", "OFF-CPU ANALYSIS".bright_yellow().bold());
+                println!("│ {:<width$} │", offcpu_header, width = width - 2);
+
+                let cs_indicator = if offcpu.context_switches_per_sec > 10000 {
+                    "✗ HIGH".bright_red()
+                } else if offcpu.context_switches_per_sec > 1000 {
+                    "⚠ ELEVATED".bright_yellow()
+                } else {
+                    "✓ NORMAL".bright_green()
+                };
+
+                println!("│  Context switches: {}/s {}   Total: {}   Off-CPU: {:.1}% {:<10} │",
+                    format_number(offcpu.context_switches_per_sec),
+                    cs_indicator,
+                    format_number(offcpu.total_context_switches),
+                    offcpu.estimated_offcpu_percent,
+                    ""
+                );
+
+                if offcpu.run_delay_ns > 0 {
+                    let delay_ms = offcpu.run_delay_ns as f64 / 1_000_000.0;
+                    println!("│  Scheduling delay: {:.1} ms   Wait channel: {} {:<36} │",
+                        delay_ms, offcpu.wait_channel, "");
+                }
+
+                if !offcpu.offcpu_stacks.is_empty() {
+                    println!("│  Top off-CPU stacks ({} unique): {:<52} │",
+                        offcpu.offcpu_stacks.len(), "");
+                    for (i, stack) in offcpu.offcpu_stacks.iter().take(3).enumerate() {
+                        let addrs: String = stack.ips.iter().take(4)
+                            .map(|ip| format!("{:#x}", ip))
+                            .collect::<Vec<_>>()
+                            .join(" → ");
+                        let msg = format!("  #{}: {} (×{})", i + 1, addrs, stack.count);
+                        let pad = width.saturating_sub(msg.len() + 4);
+                        println!("│  {}{:>pad$} │", msg, "", pad = pad);
+                    }
+                }
+            }
+        }
+
+        // Basic heuristics for metrics not covered by TMA
         if let Some(mem) = snapshot.memory_metrics.as_ref() {
             if mem.page_faults_per_sec > 1000 {
-                println!("│  {} High page fault rate ({}/s) - consider increasing memory {:<19} │",
-                    "⚠".bright_yellow(),
-                    mem.page_faults_per_sec,
-                    ""
-                );
+                let msg = format!("High page fault rate ({}/s) — consider huge pages", mem.page_faults_per_sec);
+                let pad = width.saturating_sub(msg.len() + 5);
+                println!("│  {} {}{:>pad$} │", "⚠".bright_yellow(), msg, "", pad = pad);
             }
         }
 
-        if let Some(threads) = snapshot.thread_metrics.as_ref() {
-            if threads.active_threads < threads.total_threads / 2 {
-                println!("│  {} Thread pool underutilized ({}/{} active) {:<37} │",
-                    "⚡".bright_blue(),
-                    threads.active_threads,
-                    threads.total_threads,
-                    ""
-                );
-            }
+        // Region profiling results (if any regions were instrumented)
+        #[cfg(feature = "profiling")]
+        {
+            crate::RegionRegistry::global().print_report();
         }
 
         // Footer
         println!("╰{}╯", "─".repeat(width).bright_cyan());
         println!();
+    }
+
+    /// Export profiling data as JSON to a file.
+    pub fn export_json(&self, path: &std::path::Path) -> Result<(), String> {
+        let snapshot = self.collector.lock().snapshot();
+        #[allow(unused_mut)]
+        let mut doc = crate::export::json::ExportDocument::from_snapshot(snapshot);
+        #[cfg(feature = "profiling")]
+        {
+            doc = doc.with_regions();
+        }
+        doc.write_json(path)
+    }
+
+    /// Export profiling data as Chrome Trace to a file.
+    /// Open the resulting JSON in https://ui.perfetto.dev/
+    #[cfg(feature = "profiling")]
+    pub fn export_chrome_trace(&self, path: &std::path::Path) -> Result<(), String> {
+        crate::export::chrome_trace::write_chrome_trace(path)
     }
 }
 

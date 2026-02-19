@@ -67,17 +67,9 @@ impl StackProcessor {
 
     /// Get hot functions from stack samples
     pub fn get_hot_functions(&self, stacks: &[(Vec<String>, u64)], top_n: usize) -> Vec<HotFunction> {
-        // TODO: Aggregate by function
-        // - Count samples per function
-        // - Sort by count
-        // - Return top N
-        vec![
-            HotFunction {
-                name: "example::hot_function".to_string(),
-                samples: 1234,
-                percentage: 12.34,
-            },
-        ]
+        // TODO: Aggregate by function once eBPF stack collection is implemented
+        let _ = (stacks, top_n);
+        vec![]
     }
 }
 

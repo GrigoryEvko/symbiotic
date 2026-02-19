@@ -5,6 +5,7 @@
 pub mod phase_detection;
 pub mod bottleneck;
 pub mod contention;
+pub mod roofline;
 
 pub use phase_detection::PhaseDetector;
 pub use bottleneck::BottleneckAnalyzer;
@@ -36,16 +37,9 @@ impl Analyzer {
         }
     }
 
-    fn generate_recommendations(&self, profile: &crate::correlation::CorrelatedProfile) -> Vec<Recommendation> {
-        // TODO: Generate actionable recommendations
-        vec![
-            Recommendation {
-                severity: Severity::Warning,
-                category: Category::Memory,
-                message: "Memory bandwidth at 78% saturation - approaching limit".to_string(),
-                suggestion: "Consider data structure optimization or chunking".to_string(),
-            },
-        ]
+    fn generate_recommendations(&self, _profile: &crate::correlation::CorrelatedProfile) -> Vec<Recommendation> {
+        // TODO: Generate from bottleneck/contention analysis once CorrelatedProfile is populated
+        vec![]
     }
 }
 

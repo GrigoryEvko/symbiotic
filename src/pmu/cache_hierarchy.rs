@@ -1,177 +1,227 @@
-//! Hardware PMU collector for cache hierarchy metrics
+//! Cache hierarchy metrics collector using hardware PMU counters
 //!
-//! This module provides accurate cache statistics using perf_event_open:
-//! - L1D/L1I cache hits and misses
-//! - L2 unified cache statistics
-//! - L3/LLC (Last Level Cache) metrics
-//! - DTLB/ITLB (Translation Lookaside Buffer) statistics
-//! - Prefetch accuracy and coverage
+//! Collects L1D, LLC (L3), DTLB, ITLB via generic perf Cache events.
+//! L2 is attempted via CPU-specific raw events with graceful fallback.
 
-// TODO: Import perf-event crate
-// use perf_event::{Builder, Group, Counter};
-// use perf_event::events::{Cache, CacheOp, CacheResult, WhichCache};
+#[cfg(feature = "pmu")]
+use perf_event::events::{Cache, CacheId, CacheOp, CacheResult, Raw};
+#[cfg(feature = "pmu")]
+use perf_event::{Builder, Counter, Group};
 
-use std::sync::Arc;
-use parking_lot::Mutex;
+use crate::collectors::Collector;
+use crate::metrics::CollectorData;
+#[cfg(feature = "pmu")]
+use crate::metrics::CacheMetrics;
 
-/// Collects cache hierarchy metrics using hardware PMU counters
+/// Cache hierarchy collector using hardware PMU counter groups.
+///
+/// Each cache level gets its own perf counter group for atomic reads.
+/// Groups that fail to initialize (unsupported CPU, no permissions) are
+/// silently skipped — we report whatever the hardware gives us.
 pub struct CacheHierarchyCollector {
-    // TODO: Implement these fields:
+    #[cfg(feature = "pmu")]
+    l1d: Option<CacheGroup>,
+    #[cfg(feature = "pmu")]
+    llc: Option<CacheGroup>,
+    #[cfg(feature = "pmu")]
+    dtlb: Option<CacheGroup>,
+    #[cfg(feature = "pmu")]
+    itlb: Option<CacheGroup>,
+    #[cfg(feature = "pmu")]
+    l2_raw: Option<RawCacheGroup>,
+}
 
-    // /// Groups of cache counters for atomic reading
-    // cache_groups: Vec<CacheCounterGroup>,
+/// A pair of counters for (references, misses) in a single group
+#[cfg(feature = "pmu")]
+struct CacheGroup {
+    group: Group,
+    refs: Counter,
+    misses: Counter,
+}
 
-    // /// L1 Data cache counters
-    // l1d_group: CounterGroup,
-
-    // /// L1 Instruction cache counters
-    // l1i_group: CounterGroup,
-
-    // /// L2 unified cache counters (may need raw events)
-    // l2_group: CounterGroup,
-
-    // /// L3/LLC counters
-    // l3_group: CounterGroup,
-
-    // /// TLB counters (DTLB and ITLB)
-    // tlb_group: CounterGroup,
-
-    // /// Prefetch effectiveness counters (Intel specific)
-    // prefetch_group: Option<CounterGroup>,
-
-    // /// Buffer for reading results
-    // results_buffer: Vec<u64>,
+/// Raw event pair for L2 (CPU-specific encoding)
+#[cfg(feature = "pmu")]
+struct RawCacheGroup {
+    group: Group,
+    refs: Counter,
+    misses: Counter,
 }
 
 impl CacheHierarchyCollector {
     pub fn new() -> Result<Self, String> {
-        todo!("Initialize cache hierarchy collector")
+        #[cfg(not(feature = "pmu"))]
+        return Err("Enable 'pmu' feature for cache hierarchy counters".to_string());
 
-        // 1. Create L1D counter group
-        //    - L1D read accesses (references)
-        //    - L1D read misses
-        //    - Group for atomic reading
+        #[cfg(feature = "pmu")]
+        {
+            let l1d = Self::try_cache_group(CacheId::L1D);
+            let llc = Self::try_cache_group(CacheId::LL);
+            let dtlb = Self::try_cache_group(CacheId::DTLB);
+            let itlb = Self::try_cache_group(CacheId::ITLB);
+            let l2_raw = Self::try_l2_raw();
 
-        // 2. Create L1I counter group
-        //    - L1I read accesses
-        //    - L1I read misses
+            // At minimum we need L1D or LLC to be useful
+            if l1d.is_none() && llc.is_none() {
+                return Err("Could not open any cache counters (check perf_event_paranoid)".to_string());
+            }
 
-        // 3. Create L2 counter group (may need raw events)
-        //    - Intel: L2_RQSTS.ALL_DEMAND_DATA_RD (0xE124)
-        //    - Intel: L2_RQSTS.DEMAND_DATA_RD_MISS (0x2124)
-        //    - AMD: Different event codes
-
-        // 4. Create L3/LLC counter group
-        //    - LLC read accesses
-        //    - LLC read misses
-
-        // 5. Create TLB counter groups
-        //    - DTLB accesses and misses
-        //    - ITLB accesses and misses
-
-        // 6. Try to create prefetch counters (optional, Intel-specific)
-        //    - L2_RQSTS.ALL_PF (0xF824)
-        //    - L2_RQSTS.PF_HIT (0xD824)
+            Ok(Self { l1d, llc, dtlb, itlb, l2_raw })
+        }
     }
 
-    /// Start counting - enable all counter groups
-    pub fn start_counting(&mut self) -> Result<(), String> {
-        // TODO: Enable all counter groups
-        // for group in &mut self.cache_groups {
-        //     group.enable()?;
-        // }
-        Ok(())
+    #[cfg(feature = "pmu")]
+    fn try_cache_group(cache_id: CacheId) -> Option<CacheGroup> {
+        let mut group = Group::new().ok()?;
+
+        let refs_event = Cache {
+            which: cache_id,
+            operation: CacheOp::READ,
+            result: CacheResult::ACCESS,
+        };
+        let miss_event = Cache {
+            which: cache_id,
+            operation: CacheOp::READ,
+            result: CacheResult::MISS,
+        };
+
+        let refs = group.add(&Builder::new(refs_event)).ok()?;
+        let misses = group.add(&Builder::new(miss_event)).ok()?;
+        group.enable().ok()?;
+
+        Some(CacheGroup { group, refs, misses })
     }
 
-    /// Read all counters and calculate metrics
-    pub fn read_metrics(&mut self) -> Result<CacheHierarchyMetrics, String> {
-        todo!("Read and process cache metrics")
+    /// Try L2 via CPU-specific raw events (Intel Skylake+, AMD Zen 2+).
+    /// Returns None on non-x86 architectures (L2 generic events aren't available
+    /// via the perf Cache API, so we need vendor-specific raw codes).
+    #[cfg(feature = "pmu")]
+    fn try_l2_raw() -> Option<RawCacheGroup> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let vendor = crate::pmu::detect_cpu_vendor();
+            let (refs_code, miss_code) = match vendor {
+                crate::pmu::CpuVendor::Intel => (
+                    crate::pmu::intel_events::L2_RQSTS_ALL_DEMAND_DATA_RD,
+                    crate::pmu::intel_events::L2_RQSTS_DEMAND_DATA_RD_MISS,
+                ),
+                crate::pmu::CpuVendor::Amd => (
+                    crate::pmu::amd_events::L2_CACHE_ACCESSES_FROM_DC_MISSES,
+                    crate::pmu::amd_events::L2_CACHE_MISSES_FROM_DC_MISSES,
+                ),
+                _ => return None,
+            };
 
-        // 1. Read each counter group atomically
-        // 2. Calculate miss rates (misses / references * 100)
-        // 3. Estimate miss penalties in cycles
-        // 4. Calculate bandwidth impact (misses * cache_line_size)
-        // 5. Return structured metrics
+            let mut group = Group::new().ok()?;
+            let refs = group.add(&Builder::new(Raw::new(refs_code))).ok()?;
+            let misses = group.add(&Builder::new(Raw::new(miss_code))).ok()?;
+            group.enable().ok()?;
+
+            return Some(RawCacheGroup { group, refs, misses });
+        }
+
+        // aarch64 and other: L2 raw events not yet implemented
+        #[allow(unreachable_code)]
+        None
     }
 
-    /// Reset all counters to zero
-    pub fn reset(&mut self) -> Result<(), String> {
-        // TODO: Reset all counter groups
-        Ok(())
+    #[cfg(feature = "pmu")]
+    fn read_group(cg: &mut CacheGroup) -> (u64, u64) {
+        if let Ok(counts) = cg.group.read() {
+            let (en, rn) = match (counts.time_enabled(), counts.time_running()) {
+                (Some(e), Some(r)) => (e.as_nanos() as u64, r.as_nanos() as u64),
+                _ => (1, 1),
+            };
+            let scale = |v: u64| crate::pmu::scale_counter(v, en, rn);
+            let refs = scale(counts[&cg.refs]);
+            let misses = scale(counts[&cg.misses]);
+            let _ = cg.group.reset();
+            let _ = cg.group.enable();
+            (refs, misses)
+        } else {
+            (0, 0)
+        }
     }
 
-    // Helper methods for specific cache levels
-    fn setup_l1d_counters(&mut self) -> Result<(), String> {
-        // TODO: Create L1D counter group using perf_event::Builder
-        // let l1d_access = Builder::new()
-        //     .kind(Cache {
-        //         which: WhichCache::L1D,
-        //         operation: CacheOp::Read,
-        //         result: CacheResult::Access,
-        //     })
-        //     .build()?;
-        Ok(())
-    }
-
-    fn setup_l2_counters(&mut self) -> Result<(), String> {
-        // TODO: L2 often needs raw PMU events for accuracy
-        // Intel Skylake+ specific:
-        // const L2_RQSTS_ALL_DEMAND_DATA_RD: u64 = 0xE124;
-        // const L2_RQSTS_DEMAND_DATA_RD_MISS: u64 = 0x2124;
-        Ok(())
-    }
-
-    fn setup_l3_counters(&mut self) -> Result<(), String> {
-        // TODO: LLC (Last Level Cache) counters
-        // Usually available via generic cache events
-        Ok(())
-    }
-
-    fn setup_tlb_counters(&mut self) -> Result<(), String> {
-        // TODO: TLB miss tracking is critical for huge pages
-        // DTLB and ITLB separate groups
-        Ok(())
-    }
-
-    fn setup_prefetch_counters(&mut self) -> Result<(), String> {
-        // TODO: Intel-specific prefetch effectiveness
-        // Helps understand if prefetching is working
-        Ok(())
+    #[cfg(feature = "pmu")]
+    fn read_raw_group(rg: &mut RawCacheGroup) -> (u64, u64) {
+        if let Ok(counts) = rg.group.read() {
+            let (en, rn) = match (counts.time_enabled(), counts.time_running()) {
+                (Some(e), Some(r)) => (e.as_nanos() as u64, r.as_nanos() as u64),
+                _ => (1, 1),
+            };
+            let scale = |v: u64| crate::pmu::scale_counter(v, en, rn);
+            let refs = scale(counts[&rg.refs]);
+            let misses = scale(counts[&rg.misses]);
+            let _ = rg.group.reset();
+            let _ = rg.group.enable();
+            (refs, misses)
+        } else {
+            (0, 0)
+        }
     }
 }
 
-/// Structured cache hierarchy metrics
-#[derive(Clone, Debug, Default)]
-pub struct CacheHierarchyMetrics {
-    pub l1d: CacheLevelMetrics,
-    pub l1i: CacheLevelMetrics,
-    pub l2: CacheLevelMetrics,
-    pub l3: CacheLevelMetrics,
-    pub dtlb: CacheLevelMetrics,
-    pub itlb: CacheLevelMetrics,
-    pub prefetch: PrefetchMetrics,
+#[cfg(feature = "pmu")]
+fn miss_rate(refs: u64, misses: u64) -> f64 {
+    if refs > 0 { (misses as f64 / refs as f64) * 100.0 } else { 0.0 }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct CacheLevelMetrics {
-    pub references: u64,
-    pub misses: u64,
-    pub miss_rate: f64,
-    pub miss_penalty_cycles: u64,
-    pub bandwidth_impact_gb: f64,
-}
+impl Collector for CacheHierarchyCollector {
+    fn collect(&mut self) -> Result<CollectorData, String> {
+        #[cfg(feature = "pmu")]
+        {
+            let (l1d_refs, l1d_misses) = self.l1d.as_mut()
+                .map(|g| Self::read_group(g)).unwrap_or((0, 0));
+            let (llc_refs, llc_misses) = self.llc.as_mut()
+                .map(|g| Self::read_group(g)).unwrap_or((0, 0));
+            let (dtlb_refs, dtlb_misses) = self.dtlb.as_mut()
+                .map(|g| Self::read_group(g)).unwrap_or((0, 0));
+            let (itlb_refs, itlb_misses) = self.itlb.as_mut()
+                .map(|g| Self::read_group(g)).unwrap_or((0, 0));
+            let (l2_refs, l2_misses) = self.l2_raw.as_mut()
+                .map(|g| Self::read_raw_group(g)).unwrap_or((0, 0));
 
-#[derive(Clone, Debug, Default)]
-pub struct PrefetchMetrics {
-    pub accuracy_percent: f64,
-    pub coverage_percent: f64,
-    pub useful_prefetches: u64,
-    pub useless_prefetches: u64,
-}
+            let metrics = CacheMetrics {
+                l1d_refs,
+                l1d_misses,
+                l1d_miss_rate: miss_rate(l1d_refs, l1d_misses),
+                l1i_refs: 0,    // L1I read access generic events often not supported
+                l1i_misses: 0,
+                l1i_miss_rate: 0.0,
+                l2_refs,
+                l2_misses,
+                l2_miss_rate: miss_rate(l2_refs, l2_misses),
+                l3_refs: llc_refs,
+                l3_misses: llc_misses,
+                l3_miss_rate: miss_rate(llc_refs, llc_misses),
+                dtlb_refs,
+                dtlb_misses,
+                dtlb_miss_rate: miss_rate(dtlb_refs, dtlb_misses),
+                itlb_refs,
+                itlb_misses,
+                itlb_miss_rate: miss_rate(itlb_refs, itlb_misses),
+                prefetch_accuracy: 0.0,
+                prefetch_coverage: 0.0,
+            };
+            return Ok(CollectorData::Cache(metrics));
+        }
 
-// TODO: Implement Display for pretty printing
-// impl fmt::Display for CacheHierarchyMetrics {
-//     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-//         // Format as beautiful table with color coding
-//     }
-// }
+        #[cfg(not(feature = "pmu"))]
+        Err("Enable 'pmu' feature for cache hierarchy counters".to_string())
+    }
+
+    fn name(&self) -> &'static str {
+        "cache_hierarchy"
+    }
+
+    fn reset(&mut self) {
+        #[cfg(feature = "pmu")]
+        {
+            if let Some(g) = self.l1d.as_mut() { let _ = g.group.reset(); let _ = g.group.enable(); }
+            if let Some(g) = self.llc.as_mut() { let _ = g.group.reset(); let _ = g.group.enable(); }
+            if let Some(g) = self.dtlb.as_mut() { let _ = g.group.reset(); let _ = g.group.enable(); }
+            if let Some(g) = self.itlb.as_mut() { let _ = g.group.reset(); let _ = g.group.enable(); }
+            if let Some(g) = self.l2_raw.as_mut() { let _ = g.group.reset(); let _ = g.group.enable(); }
+        }
+    }
+}

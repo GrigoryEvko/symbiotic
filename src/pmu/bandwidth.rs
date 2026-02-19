@@ -7,7 +7,7 @@
 //! - Correlation with workload phases
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 use parking_lot::Mutex;
@@ -141,9 +141,9 @@ impl BandwidthCollector {
             peak_read_gb_s: max_read,
             peak_write_gb_s: max_write,
 
-            // Platform-specific limits (DDR4-3200 dual channel theoretical)
-            theoretical_max_gb_s: 51.2,
-            saturation_percent: ((avg_read + avg_write) / 51.2) * 100.0,
+            // Theoretical max requires DMI/SMBIOS data — report 0 when unknown
+            theoretical_max_gb_s: 0.0,
+            saturation_percent: 0.0,
 
             numa_local_gb_s: recent.iter().map(|s| s.numa_local_gb_s).sum::<f64>() / recent.len() as f64,
             numa_remote_gb_s: recent.iter().map(|s| s.numa_remote_gb_s).sum::<f64>() / recent.len() as f64,
@@ -349,7 +349,7 @@ fn get_isolated_cpus() -> Result<Vec<usize>, String> {
     Ok(vec![])  // Placeholder
 }
 
-fn set_thread_affinity(cpu: usize) {
+fn set_thread_affinity(_cpu: usize) {
     // Use libc::sched_setaffinity to pin thread
     // This ensures consistent sampling timing
 }

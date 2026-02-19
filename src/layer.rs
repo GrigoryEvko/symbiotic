@@ -140,8 +140,8 @@ impl ProfilingLayer {
         Err("Not yet implemented".to_string())
     }
 
-    /// Dump a heap flamegraph in SVG format (requires jemalloc and flamegraph features)
-    #[cfg(all(feature = "jemalloc", feature = "flamegraph"))]
+    /// Dump a heap flamegraph in SVG format (requires jemalloc feature)
+    #[cfg(feature = "jemalloc")]
     pub async fn dump_heap_flamegraph(&self) -> Result<Vec<u8>, String> {
         Err("Not yet implemented".to_string())
     }

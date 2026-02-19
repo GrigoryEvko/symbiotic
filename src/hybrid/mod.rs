@@ -9,7 +9,7 @@ pub use profiler::{HybridProfiler, ProfileConfig, ProfileResults as ProfileResul
 /// Unified profiling coordinator
 pub struct ProfileCoordinator {
     _ebpf: Option<crate::ebpf::EbpfProfiler>,
-    _pmu: Option<crate::pmu::PmuCoordinator>,
+    _pmu: Option<crate::pmu::GlobalCounters>,
     _correlation: crate::correlation::CorrelationEngine,
 }
 

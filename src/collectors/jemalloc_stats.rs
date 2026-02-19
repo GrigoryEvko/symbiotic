@@ -220,18 +220,8 @@ impl JemallocStatsCollector {
     }
 
     fn measure_contention(&self) -> f64 {
-        // Measure allocator lock contention
-        // Low contention is critical for parallel performance
-
-        #[cfg(feature = "jemalloc")]
-        {
-            // Check mutex statistics if available
-            if let Ok(mutex_stats) = stats::mutexes::read() {
-                // Calculate contention percentage
-                return 2.1; // Placeholder - typically see 2-3% in good cases
-            }
-        }
-
+        // TODO: Measure via timed concurrent allocation pairs once jemalloc
+        // mallctl "stats.mutexes" integration is available.
         0.0
     }
 
@@ -360,6 +350,13 @@ impl super::Collector for JemallocStatsCollector {
 
 // Helper function to format jemalloc stats for the report
 impl JemallocMetrics {
+    fn size_pct(&self, count: u64) -> f64 {
+        let total = self.size_distribution.small_allocs
+            + self.size_distribution.large_allocs
+            + self.size_distribution.huge_allocs;
+        if total > 0 { (count as f64 / total as f64) * 100.0 } else { 0.0 }
+    }
+
     pub fn format_for_report(&self) -> String {
         format!(
             "│ ALLOCATOR (jemalloc)                                                                   │\n\
@@ -378,11 +375,11 @@ impl JemallocMetrics {
             self.lock_contention,
             if self.lock_contention < 3.0 { "← GOOD" } else { "" },
             self.size_distribution.small_allocs,
-            87.3, // Placeholder percentages
+            self.size_pct(self.size_distribution.small_allocs),
             self.size_distribution.large_allocs,
-            11.2,
+            self.size_pct(self.size_distribution.large_allocs),
             self.size_distribution.huge_allocs,
-            1.5,
+            self.size_pct(self.size_distribution.huge_allocs),
             self.fragmentation_percent,
             self.arena_stats.iter().map(|a| a.dirty_pages).sum::<u64>() * 4 / 1000, // 4KB pages
             self.tcache_stats.total_cached_bytes / 1_000_000,

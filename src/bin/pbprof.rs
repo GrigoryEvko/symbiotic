@@ -1,195 +1,76 @@
-//! pbprof - CLI tool for profiling Polars benchmarks
+//! pbprof — CLI tool for deep-inspector profiling
 //!
 //! Usage:
-//!   pbprof cargo bench
-//!   pbprof --frequency 1000 cargo bench --bench my_benchmark
-//!   pbprof --output json cargo test --release
+//!   pbprof tui                    — launch interactive TUI dashboard
+//!   pbprof report                 — profile self and print report
+//!   pbprof run -- cargo bench     — profile a command (TODO)
 
-use colored::Colorize;
-
-/// High-detail profiler for Polars benchmarks
-#[derive(Debug)]
-// #[derive(Parser)]
-// #[command(name = "pbprof")]
-// #[command(about = "Profile Polars benchmarks with hardware metrics")]
-struct Args {
-    // /// The cargo command to run
-    // #[arg(value_name = "COMMAND", trailing_var_arg = true)]
-    // cargo_args: Vec<String>,
-
-    // /// Sampling frequency in Hz (default: 1000Hz)
-    // #[arg(short = 'f', long, default_value = "1000")]
-    // frequency: u32,
-
-    // /// Output format
-    // #[arg(short = 'o', long, value_enum, default_value = "pretty")]
-    // output: OutputFormat,
-
-    // /// Enable privileged mode (requires sudo)
-    // #[arg(long)]
-    // privileged: bool,
-
-    // /// Filter to specific process name
-    // #[arg(long)]
-    // process_filter: Option<String>,
-
-    // /// Save profile data to file
-    // #[arg(long)]
-    // save: Option<String>,
-
-    // /// Verbose output
-    // #[arg(short = 'v', long)]
-    // verbose: bool,
-}
-
-// #[derive(Clone, Debug, ValueEnum)]
-enum OutputFormat {
-    Pretty,      // Beautiful terminal output
-    Json,        // Machine-readable JSON
-    Flamegraph,  // Generate flamegraph SVG
-    Csv,         // CSV for analysis
-}
+use deep_inspector::bench_integration::BenchProfiler;
+#[cfg(feature = "tui")]
+use deep_inspector::ProfilerConfig;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // TODO: Parse command line arguments
-    // let args = Args::parse();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
 
-    // TODO: Check permissions
-    check_permissions()?;
+    match cmd {
+        #[cfg(feature = "tui")]
+        "tui" => {
+            let config = ProfilerConfig::default();
+            let manager = deep_inspector::collectors::CollectorManager::new(&config);
+            deep_inspector::tui::run(manager)?;
+        }
 
-    // TODO: Initialize profiler configuration
-    // let config = ProfileConfig {
-    //     sampling_frequency_hz: args.frequency,
-    //     enable_ebpf: true,
-    //     enable_pmu: true,
-    //     enable_tracing: true,
-    //     overhead_target_percent: 5.0,  // Allow up to 5% overhead
-    // };
+        "report" => {
+            let profiler = BenchProfiler::new("pbprof-self");
+            // Do some work so there's something to profile
+            let mut sum = 0.0f64;
+            for i in 0..5_000_000u64 {
+                sum += (i as f64).sqrt();
+            }
+            std::hint::black_box(sum);
 
-    // TODO: Create hybrid profiler
-    // let mut profiler = HybridProfiler::new(config)?;
+            // Check for --json or --trace flags
+            if let Some(path) = args.get(1) {
+                if path == "--json" {
+                    let out = args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/deep-inspector.json");
+                    if let Err(e) = profiler.export_json(std::path::Path::new(out)) {
+                        eprintln!("JSON export failed: {}", e);
+                    } else {
+                        eprintln!("Exported JSON to {}", out);
+                    }
+                }
+                #[cfg(feature = "profiling")]
+                if path == "--trace" {
+                    let out = args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/deep-inspector-trace.json");
+                    if let Err(e) = profiler.export_chrome_trace(std::path::Path::new(out)) {
+                        eprintln!("Chrome trace export failed: {}", e);
+                    } else {
+                        eprintln!("Exported Chrome trace to {} — open in https://ui.perfetto.dev/", out);
+                    }
+                }
+            }
 
-    // TODO: Build cargo command
-    // let mut cmd = Command::new("cargo");
-    // cmd.args(&args.cargo_args);
-    // cmd.env("CARGO_PROFILE_BENCH_DEBUG", "true");  // Keep symbols
+            drop(profiler); // triggers report
+        }
 
-    // TODO: Show starting message
-    println!("{}", "═══ Polars Benchmark Profiler ═══".bright_cyan().bold());
-    println!("Sampling at {} Hz", "1000".bright_yellow());
-    println!("Target overhead: {}%", "< 5".bright_green());
-    println!();
-
-    // TODO: Start profiling
-    // let progress = create_progress_bar();
-    // profiler.start()?;
-
-    // TODO: Run cargo command
-    println!("Running: cargo {}", "bench".bright_white());
-    // let start = Instant::now();
-    // let mut child = cmd.spawn()?;
-    // let pid = child.id();
-
-    // TODO: Attach to process
-    // profiler.attach_to_process(pid)?;
-
-    // TODO: Monitor progress
-    // while !child.try_wait()?.is_some() {
-    //     progress.tick();
-    //     std::thread::sleep(Duration::from_millis(100));
-    // }
-    // let duration = start.elapsed();
-
-    // TODO: Stop profiling and collect results
-    // progress.finish_and_clear();
-    // let profile = profiler.stop()?;
-
-    // TODO: Generate report based on output format
-    // match args.output {
-    //     OutputFormat::Pretty => {
-    //         println!("{}", generate_pretty_report(&profile));
-    //     }
-    //     OutputFormat::Json => {
-    //         println!("{}", serde_json::to_string_pretty(&profile)?);
-    //     }
-    //     OutputFormat::Flamegraph => {
-    //         generate_flamegraph(&profile, "flamegraph.svg")?;
-    //         println!("Flamegraph saved to flamegraph.svg");
-    //     }
-    //     OutputFormat::Csv => {
-    //         generate_csv(&profile, "profile.csv")?;
-    //         println!("Profile data saved to profile.csv");
-    //     }
-    // }
-
-    // TODO: Save raw profile data if requested
-    // if let Some(path) = args.save {
-    //     profile.save_to_file(&path)?;
-    //     println!("Profile data saved to {}", path);
-    // }
+        "help" | "--help" | "-h" | _ => {
+            eprintln!("deep-inspector profiler CLI");
+            eprintln!();
+            eprintln!("USAGE:");
+            eprintln!("  pbprof <COMMAND> [OPTIONS]");
+            eprintln!();
+            eprintln!("COMMANDS:");
+            #[cfg(feature = "tui")]
+            eprintln!("  tui                   Launch interactive TUI dashboard");
+            #[cfg(not(feature = "tui"))]
+            eprintln!("  tui                   (enable 'tui' feature to use)");
+            eprintln!("  report                Profile self and print report");
+            eprintln!("  report --json [PATH]  Export JSON to file");
+            eprintln!("  report --trace [PATH] Export Chrome trace (open in Perfetto)");
+            eprintln!("  help                  Show this help");
+        }
+    }
 
     Ok(())
-}
-
-fn check_permissions() -> Result<(), String> {
-    // TODO: Check for required capabilities
-    // - CAP_SYS_ADMIN for eBPF
-    // - CAP_PERFMON for PMU access
-    // - Suggest running with sudo if needed
-
-    // Example check:
-    // if !has_cap_sys_admin()? {
-    //     eprintln!("{}", "Warning: eBPF requires CAP_SYS_ADMIN".yellow());
-    //     eprintln!("Try: sudo setcap cap_sys_admin=ep {}",
-    //               std::env::current_exe()?.display());
-    // }
-
-    Ok(())
-}
-
-// fn create_progress_bar() -> ProgressBar {
-//     // TODO: Create nice progress bar
-//     // let pb = ProgressBar::new_spinner();
-//     // pb.set_style(
-//     //     ProgressStyle::default_spinner()
-//     //         .template("{spinner:.green} {msg} [{elapsed}]")
-//     //         .unwrap()
-//     // );
-//     // pb.set_message("Profiling...");
-//     // pb
-//
-//     todo!("Create progress bar")
-// }
-
-fn generate_pretty_report(profile: &ProfileData) -> String {
-    todo!("Generate beautiful report")
-
-    // Should include:
-    // 1. Summary statistics
-    // 2. Cache hierarchy table
-    // 3. Memory bandwidth graph
-    // 4. Thread pool visualization
-    // 5. Hot functions list
-    // 6. SIMD utilization
-    // 7. Bottleneck analysis
-    // 8. Suggestions
-}
-
-fn generate_flamegraph(profile: &ProfileData, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-    todo!("Generate flamegraph SVG")
-
-    // 1. Convert stack samples to flamegraph format
-    // 2. Use inferno crate to generate SVG
-    // 3. Annotate with cache miss attribution
-}
-
-fn generate_csv(profile: &ProfileData, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-    todo!("Export profile data as CSV")
-
-    // Export timeline data for analysis in Excel/pandas
-}
-
-// Placeholder for profile data
-struct ProfileData {
-    // TODO: Define actual structure
 }

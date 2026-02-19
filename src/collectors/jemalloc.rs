@@ -51,7 +51,7 @@ impl JemallocCollector {
             .map_err(|e| format!("Failed to dump profile: {}", e))
     }
 
-    #[cfg(all(feature = "jemalloc", feature = "flamegraph"))]
+    #[cfg(feature = "jemalloc")]
     pub async fn dump_flamegraph(&self) -> Result<Vec<u8>, String> {
         if !self.prof_enabled {
             return Err("jemalloc profiling not enabled".to_string());

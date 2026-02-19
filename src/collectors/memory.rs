@@ -76,6 +76,19 @@ impl MemoryCollector {
 
 }
 
+/// Read total physical memory from /proc/meminfo (returns bytes)
+pub fn total_memory_bytes() -> u64 {
+    fs::read_to_string("/proc/meminfo").ok()
+        .and_then(|content| {
+            content.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|kb| kb.parse::<u64>().ok())
+                .map(|kb| kb * 1024)
+        })
+        .unwrap_or(0)
+}
+
 #[derive(Default)]
 struct StatusInfo {
     vm_size: u64,  // kB

@@ -1,4 +1,9 @@
 //! Collectors for various performance metrics
+//!
+//! Two kinds of collectors:
+//! - **OS collectors** (CPU, memory, IO, threads): read /proc, work from any thread
+//! - **PMU collectors** (pipeline, cache, SIMD): perf counters are per-thread,
+//!   must be created AND read on the profiled thread
 
 pub mod cpu;
 pub mod memory;
@@ -12,6 +17,7 @@ pub mod jemalloc;
 #[cfg(feature = "jemalloc")]
 pub mod jemalloc_stats;
 pub mod perf;
+pub mod offcpu;
 
 // New improved collectors using proven crates
 pub mod sysinfo_cpu;
@@ -20,7 +26,6 @@ pub mod pprof;
 
 use crate::ProfilerConfig;
 pub use crate::metrics::CollectorData;
-use crate::metrics::{CpuMetrics, MemoryMetrics, ThreadMetrics};
 use crate::bench_integration::BenchSnapshot;
 use hashbrown::HashMap;
 use std::collections::VecDeque;
@@ -30,9 +35,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
-/// Manages all collectors
+/// Manages all collectors.
+///
+/// OS collectors (CPU, memory, IO, threads) run on a background sampling thread.
+/// PMU collectors (pipeline, cache, SIMD) are held separately and read on the
+/// **caller's thread** in `snapshot()` — because Linux perf counters are per-thread.
 pub struct CollectorManager {
-    collectors: Arc<Mutex<Vec<Box<dyn Collector>>>>,
+    /// OS-level collectors — safe to read from any thread
+    os_collectors: Arc<Mutex<Vec<Box<dyn Collector>>>>,
+    /// PMU collectors — MUST be read on the thread that created them
+    #[cfg(feature = "pmu")]
+    pmu_collectors: Vec<Box<dyn Collector>>,
     config: ProfilerConfig,
     sampling_thread: Option<JoinHandle<()>>,
     running: Arc<AtomicBool>,
@@ -42,42 +55,60 @@ pub struct CollectorManager {
 impl CollectorManager {
     /// Create new collector manager
     pub fn new(config: &ProfilerConfig) -> Self {
-        let mut collectors: Vec<Box<dyn Collector>> = Vec::new();
+        let mut os_collectors: Vec<Box<dyn Collector>> = Vec::new();
 
-        // Use original cpu collector that actually works
-        collectors.push(Box::new(cpu::CpuCollector::new()));
+        os_collectors.push(Box::new(cpu::CpuCollector::new()));
+        os_collectors.push(Box::new(memory::MemoryCollector::new()));
+        os_collectors.push(Box::new(io::IoCollector::new()));
 
-        // Still use old memory collector for now (TODO: replace with sysinfo)
-        collectors.push(Box::new(memory::MemoryCollector::new()));
-
-        // Add I/O statistics
-        collectors.push(Box::new(io::IoCollector::new()));
-
-        // Use original thread_cpu collector
         if config.enable_threads {
-            collectors.push(Box::new(thread_cpu::ThreadCpuCollector::new()));
+            os_collectors.push(Box::new(thread_cpu::ThreadCpuCollector::new()));
         }
 
-        // Add pprof for hot function profiling - THIS WILL SHOW WHERE CPU GOES!
-        if let Ok(pprof) = pprof::PprofCollector::new(100) {  // 100Hz sampling
-            collectors.push(Box::new(pprof));
+        if let Ok(pprof) = pprof::PprofCollector::new(100) {
+            os_collectors.push(Box::new(pprof));
         }
 
         #[cfg(feature = "jemalloc")]
         if config.enable_jemalloc {
             if let Ok(jemalloc) = jemalloc::JemallocCollector::new() {
-                collectors.push(Box::new(jemalloc));
+                os_collectors.push(Box::new(jemalloc));
             }
         }
 
-        if config.enable_perf {
-            if let Ok(perf) = perf::PerfCollector::new() {
-                collectors.push(Box::new(perf));
+        // PMU collectors: created here (on the profiled thread), will be
+        // read here too (in snapshot/collect_all). Never touched by sampling thread.
+        #[cfg(feature = "pmu")]
+        let pmu_collectors = {
+            let mut pmu: Vec<Box<dyn Collector>> = Vec::new();
+            if config.enable_perf {
+                use crate::pmu::{pipeline, cache_hierarchy, simd};
+
+                match pipeline::PipelineCollector::new() {
+                    Ok(pipe) => pmu.push(Box::new(pipe)),
+                    Err(e) => eprintln!("[deep-inspector] Pipeline PMU: {}", e),
+                }
+                match cache_hierarchy::CacheHierarchyCollector::new() {
+                    Ok(cache) => pmu.push(Box::new(cache)),
+                    Err(e) => eprintln!("[deep-inspector] Cache PMU: {}", e),
+                }
+                match simd::SimdCollector::new() {
+                    Ok(simd) => pmu.push(Box::new(simd)),
+                    Err(e) => eprintln!("[deep-inspector] SIMD PMU: {}", e),
+                }
+
+                match offcpu::OffCpuCollector::new() {
+                    Ok(offcpu) => pmu.push(Box::new(offcpu)),
+                    Err(e) => eprintln!("[deep-inspector] Off-CPU: {}", e),
+                }
             }
-        }
+            pmu
+        };
 
         Self {
-            collectors: Arc::new(Mutex::new(collectors)),
+            os_collectors: Arc::new(Mutex::new(os_collectors)),
+            #[cfg(feature = "pmu")]
+            pmu_collectors,
             config: config.clone(),
             sampling_thread: None,
             running: Arc::new(AtomicBool::new(false)),
@@ -85,60 +116,58 @@ impl CollectorManager {
         }
     }
 
-    /// Start all collectors
+    /// Start background sampling of OS collectors
     pub fn start_all(&mut self) -> Result<(), String> {
         if self.running.load(Ordering::SeqCst) {
-            return Ok(()); // Already running
+            return Ok(());
         }
-
         self.running.store(true, Ordering::SeqCst);
-
-        // Clear old samples
         self.samples.lock().clear();
 
-        // Do an initial sample to establish baseline
+        // Initial baseline for OS collectors
         {
-            let mut collectors = self.collectors.lock();
+            let mut collectors = self.os_collectors.lock();
             for collector in collectors.iter_mut() {
-                let _ = collector.collect(); // Initial sample for baseline
+                let _ = collector.collect();
             }
         }
 
-        // Clone Arc references for the thread
-        let collectors = Arc::clone(&self.collectors);
+        // Initial baseline for PMU collectors (on THIS thread — the profiled thread)
+        #[cfg(feature = "pmu")]
+        for collector in self.pmu_collectors.iter_mut() {
+            let _ = collector.collect();
+        }
+
+        // Background sampling thread — OS collectors only
+        let collectors = Arc::clone(&self.os_collectors);
         let running = Arc::clone(&self.running);
         let samples = Arc::clone(&self.samples);
         let interval_ms = self.config.sample_interval_ms;
 
-        // Spawn sampling thread
         let handle = thread::spawn(move || {
             let interval = Duration::from_millis(interval_ms);
 
             while running.load(Ordering::SeqCst) {
                 let sample_start = Instant::now();
 
-                // Collect from all collectors
                 let mut current_sample = HashMap::new();
                 {
-                    let mut collectors_guard = collectors.lock();
-                    for collector in collectors_guard.iter_mut() {
+                    let mut guard = collectors.lock();
+                    for collector in guard.iter_mut() {
                         if let Ok(data) = collector.collect() {
                             current_sample.insert(collector.name().to_string(), data);
                         }
                     }
                 }
 
-                // Store the sample
                 {
-                    let mut samples_guard = samples.lock();
-                    // Keep only last 10000 samples to avoid unbounded memory growth
-                    if samples_guard.len() > 10000 {
-                        samples_guard.pop_front();
+                    let mut guard = samples.lock();
+                    if guard.len() > 10000 {
+                        guard.pop_front();
                     }
-                    samples_guard.push_back(current_sample);
+                    guard.push_back(current_sample);
                 }
 
-                // Sleep for the remaining interval time
                 let elapsed = sample_start.elapsed();
                 if elapsed < interval {
                     thread::sleep(interval - elapsed);
@@ -150,7 +179,7 @@ impl CollectorManager {
         Ok(())
     }
 
-    /// Stop all collectors
+    /// Stop background sampling
     pub fn stop_all(&mut self) {
         self.running.store(false, Ordering::SeqCst);
 
@@ -159,12 +188,20 @@ impl CollectorManager {
         }
     }
 
-    /// Collect from all collectors
+    /// Collect from all collectors (call from profiled thread for PMU accuracy)
     pub fn collect_all(&mut self) -> HashMap<String, CollectorData> {
         let mut results = HashMap::new();
 
-        let mut collectors = self.collectors.lock();
-        for collector in collectors.iter_mut() {
+        let mut os = self.os_collectors.lock();
+        for collector in os.iter_mut() {
+            if let Ok(data) = collector.collect() {
+                results.insert(collector.name().to_string(), data);
+            }
+        }
+        drop(os);
+
+        #[cfg(feature = "pmu")]
+        for collector in self.pmu_collectors.iter_mut() {
             if let Ok(data) = collector.collect() {
                 results.insert(collector.name().to_string(), data);
             }
@@ -173,41 +210,85 @@ impl CollectorManager {
         results
     }
 
-    /// Get a snapshot of current metrics
+    /// Get a snapshot of current metrics.
+    ///
+    /// **MUST be called from the profiled thread** for PMU counters to work.
+    /// OS metrics come from the background sampling thread's latest sample;
+    /// PMU metrics are read fresh right here on the calling thread.
     pub fn snapshot(&mut self) -> BenchSnapshot {
-        // Get the latest samples
-        let samples_guard = self.samples.lock();
-
         let mut snapshot = BenchSnapshot {
             cpu_metrics: None,
             memory_metrics: None,
             thread_metrics: None,
             jemalloc_metrics: None,
+            pipeline_metrics: None,
+            cache_metrics: None,
+            simd_metrics: None,
+            hot_functions: None,
+            offcpu_metrics: None,
         };
 
-        // If we have samples, use the latest one
-        // In the future, we could average over multiple samples
-        if let Some(latest_sample) = samples_guard.back() {
-            for (_name, collector_data) in latest_sample.iter() {
+        fn populate(snapshot: &mut BenchSnapshot, data: &HashMap<String, CollectorData>) {
+            for (_name, collector_data) in data.iter() {
                 match collector_data {
-                    CollectorData::Cpu(metrics) => snapshot.cpu_metrics = Some(metrics.clone()),
-                    CollectorData::Memory(metrics) => snapshot.memory_metrics = Some(metrics.clone()),
-                    CollectorData::Threads(metrics) => snapshot.thread_metrics = Some(metrics.clone()),
-                    CollectorData::Jemalloc(metrics) => snapshot.jemalloc_metrics = Some(metrics.clone()),
-                    _ => {} // Ignore other types for now
+                    CollectorData::Cpu(m) => snapshot.cpu_metrics = Some(m.clone()),
+                    CollectorData::Memory(m) => snapshot.memory_metrics = Some(m.clone()),
+                    CollectorData::Threads(m) => snapshot.thread_metrics = Some(m.clone()),
+                    CollectorData::Jemalloc(m) => snapshot.jemalloc_metrics = Some(m.clone()),
+                    CollectorData::Pipeline(m) => snapshot.pipeline_metrics = Some(m.clone()),
+                    CollectorData::Cache(m) => snapshot.cache_metrics = Some(m.clone()),
+                    CollectorData::Simd(m) => snapshot.simd_metrics = Some(m.clone()),
+                    CollectorData::HotFunctions(fns) if !fns.is_empty() => {
+                        snapshot.hot_functions = Some(fns.clone());
+                    }
+                    CollectorData::OffCpu(m) => snapshot.offcpu_metrics = Some(m.clone()),
+                    _ => {}
                 }
             }
-        } else {
-            // If no samples yet, do a single collection
-            drop(samples_guard); // Release lock
-            let data = self.collect_all();
-            for (_name, collector_data) in data {
-                match collector_data {
-                    CollectorData::Cpu(metrics) => snapshot.cpu_metrics = Some(metrics),
-                    CollectorData::Memory(metrics) => snapshot.memory_metrics = Some(metrics),
-                    CollectorData::Threads(metrics) => snapshot.thread_metrics = Some(metrics),
-                    CollectorData::Jemalloc(metrics) => snapshot.jemalloc_metrics = Some(metrics),
-                    _ => {} // Ignore other types for now
+        }
+
+        // OS metrics: from the latest background sample
+        {
+            let guard = self.samples.lock();
+            if let Some(latest) = guard.back() {
+                populate(&mut snapshot, latest);
+            }
+        }
+
+        // PMU metrics: read NOW on the caller's thread (this is the profiled thread)
+        #[cfg(feature = "pmu")]
+        for collector in self.pmu_collectors.iter_mut() {
+            if let Ok(data) = collector.collect() {
+                match data {
+                    CollectorData::Pipeline(m) => snapshot.pipeline_metrics = Some(m),
+                    CollectorData::Cache(m) => snapshot.cache_metrics = Some(m),
+                    CollectorData::Simd(m) => snapshot.simd_metrics = Some(m),
+                    _ => {}
+                }
+            }
+        }
+
+        // Fallback: if no background samples yet, collect OS metrics directly
+        if snapshot.cpu_metrics.is_none() {
+            let mut os = self.os_collectors.lock();
+            for collector in os.iter_mut() {
+                if let Ok(data) = collector.collect() {
+                    match &data {
+                        CollectorData::Cpu(_) if snapshot.cpu_metrics.is_none() => {
+                            populate(&mut snapshot, &{
+                                let mut m = HashMap::new();
+                                m.insert(collector.name().to_string(), data);
+                                m
+                            });
+                        }
+                        _ => {
+                            populate(&mut snapshot, &{
+                                let mut m = HashMap::new();
+                                m.insert(collector.name().to_string(), data);
+                                m
+                            });
+                        }
+                    }
                 }
             }
         }

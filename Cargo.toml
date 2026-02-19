@@ -91,10 +91,12 @@ optional = true
 [features]
 default = []
 pmu = ["dep:perf-event2"]
+profiling = ["pmu"]
+alloc-track = []
 jemalloc = ["dep:tikv-jemalloc-ctl"]
 tui = ["dep:ratatui", "dep:crossterm"]
 cli = ["dep:clap", "tui"]
-full = ["pmu", "jemalloc"]
+full = ["profiling", "jemalloc", "alloc-track", "tui"]
 
 [dev-dependencies]
 rand = "0.8"
