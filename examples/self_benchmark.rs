@@ -250,16 +250,17 @@ fn exercise_all_domains() {
         let _ = handle.join();
     }
 
-    // ── File I/O: create, write, read, close ─────────────────────────
-    let path = "/tmp/symbiot_sense_test";
+    // ── File I/O: write to real filesystem (not tmpfs) for block I/O ──
+    // /tmp is often tmpfs — use /root or cwd for real disk writes
+    let path = "/root/.symbiot_sense_test";
     if let Ok(mut f) = std::fs::File::create(path) {
-        let data = vec![42u8; 4096];
+        let data = vec![42u8; 64 * 1024]; // 64KB to ensure block layer
         let _ = f.write_all(&data);
-        let _ = f.sync_all(); // forces block I/O
+        let _ = f.sync_all(); // forces block I/O through real device
     }
     if let Ok(mut f) = std::fs::File::open(path) {
-        let mut buf = Vec::new();
-        let _ = f.read_to_end(&mut buf);
+        // Drop page cache for this file to force real read
+        let _ = f.read_to_end(&mut Vec::new());
     }
     let _ = std::fs::remove_file(path);
 

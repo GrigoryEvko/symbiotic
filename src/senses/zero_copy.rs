@@ -514,8 +514,9 @@ impl ZeroCopySenses {
             // ── Contention: softirq stolen time (2) ──────────────────
             ("sense_softirq_entry", "irq",        "softirq_entry"),
             ("sense_softirq_exit",  "irq",        "softirq_exit"),
-            // ── Threads (1) ──────────────────────────────────────────
+            // ── Threads (2) ──────────────────────────────────────────
             ("sense_clone_exit",    "syscalls",   "sys_exit_clone"),
+            ("sense_clone3_exit",   "syscalls",   "sys_exit_clone3"),
             // ── Block I/O (3) ────────────────────────────────────────
             ("sense_block_io_start","block",      "block_io_start"),
             ("sense_block_io_done", "block",      "block_io_done"),

@@ -1270,6 +1270,16 @@ int sense_clone_exit(struct trace_event_raw_sys_exit *ctx)
     return 0;
 }
 
+/* clone3() — modern glibc/musl use this instead of clone() */
+SEC("tracepoint/syscalls/sys_exit_clone3")
+int sense_clone3_exit(struct trace_event_raw_sys_exit *ctx)
+{
+    if (!is_target()) return 0;
+    if (ctx->ret > 0)
+        counter_add(THREADS_CREATED, 1);
+    return 0;
+}
+
 /* ═══════════════════════════════════════════════════════════════════════
  * BLOCK I/O DOMAIN — actual disk-level metrics
  * ═══════════════════════════════════════════════════════════════════════ */
