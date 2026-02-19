@@ -696,6 +696,197 @@ body {
 }
 .hot-line-link:hover { text-decoration: underline; color: var(--accent); }
 
+/* ─── Search Bar (Ctrl+F) ──────────────────────────────── */
+.search-bar {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  background: var(--bg-darker);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.sb-input {
+  flex: 1;
+  max-width: 300px;
+  padding: 3px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+}
+.sb-input:focus { border-color: var(--accent); }
+.sb-count {
+  font-size: 11px;
+  color: var(--fg-dim);
+  min-width: 60px;
+  text-align: center;
+}
+.sb-prev, .sb-next, .sb-close {
+  width: 24px; height: 24px;
+  display: flex; align-items: center; justify-content: center;
+  border: none; background: transparent;
+  color: var(--fg-dim); cursor: pointer;
+  border-radius: 3px; font-size: 12px;
+}
+.sb-prev:hover, .sb-next:hover, .sb-close:hover {
+  background: var(--bg-hover); color: var(--fg);
+}
+
+/* Search highlights in code */
+.search-hl {
+  background: rgba(255, 216, 102, 0.3);
+  color: inherit;
+  border-radius: 1px;
+}
+.search-hl.search-hl-active, .search-hl-active {
+  background: rgba(255, 216, 102, 0.7);
+  color: #000;
+  border-radius: 1px;
+  outline: 1px solid var(--accent);
+}
+
+/* ─── Quick-Open Palette (Ctrl+P) ─────────────────────── */
+.quick-open {
+  display: none;
+  position: fixed;
+  top: 80px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 520px;
+  max-width: 90vw;
+  background: var(--bg-darker);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+  z-index: 2000;
+  overflow: hidden;
+}
+.qo-input {
+  width: 100%;
+  padding: 10px 14px;
+  background: var(--bg);
+  border: none;
+  border-bottom: 1px solid var(--border);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 14px;
+  outline: none;
+}
+.qo-list {
+  max-height: 320px;
+  overflow-y: auto;
+}
+.qo-list::-webkit-scrollbar { width: 6px; }
+.qo-list::-webkit-scrollbar-thumb { background: var(--selection); border-radius: 3px; }
+.qo-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  cursor: pointer;
+  user-select: none;
+}
+.qo-item:hover, .qo-item.selected { background: var(--bg-hover); }
+.qo-item.selected { background: var(--selection); }
+.qo-name { color: var(--fg); font-size: 13px; }
+.qo-path { color: var(--comment); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qo-empty { padding: 16px; text-align: center; color: var(--comment); font-size: 13px; }
+
+/* ─── Function List in Sidebar ─────────────────────────── */
+.fn-list {
+  border-top: 1px solid var(--border);
+  background: var(--bg-darker);
+}
+.fn-list-hdr {
+  padding: 8px 16px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: var(--fg-dim);
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.fn-list-hdr .fn-list-arrow {
+  font-size: 10px;
+  transition: transform 0.15s;
+  display: inline-block;
+}
+.fn-list-hdr.collapsed .fn-list-arrow { transform: rotate(-90deg); }
+.fn-list-items {
+  max-height: 300px;
+  overflow-y: auto;
+  padding-bottom: 4px;
+}
+.fn-list-items::-webkit-scrollbar { width: 6px; }
+.fn-list-items::-webkit-scrollbar-thumb { background: var(--selection); border-radius: 3px; }
+.fn-list-items.hidden { display: none; }
+.fn-list-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 16px 2px 24px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+}
+.fn-list-item:hover { background: var(--bg-hover); }
+.fn-list-name { color: var(--fn); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.fn-list-line { color: var(--comment); font-size: 11px; flex-shrink: 0; }
+.fn-list-cycles { color: var(--critical); font-size: 11px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+
+/* ─── Minimap Heat Indicator ───────────────────────────── */
+.minimap {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 28px;
+  height: 100%;
+  background: rgba(34, 31, 34, 0.8);
+  border-left: 1px solid var(--border);
+  z-index: 5;
+  cursor: pointer;
+}
+.minimap-canvas {
+  display: block;
+  width: 24px;
+  margin: 0 auto;
+}
+.minimap-viewport {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 1px;
+  pointer-events: none;
+  min-height: 8px;
+}
+
+/* Make editor-content relative for minimap positioning */
+#editor-content { position: relative; }
+
+/* ─── Keyboard shortcut hints ──────────────────────────── */
+.editor-welcome kbd {
+  display: inline-block;
+  padding: 2px 6px;
+  background: var(--selection);
+  border-radius: 3px;
+  font-size: 12px;
+  color: var(--fg);
+}
+
+/* ─── Line number cursor (clickable) ──────────────────── */
+.code-table .ln { cursor: pointer; }
+.code-table .ln:hover { color: var(--fg); }
+
 /* ─── Print Styles ─────────────────────────────────────── */
 @media print {
   *, *::before, *::after { color-adjust: exact; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
@@ -755,6 +946,10 @@ body {
   .heat-bar { animation: none !important; }
   .live-badge { display: none; }
   .line-tooltip { display: none !important; }
+  .search-bar { display: none !important; }
+  .quick-open { display: none !important; }
+  .fn-list { display: none; }
+  .minimap { display: none; }
   /* Darken syntax colors for print legibility */
   .s-kw  { color: #c7254e; }
   .s-str { color: #2e7d32; }
