@@ -1,4 +1,3 @@
-#![feature(target_feature_inline_always)]
 //! Performance profiling for Polars benchmarks
 //!
 //! This crate collects process-specific performance metrics:

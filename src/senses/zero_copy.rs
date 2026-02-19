@@ -284,7 +284,7 @@ impl ZeroCopySenses {
     ///
     /// 6 groups of 4 loads + 4 stores = 48 instructions.
     /// Eliminates LLVM's register-spill overhead (~20 extra moves).
-    #[inline(always)]
+    #[inline]
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     pub unsafe fn read_asm_256(&self) -> SenseCounters {
