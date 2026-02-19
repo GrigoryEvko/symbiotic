@@ -13,6 +13,7 @@ pub mod simd;
 pub mod aggressive_config;
 pub mod energy;
 pub mod mem_latency;
+pub mod process_wide;
 
 #[cfg(target_arch = "aarch64")]
 pub mod arm_events;

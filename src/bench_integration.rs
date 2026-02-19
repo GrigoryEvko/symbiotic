@@ -39,6 +39,15 @@ pub struct BenchSnapshot {
     pub bandwidth_metrics: Option<crate::metrics::BandwidthMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_latency_metrics: Option<crate::pmu::mem_latency::MemLatencyMetrics>,
+    /// Process-wide metrics (accurate CPU%, IPC, branch miss rate across ALL threads)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_snapshot: Option<crate::pmu::process_wide::ProcessSnapshot>,
+    /// Per-core utilization timeline for charting
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization_timeline: Option<crate::pmu::process_wide::UtilizationTimeline>,
+    /// eBPF kernel-side snapshot (off-CPU, syscall latency, lock contention)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ebpf_snapshot: Option<crate::ebpf::EbpfSnapshot>,
 }
 
 /// Wrapper for gradient progress bar from display module
@@ -68,6 +77,19 @@ pub struct BenchProfiler {
 
     /// Flag to track if we've already reported
     reported: AtomicBool,
+
+    /// Process-wide inherit-mode PMU counters (cycles, instructions, branches).
+    /// Wrapped in Mutex for interior mutability in report().
+    #[cfg(feature = "pmu")]
+    process_counters: parking_lot::Mutex<Option<crate::pmu::process_wide::ProcessWideCounters>>,
+
+    /// Baseline /proc/self/stat reading at profiler start
+    start_stat: Option<crate::pmu::process_wide::ProcSelfStat>,
+
+    /// eBPF kernel-side profiler.
+    /// Wrapped in Mutex for interior mutability in report().
+    #[cfg(feature = "ebpf")]
+    ebpf_profiler: parking_lot::Mutex<Option<crate::ebpf::EbpfProfiler>>,
 }
 
 impl BenchProfiler {
@@ -115,13 +137,29 @@ impl BenchProfiler {
             eprintln!("Warning: Failed to start some collectors: {}", e);
         }
 
+        // Process-wide inherit-mode counters (count across ALL threads)
+        #[cfg(feature = "pmu")]
+        let process_counters = crate::pmu::process_wide::ProcessWideCounters::new();
+
+        // Baseline /proc/self/stat for CPU time delta
+        let start_stat = crate::pmu::process_wide::ProcSelfStat::read();
+
+        // eBPF kernel-side profiler
+        #[cfg(feature = "ebpf")]
+        let ebpf_profiler = Some(crate::ebpf::EbpfProfiler::new());
+
         Self {
             name: name.clone(),
-            _handle: None, // We'll use direct collector access instead
+            _handle: None,
             collector,
             start_time: Instant::now(),
             config,
             reported: AtomicBool::new(false),
+            #[cfg(feature = "pmu")]
+            process_counters: parking_lot::Mutex::new(process_counters),
+            start_stat,
+            #[cfg(feature = "ebpf")]
+            ebpf_profiler: parking_lot::Mutex::new(ebpf_profiler),
         }
     }
 
@@ -144,13 +182,98 @@ impl BenchProfiler {
         }
 
         let duration = self.start_time.elapsed();
+        let wall_secs = duration.as_secs_f64();
+
+        // Build utilization timeline BEFORE stopping collectors
+        let timeline = {
+            let collector = self.collector.lock();
+            Some(collector.build_timeline())
+        };
 
         // Stop collectors and get final snapshot
-        let snapshot = {
+        let mut snapshot = {
             let mut collector = self.collector.lock();
             collector.stop_all();
             collector.snapshot()
         };
+
+        // Process-wide metrics from /proc/self/stat delta + inherit-mode PMU counters
+        {
+            let end_stat = crate::pmu::process_wide::ProcSelfStat::read();
+            let (cpu_secs, user_pct, sys_pct) = match (&self.start_stat, &end_stat) {
+                (Some(start), Some(end)) => (
+                    end.cpu_seconds_since(start),
+                    end.user_fraction(start),
+                    end.system_fraction(start),
+                ),
+                _ => (0.0, 0.0, 0.0),
+            };
+
+            #[cfg(feature = "pmu")]
+            {
+                let mut guard = self.process_counters.lock();
+                if let Some(counters) = guard.as_mut() {
+                    let proc_snap = counters.read_snapshot(wall_secs, cpu_secs, user_pct, sys_pct);
+                    snapshot.process_snapshot = Some(proc_snap);
+                } else {
+                    snapshot.process_snapshot = Some(crate::pmu::process_wide::ProcessSnapshot {
+                        wall_time_secs: wall_secs,
+                        cpu_seconds: cpu_secs,
+                        cores_utilized: if wall_secs > 0.0 { cpu_secs / wall_secs } else { 0.0 },
+                        user_percent: user_pct,
+                        system_percent: sys_pct,
+                        ..Default::default()
+                    });
+                }
+            }
+            #[cfg(not(feature = "pmu"))]
+            {
+                snapshot.process_snapshot = Some(crate::pmu::process_wide::ProcessSnapshot {
+                    wall_time_secs: wall_secs,
+                    cpu_seconds: cpu_secs,
+                    cores_utilized: if wall_secs > 0.0 { cpu_secs / wall_secs } else { 0.0 },
+                    user_percent: user_pct,
+                    system_percent: sys_pct,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Per-core utilization from timeline's latest sample
+        if let Some(ref tl) = timeline {
+            if let Some(last) = tl.samples.last() {
+                if let Some(ref mut proc_snap) = snapshot.process_snapshot {
+                    proc_snap.core_utilization = last.core_usage.iter()
+                        .map(|&(core_id, usage)| {
+                            // Find thread names for this core from thread_metrics
+                            let threads = snapshot.thread_metrics.as_ref()
+                                .map(|tm| {
+                                    tm.threads.iter()
+                                        .filter(|t| t.cpu == Some(core_id) && t.work_percent > 1.0)
+                                        .map(|t| t.name.clone())
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            crate::pmu::process_wide::CoreUtilization {
+                                core_id,
+                                usage_percent: usage,
+                                threads,
+                            }
+                        })
+                        .collect();
+                }
+            }
+        }
+        snapshot.utilization_timeline = timeline;
+
+        // eBPF kernel-side snapshot
+        #[cfg(feature = "ebpf")]
+        {
+            let mut guard = self.ebpf_profiler.lock();
+            if let Some(ebpf) = guard.as_mut() {
+                snapshot.ebpf_snapshot = Some(ebpf.snapshot());
+            }
+        }
 
         let width = 92;
         let title = format!(" Benchmark Performance Results ");

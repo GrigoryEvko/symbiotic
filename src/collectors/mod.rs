@@ -35,6 +35,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
+/// A timestamped sample from the background polling thread.
+struct TimedSample {
+    /// When this sample was taken (monotonic)
+    timestamp: Instant,
+    data: HashMap<String, CollectorData>,
+}
+
 /// Manages all collectors.
 ///
 /// OS collectors (CPU, memory, IO, threads) run on a background sampling thread.
@@ -49,7 +56,9 @@ pub struct CollectorManager {
     config: ProfilerConfig,
     sampling_thread: Option<JoinHandle<()>>,
     running: Arc<AtomicBool>,
-    samples: Arc<Mutex<VecDeque<HashMap<String, CollectorData>>>>,
+    samples: Arc<Mutex<VecDeque<TimedSample>>>,
+    /// When sampling started (for computing timeline offsets)
+    start_time: Instant,
 }
 
 impl CollectorManager {
@@ -128,6 +137,7 @@ impl CollectorManager {
             sampling_thread: None,
             running: Arc::new(AtomicBool::new(false)),
             samples: Arc::new(Mutex::new(VecDeque::new())),
+            start_time: Instant::now(),
         }
     }
 
@@ -137,6 +147,7 @@ impl CollectorManager {
             return Ok(());
         }
         self.running.store(true, Ordering::SeqCst);
+        self.start_time = Instant::now();
         self.samples.lock().clear();
 
         // Initial baseline for OS collectors
@@ -180,7 +191,10 @@ impl CollectorManager {
                     if guard.len() > 10000 {
                         guard.pop_front();
                     }
-                    guard.push_back(current_sample);
+                    guard.push_back(TimedSample {
+                        timestamp: Instant::now(),
+                        data: current_sample,
+                    });
                 }
 
                 let elapsed = sample_start.elapsed();
@@ -244,6 +258,9 @@ impl CollectorManager {
             energy_metrics: None,
             bandwidth_metrics: None,
             mem_latency_metrics: None,
+            process_snapshot: None,
+            utilization_timeline: None,
+            ebpf_snapshot: None,
         };
 
         fn populate(snapshot: &mut BenchSnapshot, data: &HashMap<String, CollectorData>) {
@@ -272,7 +289,7 @@ impl CollectorManager {
         {
             let guard = self.samples.lock();
             if let Some(latest) = guard.back() {
-                populate(&mut snapshot, latest);
+                populate(&mut snapshot, &latest.data);
             }
         }
 
@@ -318,6 +335,28 @@ impl CollectorManager {
         }
 
         snapshot
+    }
+
+    /// Build a utilization timeline from all collected samples.
+    ///
+    /// Extracts per-thread CPU% and core assignment from each periodic sample
+    /// to produce a time-series suitable for charting.
+    pub fn build_timeline(&self) -> crate::pmu::process_wide::UtilizationTimeline {
+        let guard = self.samples.lock();
+        let start = self.start_time;
+
+        let thread_samples: Vec<(f64, crate::metrics::ThreadMetrics)> = guard.iter()
+            .filter_map(|sample| {
+                let offset = sample.timestamp.duration_since(start).as_secs_f64();
+                if let Some(CollectorData::Threads(tm)) = sample.data.get("thread_cpu") {
+                    Some((offset, tm.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        crate::pmu::process_wide::UtilizationTimeline::from_thread_samples(&thread_samples)
     }
 }
 
