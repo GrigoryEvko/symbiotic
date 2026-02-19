@@ -60,6 +60,44 @@ pub fn build(data: &ReportData, _width: u16) -> Vec<Line<'static>> {
         lines.push(Line::raw(""));
     }
 
+    // ── eBPF Lock Contention ────────────────────────────────────────
+    if let Some(ebpf) = data.snapshot.ebpf_snapshot.as_ref() {
+        if !ebpf.lock_contentions.is_empty() {
+            lines.push(Line::styled("  LOCK CONTENTION (eBPF futex)", header_style()));
+            lines.push(Line::raw(""));
+
+            lines.push(Line::raw(format!("  Total: {} lock waits, {:.1} ms blocked",
+                crate::display::format_number(ebpf.total_lock_waits),
+                ebpf.total_lock_wait_ns as f64 / 1e6)));
+            lines.push(Line::raw(""));
+
+            for (i, lock) in ebpf.lock_contentions.iter().take(6).enumerate() {
+                let total_str = format_ns(lock.total_wait_ns);
+                let max_str = format_ns(lock.max_wait_ns);
+                let stack_short = if lock.stack_folded.len() > 50 {
+                    let frames: Vec<&str> = lock.stack_folded.rsplitn(3, ';').collect();
+                    format!("…;{}", frames.into_iter().rev().skip(1)
+                        .collect::<Vec<_>>().join(";"))
+                } else {
+                    lock.stack_folded.clone()
+                };
+
+                lines.push(Line::from(vec![
+                    Span::raw(format!("  #{} ", i + 1)),
+                    Span::styled("⚡", bottleneck_style(&crate::analysis::BottleneckType::LockContention)),
+                    Span::raw(format!(" @{:#x} ×{} total {} max {}",
+                        lock.addr, lock.count, total_str, max_str)),
+                ]));
+                if !stack_short.is_empty() {
+                    lines.push(Line::styled(
+                        format!("      {}", stack_short),
+                        dim_style()));
+                }
+            }
+            lines.push(Line::raw(""));
+        }
+    }
+
     // ── Page fault heuristic ─────────────────────────────────────────
     if let Some(mem) = data.snapshot.memory_metrics.as_ref() {
         if mem.page_faults_per_sec > 1000 {
@@ -74,4 +112,17 @@ pub fn build(data: &ReportData, _width: u16) -> Vec<Line<'static>> {
     }
 
     lines
+}
+
+/// Format nanoseconds as human-readable duration.
+fn format_ns(ns: u64) -> String {
+    if ns >= 1_000_000_000 {
+        format!("{:.2}s", ns as f64 / 1e9)
+    } else if ns >= 1_000_000 {
+        format!("{:.1}ms", ns as f64 / 1e6)
+    } else if ns >= 1_000 {
+        format!("{:.0}μs", ns as f64 / 1e3)
+    } else {
+        format!("{}ns", ns)
+    }
 }

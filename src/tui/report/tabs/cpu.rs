@@ -132,6 +132,67 @@ pub fn build(data: &ReportData, _width: u16) -> Vec<Line<'static>> {
         }
     }
 
+    // ── eBPF Syscall Latency ──────────────────────────────────────────
+    if let Some(ebpf) = data.snapshot.ebpf_snapshot.as_ref() {
+        if !ebpf.syscall_stats.is_empty() {
+            lines.push(Line::styled("  SYSCALL LATENCY (eBPF)", header_style()));
+            lines.push(Line::raw(""));
+
+            lines.push(Line::raw(format!("  Total: {} syscalls, {:.1} ms in-kernel",
+                format_number(ebpf.total_syscalls),
+                ebpf.total_syscall_ns as f64 / 1e6)));
+            lines.push(Line::raw(""));
+
+            // Table header
+            lines.push(Line::styled(
+                format!("  {:<16} {:>8} {:>10} {:>10} {:>10} {:>10}",
+                    "Syscall", "Count", "Total", "Avg", "Max", "Min"),
+                Style::default().fg(Color::White)));
+            lines.push(Line::styled(
+                format!("  {:<16} {:>8} {:>10} {:>10} {:>10} {:>10}",
+                    "─".repeat(16), "─".repeat(8), "─".repeat(10),
+                    "─".repeat(10), "─".repeat(10), "─".repeat(10)),
+                dim_style()));
+
+            for sc in ebpf.syscall_stats.iter().take(12) {
+                let total_str = format_ns(sc.total_ns);
+                let avg_str = format_ns(sc.avg_ns);
+                let max_str = format_ns(sc.max_ns);
+                let min_str = format_ns(sc.min_ns);
+                lines.push(Line::raw(format!(
+                    "  {:<16} {:>8} {:>10} {:>10} {:>10} {:>10}",
+                    sc.name, format_number(sc.count),
+                    total_str, avg_str, max_str, min_str)));
+            }
+            lines.push(Line::raw(""));
+        }
+
+        // ── eBPF Off-CPU Stacks (resolved) ───────────────────────────
+        if !ebpf.offcpu_stacks.is_empty() {
+            lines.push(Line::styled("  OFF-CPU STACKS (eBPF, resolved)", header_style()));
+            lines.push(Line::raw(""));
+
+            lines.push(Line::raw(format!("  Total: {} context switches, {:.1} ms off-CPU",
+                format_number(ebpf.total_context_switches),
+                ebpf.total_offcpu_ns as f64 / 1e6)));
+            lines.push(Line::raw(""));
+
+            for (i, entry) in ebpf.offcpu_stacks.iter().take(8).enumerate() {
+                let total_str = format_ns(entry.total_ns);
+                let max_str = format_ns(entry.max_ns);
+                lines.push(Line::from(vec![
+                    Span::raw(format!("  #{}: ", i + 1)),
+                    Span::styled(
+                        format!("{} (×{}, total {}, max {})",
+                            truncate_stack(&entry.stack_folded, 60),
+                            entry.count, total_str, max_str),
+                        if entry.total_ns > 10_000_000 { warn_style() } else { dim_style() }),
+                ]));
+            }
+            lines.push(Line::raw(""));
+        }
+    }
+
     // ── Page fault heuristic ─────────────────────────────────────────
     if let Some(mem) = data.snapshot.memory_metrics.as_ref() {
         if mem.page_faults_per_sec > 1000 {
@@ -150,4 +211,39 @@ pub fn build(data: &ReportData, _width: u16) -> Vec<Line<'static>> {
     }
 
     lines
+}
+
+/// Format nanoseconds as human-readable duration.
+fn format_ns(ns: u64) -> String {
+    if ns >= 1_000_000_000 {
+        format!("{:.2}s", ns as f64 / 1e9)
+    } else if ns >= 1_000_000 {
+        format!("{:.1}ms", ns as f64 / 1e6)
+    } else if ns >= 1_000 {
+        format!("{:.0}μs", ns as f64 / 1e3)
+    } else {
+        format!("{}ns", ns)
+    }
+}
+
+/// Truncate a folded stack string to max length, keeping the leaf frames.
+fn truncate_stack(folded: &str, max_len: usize) -> String {
+    if folded.len() <= max_len {
+        return folded.to_string();
+    }
+    // Show the last (leaf) frames since they're most informative
+    let frames: Vec<&str> = folded.split(';').collect();
+    let mut result = String::new();
+    for frame in frames.iter().rev() {
+        if result.is_empty() {
+            result = frame.to_string();
+        } else {
+            let candidate = format!("{};{}", frame, result);
+            if candidate.len() > max_len {
+                return format!("…;{}", result);
+            }
+            result = candidate;
+        }
+    }
+    result
 }

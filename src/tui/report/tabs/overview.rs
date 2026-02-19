@@ -49,12 +49,10 @@ pub fn build(data: &ReportData, _width: u16) -> Vec<Line<'static>> {
         let has_real = cpu.per_core_usage.iter().any(|u| *u > 1.0);
         if has_real && !cpu.per_core_usage.is_empty() {
             lines.push(Line::raw(""));
-            for chunk in cpu.per_core_usage.chunks(2) {
+            for (chunk_idx, chunk) in cpu.per_core_usage.chunks(2).enumerate() {
                 let mut spans = vec![Span::raw("  ")];
                 for (i, &usage) in chunk.iter().enumerate() {
-                    let core_id = cpu.per_core_usage.iter()
-                        .position(|&u| std::ptr::eq(&u, &chunk[i]))
-                        .unwrap_or(0);
+                    let core_id = chunk_idx * 2 + i;
                     let bar = pct_bar(usage, 16);
                     spans.push(Span::styled(bar, pct_bar_style(usage)));
                     spans.push(Span::raw(format!(" C{:02}:{:>3.0}%  ", core_id, usage)));
