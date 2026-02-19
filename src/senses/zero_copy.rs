@@ -644,6 +644,142 @@ impl ZeroCopySenses {
         buf.assume_init()
     }
 
+    /// 24 × vmovdqa ymm loads, 8 shuttle regs, 3 groups. Zero spills.
+    ///
+    /// Tests whether wider groups (8 loads before stores vs 4) help ILP.
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn read_asm_256_wide(&self) -> SenseCounters {
+        let mut buf = std::mem::MaybeUninit::<SenseCounters>::uninit();
+        let s = self.counters_ptr;
+        let d = buf.as_mut_ptr() as *mut u8;
+        self.prefetch_all();
+        core::arch::asm!(
+            // Group 0: 8 loads (256 bytes = 4 cache lines) then 8 stores
+            "vmovdqa ymm0, [{s}]",
+            "vmovdqa ymm1, [{s} + 32]",
+            "vmovdqa ymm2, [{s} + 64]",
+            "vmovdqa ymm3, [{s} + 96]",
+            "vmovdqa ymm4, [{s} + 128]",
+            "vmovdqa ymm5, [{s} + 160]",
+            "vmovdqa ymm6, [{s} + 192]",
+            "vmovdqa ymm7, [{s} + 224]",
+            "vmovdqa [{d}], ymm0",
+            "vmovdqa [{d} + 32], ymm1",
+            "vmovdqa [{d} + 64], ymm2",
+            "vmovdqa [{d} + 96], ymm3",
+            "vmovdqa [{d} + 128], ymm4",
+            "vmovdqa [{d} + 160], ymm5",
+            "vmovdqa [{d} + 192], ymm6",
+            "vmovdqa [{d} + 224], ymm7",
+            // Group 1: bytes 256-511
+            "vmovdqa ymm0, [{s} + 256]",
+            "vmovdqa ymm1, [{s} + 288]",
+            "vmovdqa ymm2, [{s} + 320]",
+            "vmovdqa ymm3, [{s} + 352]",
+            "vmovdqa ymm4, [{s} + 384]",
+            "vmovdqa ymm5, [{s} + 416]",
+            "vmovdqa ymm6, [{s} + 448]",
+            "vmovdqa ymm7, [{s} + 480]",
+            "vmovdqa [{d} + 256], ymm0",
+            "vmovdqa [{d} + 288], ymm1",
+            "vmovdqa [{d} + 320], ymm2",
+            "vmovdqa [{d} + 352], ymm3",
+            "vmovdqa [{d} + 384], ymm4",
+            "vmovdqa [{d} + 416], ymm5",
+            "vmovdqa [{d} + 448], ymm6",
+            "vmovdqa [{d} + 480], ymm7",
+            // Group 2: bytes 512-767
+            "vmovdqa ymm0, [{s} + 512]",
+            "vmovdqa ymm1, [{s} + 544]",
+            "vmovdqa ymm2, [{s} + 576]",
+            "vmovdqa ymm3, [{s} + 608]",
+            "vmovdqa ymm4, [{s} + 640]",
+            "vmovdqa ymm5, [{s} + 672]",
+            "vmovdqa ymm6, [{s} + 704]",
+            "vmovdqa ymm7, [{s} + 736]",
+            "vmovdqa [{d} + 512], ymm0",
+            "vmovdqa [{d} + 544], ymm1",
+            "vmovdqa [{d} + 576], ymm2",
+            "vmovdqa [{d} + 608], ymm3",
+            "vmovdqa [{d} + 640], ymm4",
+            "vmovdqa [{d} + 672], ymm5",
+            "vmovdqa [{d} + 704], ymm6",
+            "vmovdqa [{d} + 736], ymm7",
+            s = in(reg) s,
+            d = in(reg) d,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+            out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+            options(nostack, preserves_flags)
+        );
+        buf.assume_init()
+    }
+
+    /// Load-only diagnostic: 24 × vmovdqa ymm, NO stores. Returns first u64.
+    ///
+    /// Measures pure load throughput from mmap'd memory.
+    /// If this is ~5ns but read_asm_256() is 20ns, store bandwidth is the wall.
+    /// If this is also 20ns, cache miss latency is the wall.
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn bench_load_only(&self) -> u64 {
+        let result: u64;
+        self.prefetch_all();
+        core::arch::asm!(
+            "vmovdqa ymm0, [{s}]",
+            "vmovdqa ymm1, [{s} + 32]",
+            "vmovdqa ymm2, [{s} + 64]",
+            "vmovdqa ymm3, [{s} + 96]",
+            "vmovdqa ymm4, [{s} + 128]",
+            "vmovdqa ymm5, [{s} + 160]",
+            "vmovdqa ymm6, [{s} + 192]",
+            "vmovdqa ymm7, [{s} + 224]",
+            "vmovdqa ymm8, [{s} + 256]",
+            "vmovdqa ymm9, [{s} + 288]",
+            "vmovdqa ymm10, [{s} + 320]",
+            "vmovdqa ymm11, [{s} + 352]",
+            "vmovdqa ymm12, [{s} + 384]",
+            "vmovdqa ymm13, [{s} + 416]",
+            "vmovdqa ymm14, [{s} + 448]",
+            "vmovdqa ymm15, [{s} + 480]",
+            "vmovdqa ymm0, [{s} + 512]",
+            "vmovdqa ymm1, [{s} + 544]",
+            "vmovdqa ymm2, [{s} + 576]",
+            "vmovdqa ymm3, [{s} + 608]",
+            "vmovdqa ymm4, [{s} + 640]",
+            "vmovdqa ymm5, [{s} + 672]",
+            "vmovdqa ymm6, [{s} + 704]",
+            "vmovdqa ymm7, [{s} + 736]",
+            "vmovq {out}, xmm0",
+            s = in(reg) self.counters_ptr,
+            out = out(reg) result,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+            out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+            out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
+            out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
+            options(nostack, preserves_flags, readonly)
+        );
+        result
+    }
+
+    /// `rep movsb` — CPU microcode copy engine. Tests if HW copy beats manual asm.
+    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
+    pub unsafe fn read_rep_movsb(&self) -> SenseCounters {
+        let mut buf = std::mem::MaybeUninit::<SenseCounters>::uninit();
+        self.prefetch_all();
+        core::arch::asm!(
+            "rep movsb",
+            inout("rsi") self.counters_ptr => _,
+            inout("rdi") buf.as_mut_ptr() => _,
+            inout("rcx") 768usize => _,
+            options(nostack, preserves_flags)
+        );
+        buf.assume_init()
+    }
+
     /// Runtime-dispatched read — picks fastest volatile-correct path.
     ///
     /// Uses inline-asm paths that avoid LLVM register spill overhead.

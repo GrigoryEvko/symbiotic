@@ -195,6 +195,17 @@ fn main() {
                         raw_ns as f64 / ns.max(1) as f64);
                 }
 
+                // 8-shuttle variant (wider groups)
+                if is_x86_feature_detected!("avx2") {
+                    for _ in 0..100 { std::hint::black_box(unsafe { zc.read_asm_256_wide() }); }
+                    let ns = bench_fn(runs, || {
+                        std::hint::black_box(unsafe { zc.read_asm_256_wide() });
+                    });
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
+                        "read_asm_256_wide() [8 reg]", "256b", "48", ns,
+                        raw_ns as f64 / ns.max(1) as f64);
+                }
+
                 if is_x86_feature_detected!("avx512f") {
                     for _ in 0..100 { std::hint::black_box(unsafe { zc.read_asm_512() }); }
                     let ns = bench_fn(runs, || {
@@ -206,6 +217,32 @@ fn main() {
                 } else {
                     println!("  {:<30}  (no AVX-512F — Zen 4+/Skylake-X+)",
                         "read_asm_512()");
+                }
+
+                // rep movsb (CPU microcode engine)
+                for _ in 0..100 { std::hint::black_box(unsafe { zc.read_rep_movsb() }); }
+                let rep_ns = bench_fn(runs, || {
+                    std::hint::black_box(unsafe { zc.read_rep_movsb() });
+                });
+                println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
+                    "read_rep_movsb() [microcode]", "auto", "1+µ", rep_ns,
+                    raw_ns as f64 / rep_ns.max(1) as f64);
+
+                // Bottleneck diagnostic
+                println!("  {}", "─".repeat(58));
+                println!("  Bottleneck diagnostic:");
+                println!("  {}", "─".repeat(58));
+
+                // Load-only: no stores, isolate cache miss vs store bandwidth
+                if is_x86_feature_detected!("avx2") {
+                    for _ in 0..100 { std::hint::black_box(unsafe { zc.bench_load_only() }); }
+                    let load_ns = bench_fn(runs, || {
+                        std::hint::black_box(unsafe { zc.bench_load_only() });
+                    });
+                    println!("  {:<30} {:>5} {:>5} {:>6} {:>6.1}x",
+                        "LOAD ONLY (no stores)", "256b", "24", load_ns,
+                        raw_ns as f64 / load_ns.max(1) as f64);
+                    println!("  (if ~5ns: stores are the wall. if ~20ns: cache misses)");
                 }
 
                 // Runtime dispatch
