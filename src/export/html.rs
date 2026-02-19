@@ -125,6 +125,15 @@ fn render_summary(snapshot: &BenchSnapshot) -> String {
         }
     }
 
+    // Memory latency card
+    if let Some(ml) = &snapshot.mem_latency_metrics {
+        if ml.total_samples > 0 {
+            metric_card(&mut html, "Avg Load Latency", &format!("{:.0} cyc", ml.avg_latency_cycles),
+                severity_class(ml.avg_latency_cycles, 200.0, 50.0));
+            metric_card(&mut html, "P99 Load Latency", &format!("{} cyc", format_number(ml.p99_latency_cycles)), "");
+        }
+    }
+
     html
 }
 

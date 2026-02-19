@@ -47,6 +47,8 @@ pub enum CollectorData {
     OffCpu(crate::collectors::offcpu::OffCpuMetrics),
     /// RAPL energy consumption metrics (package watts, DRAM watts, nJ/instruction)
     Energy(crate::pmu::energy::EnergyMetrics),
+    /// Memory load latency metrics from AMD IBS or Intel PEBS sampling
+    MemLatency(crate::pmu::mem_latency::MemLatencyMetrics),
 }
 
 /// Summary jemalloc metrics (crate-independent — no tikv_jemalloc_ctl types)

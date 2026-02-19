@@ -111,6 +111,11 @@ impl CollectorManager {
                     Ok(bw) => pmu.push(Box::new(bw)),
                     Err(e) => eprintln!("[deep-inspector] Bandwidth: {}", e),
                 }
+
+                match crate::pmu::mem_latency::MemLatencyCollector::new() {
+                    Ok(ml) => pmu.push(Box::new(ml)),
+                    Err(e) => eprintln!("[deep-inspector] Mem Latency: {}", e),
+                }
             }
             pmu
         };
@@ -238,6 +243,7 @@ impl CollectorManager {
             offcpu_metrics: None,
             energy_metrics: None,
             bandwidth_metrics: None,
+            mem_latency_metrics: None,
         };
 
         fn populate(snapshot: &mut BenchSnapshot, data: &HashMap<String, CollectorData>) {
@@ -256,6 +262,7 @@ impl CollectorManager {
                     CollectorData::OffCpu(m) => snapshot.offcpu_metrics = Some(m.clone()),
                     CollectorData::Energy(m) => snapshot.energy_metrics = Some(m.clone()),
                     CollectorData::Bandwidth(m) => snapshot.bandwidth_metrics = Some(m.clone()),
+                    CollectorData::MemLatency(m) => snapshot.mem_latency_metrics = Some(m.clone()),
                     _ => {}
                 }
             }
@@ -279,6 +286,7 @@ impl CollectorManager {
                     CollectorData::Simd(m) => snapshot.simd_metrics = Some(m),
                     CollectorData::Energy(m) => snapshot.energy_metrics = Some(m),
                     CollectorData::Bandwidth(m) => snapshot.bandwidth_metrics = Some(m),
+                    CollectorData::MemLatency(m) => snapshot.mem_latency_metrics = Some(m),
                     _ => {}
                 }
             }

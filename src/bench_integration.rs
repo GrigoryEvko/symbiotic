@@ -37,6 +37,8 @@ pub struct BenchSnapshot {
     pub energy_metrics: Option<crate::pmu::energy::EnergyMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bandwidth_metrics: Option<crate::metrics::BandwidthMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_latency_metrics: Option<crate::pmu::mem_latency::MemLatencyMetrics>,
 }
 
 /// Wrapper for gradient progress bar from display module
@@ -459,6 +461,48 @@ impl BenchProfiler {
                     total_bw,
                     ""
                 );
+            }
+        }
+
+        // MEMORY LOAD LATENCY Section (IBS/PEBS)
+        if let Some(ml) = snapshot.mem_latency_metrics.as_ref() {
+            if ml.total_samples > 0 {
+                println!("├{}┤", "─".repeat(width).bright_cyan());
+                let ml_header = format!("{}", "MEMORY LOAD LATENCY (IBS/PEBS)".bright_yellow().bold());
+                println!("│ {:<width$} │", ml_header, width = width - 2);
+
+                println!("│  Avg: {:.0} cyc   P50: {} cyc   P99: {} cyc   Max: {} cyc   Samples: {} {:<5} │",
+                    ml.avg_latency_cycles,
+                    format_number(ml.p50_latency_cycles),
+                    format_number(ml.p99_latency_cycles),
+                    format_number(ml.max_latency_cycles),
+                    format_number(ml.total_samples),
+                    ""
+                );
+
+                let total_src = ml.loads_from_l1 + ml.loads_from_l2 + ml.loads_from_l3
+                    + ml.loads_from_dram + ml.loads_from_other;
+                if total_src > 0 {
+                    let pct = |v: u64| v as f64 / total_src as f64 * 100.0;
+                    println!("│  Data source: L1 {:.0}%  L2 {:.0}%  L3 {:.0}%  DRAM {:.0}%  Other {:.0}% {:<22} │",
+                        pct(ml.loads_from_l1), pct(ml.loads_from_l2),
+                        pct(ml.loads_from_l3), pct(ml.loads_from_dram),
+                        pct(ml.loads_from_other), ""
+                    );
+                }
+
+                // Histogram: [0-10), [10-50), [50-200), [200-500), [500+)
+                let hist_labels = ["<10", "10-50", "50-200", "200-500", "500+"];
+                let hist_total: u64 = ml.histogram.iter().sum();
+                if hist_total > 0 {
+                    let mut hist_str = String::from("  Histogram: ");
+                    for (i, label) in hist_labels.iter().enumerate() {
+                        let pct = ml.histogram[i] as f64 / hist_total as f64 * 100.0;
+                        hist_str.push_str(&format!("{}: {:.0}%  ", label, pct));
+                    }
+                    let pad = width.saturating_sub(hist_str.len() + 2);
+                    println!("│{}{:>pad$} │", hist_str, "", pad = pad);
+                }
             }
         }
 

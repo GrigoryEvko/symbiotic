@@ -56,6 +56,7 @@ impl InsightEngine {
                 Box::new(AllocHeavyRule),
                 Box::new(LowSimdRule),
                 Box::new(HighContextSwitchRule),
+                Box::new(HighLoadLatencyRule),
             ],
         }
     }
@@ -395,6 +396,46 @@ impl InsightRule for HighContextSwitchRule {
             }
         }
         vec![]
+    }
+}
+
+// ─── Rule 10: High memory load latency (from IBS/PEBS sampling) ──────────────
+
+struct HighLoadLatencyRule;
+
+impl InsightRule for HighLoadLatencyRule {
+    #[cfg(feature = "profiling")]
+    fn evaluate_region(&self, _name: &str, _counters: &RegionCounters, _total_cycles: u64) -> Option<Insight> {
+        None
+    }
+
+    fn evaluate_global(&self, snapshot: &BenchSnapshot) -> Vec<Insight> {
+        let ml = match &snapshot.mem_latency_metrics {
+            Some(m) if m.total_samples > 100 => m,
+            _ => return vec![],
+        };
+
+        let mut insights = Vec::new();
+
+        // Flag high average latency
+        if ml.avg_latency_cycles > 100.0 {
+            let total_src = ml.loads_from_l1 + ml.loads_from_l2 + ml.loads_from_l3
+                + ml.loads_from_dram + ml.loads_from_other;
+            let dram_pct = if total_src > 0 { ml.loads_from_dram as f64 / total_src as f64 * 100.0 } else { 0.0 };
+
+            insights.push(Insight {
+                severity: if ml.avg_latency_cycles > 200.0 { Severity::Critical } else { Severity::Warning },
+                category: Category::Memory,
+                region: None,
+                message: format!(
+                    "Average load latency {:.0} cycles (P99: {} cyc, {:.0}% from DRAM)",
+                    ml.avg_latency_cycles, ml.p99_latency_cycles, dram_pct
+                ),
+                suggestion: "Reduce working set, improve data locality, or add software prefetches".to_string(),
+            });
+        }
+
+        insights
     }
 }
 

@@ -47,6 +47,7 @@ fn main() {
             offcpu_metrics: None,
             energy_metrics: None,
             bandwidth_metrics: None,
+            mem_latency_metrics: None,
         }
     ).with_regions();
 
