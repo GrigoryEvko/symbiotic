@@ -38,7 +38,7 @@ crossbeam-channel = "0.5"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 # Optional: Query server (HTTP/JSON, gRPC, Unix socket)
-axum = { version = "0.8", optional = true, default-features = false, features = ["json", "tokio", "http1"] }
+axum = { version = "0.8", optional = true, default-features = false, features = ["json", "query", "tokio", "http1"] }
 tonic = { version = "0.14", optional = true }
 tonic-prost = { version = "0.14", optional = true }
 prost = { version = "0.14", optional = true }

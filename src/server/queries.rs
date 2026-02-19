@@ -79,7 +79,8 @@ pub fn index(state: &ServerState) -> Result<Value, String> {
         "pid": std::process::id(),
         "endpoints": [
             "/", "/snapshot", "/senses", "/identity", "/regions",
-            "/threads", "/pmu", "/ebpf", "/analysis", "/config",
+            "/threads", "/pmu", "/ebpf", "/ebpf?resolve=true",
+            "/analysis", "/config", "/bench",
         ],
     }))
 }
@@ -102,7 +103,7 @@ pub fn snapshot(state: &ServerState) -> Result<Value, String> {
 
     #[cfg(feature = "ebpf")]
     if let Some(ref ebpf) = *state.ebpf_profiler {
-        snap.ebpf_snapshot = Some(ebpf.snapshot());
+        snap.ebpf_snapshot = Some(ebpf.snapshot_raw());
     }
 
     snap.sensory_snapshot = Some(crate::senses::SensorySnapshot::capture());
@@ -167,11 +168,23 @@ pub fn pmu(state: &ServerState) -> Result<Value, String> {
 }
 
 pub fn ebpf(state: &ServerState) -> Result<Value, String> {
+    ebpf_inner(state, false)
+}
+
+pub fn ebpf_resolved(state: &ServerState) -> Result<Value, String> {
+    ebpf_inner(state, true)
+}
+
+fn ebpf_inner(state: &ServerState, resolve: bool) -> Result<Value, String> {
     #[cfg(feature = "ebpf")]
     {
         match *state.ebpf_profiler {
             Some(ref ebpf) => {
-                let snap = ebpf.snapshot();
+                let snap = if resolve {
+                    ebpf.snapshot_resolved()
+                } else {
+                    ebpf.snapshot_raw()
+                };
                 serde_json::to_value(&snap).map_err(|e| e.to_string())
             }
             None => Ok(serde_json::json!({ "error": "eBPF profiler not initialized" })),
@@ -179,7 +192,7 @@ pub fn ebpf(state: &ServerState) -> Result<Value, String> {
     }
     #[cfg(not(feature = "ebpf"))]
     {
-        let _ = state;
+        let _ = (state, resolve);
         Ok(serde_json::json!({ "error": "ebpf feature not enabled" }))
     }
 }

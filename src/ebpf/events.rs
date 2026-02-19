@@ -41,11 +41,14 @@ pub struct OffCpuEntry {
     pub tid: u32,
     /// Stack trace ID (for raw access).
     pub stack_id: i32,
-    /// Resolved stack (populated when symbolizer is available).
+    /// Resolved stack (populated after symbolization pass).
     #[serde(skip)]
     pub stack: Option<ResolvedStack>,
-    /// Folded stack string (for serialization).
+    /// Folded stack string (symbolic after resolve, else "[stack_id=N]").
     pub stack_folded: String,
+    /// Raw instruction pointers (kept for lazy symbolization).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub raw_ips: Vec<u64>,
     /// Total off-CPU nanoseconds for this (stack, tid) pair.
     pub total_ns: u64,
     /// Number of times this path was switched out.
@@ -85,6 +88,9 @@ pub struct LockEntry {
     pub stack: Option<ResolvedStack>,
     /// Folded stack string.
     pub stack_folded: String,
+    /// Raw instruction pointers (kept for lazy symbolization).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub raw_ips: Vec<u64>,
     /// Total wait time (ns).
     pub total_wait_ns: u64,
     /// Number of contention events.

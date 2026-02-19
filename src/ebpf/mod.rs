@@ -4,8 +4,16 @@
 //! inside — scheduling events, syscall latencies, lock contention.
 //! The kernel aggregates data in BPF maps; we read them on demand.
 //!
-//! This is the organism's nervous system: always-on, zero-copy
-//! kernel-side aggregation, instant queryability.
+//! ## Two-phase snapshot architecture
+//!
+//! Map reads are fast (~100μs). Stack symbolization is slow (~5ms cold, ~1ms warm).
+//! So we split into phases:
+//!
+//! 1. **Raw snapshot** — reads BPF maps, stores raw instruction pointers. Fast.
+//! 2. **Resolved snapshot** — resolves IPs to symbols via blazesym. Cached + background-refreshed.
+//!
+//! The server uses raw for `/ebpf` (instant) and resolved for `/ebpf?resolve=true`
+//! (pre-computed in background, also instant).
 //!
 //! Feature-gated behind `ebpf`.
 
@@ -27,23 +35,47 @@ use aya::maps::{
 #[cfg(feature = "ebpf")]
 use stacks::StackSymbolizer;
 
+use std::time::Instant;
+
+/// Cached snapshots — raw (fast) and resolved (symbolized).
+struct EbpfCache {
+    raw: EbpfSnapshot,
+    raw_at: Instant,
+    resolved: EbpfSnapshot,
+    resolved_at: Instant,
+}
+
+impl Default for EbpfCache {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            raw: EbpfSnapshot::default(),
+            raw_at: now - std::time::Duration::from_secs(3600), // force first refresh
+            resolved: EbpfSnapshot::default(),
+            resolved_at: now - std::time::Duration::from_secs(3600),
+        }
+    }
+}
+
 /// The kernel-side brain. Loads BPF programs, reads their maps,
 /// produces snapshots of what the kernel sees about our process.
 ///
-/// `snapshot()` takes `&self` — all internal mutation uses interior
-/// mutability (Mutex on the symbolizer cache). This enables lock-free
-/// reads from the query server thread.
+/// All methods take `&self` — interior mutability via parking_lot::Mutex.
 pub struct EbpfProfiler {
     #[cfg(feature = "ebpf")]
     programs: controller::LoadedPrograms,
 
     #[cfg(feature = "ebpf")]
     symbolizer: StackSymbolizer,
+
+    cache: parking_lot::Mutex<EbpfCache>,
 }
+
+/// Minimum interval between raw map reads (avoid BPF map iteration storms).
+const RAW_REFRESH_MS: u64 = 200;
 
 impl EbpfProfiler {
     /// Create and attach all BPF programs for the current process.
-    /// Gracefully degrades — partial attachment is OK.
     pub fn new() -> Self {
         #[cfg(feature = "ebpf")]
         let pid = std::process::id();
@@ -64,6 +96,7 @@ impl EbpfProfiler {
             programs,
             #[cfg(feature = "ebpf")]
             symbolizer: StackSymbolizer::new(pid),
+            cache: parking_lot::Mutex::new(EbpfCache::default()),
         }
     }
 
@@ -81,82 +114,127 @@ impl EbpfProfiler {
         { 0 }
     }
 
-    /// Read all BPF maps and produce a complete snapshot.
-    /// This is the organism asking itself: "what did the kernel see?"
-    ///
-    /// Takes `&self` — the only mutation is the symbolizer's address cache,
-    /// which uses interior mutability (parking_lot::Mutex).
+    /// Fast snapshot — reads BPF maps but skips symbolization.
+    /// Returns cached data if fresh (< 200ms old), otherwise refreshes.
+    /// Typically ~100μs when maps need reading, ~0 when cached.
+    pub fn snapshot_raw(&self) -> EbpfSnapshot {
+        let mut cache = self.cache.lock();
+        if cache.raw_at.elapsed().as_millis() < RAW_REFRESH_MS as u128 {
+            return cache.raw.clone();
+        }
+        let snap = self.read_maps_raw();
+        cache.raw = snap.clone();
+        cache.raw_at = Instant::now();
+        snap
+    }
+
+    /// Resolved snapshot — returns pre-symbolized data from cache.
+    /// Never blocks on symbolization. Call `refresh_resolved()` to update.
+    pub fn snapshot_resolved(&self) -> EbpfSnapshot {
+        self.cache.lock().resolved.clone()
+    }
+
+    /// Full refresh: read maps + symbolize. Updates both raw and resolved caches.
+    /// Call this from a background timer (~500ms interval).
+    pub fn refresh_resolved(&self) {
+        let mut snap = self.read_maps_raw();
+        self.resolve_stacks(&mut snap);
+        let mut cache = self.cache.lock();
+        cache.raw = snap.clone();
+        cache.raw_at = Instant::now();
+        cache.resolved = snap;
+        cache.resolved_at = Instant::now();
+    }
+
+    /// Backward-compatible: returns resolved snapshot (from cache).
+    /// Use `snapshot_raw()` for the fast path.
     pub fn snapshot(&self) -> EbpfSnapshot {
+        self.snapshot_resolved()
+    }
+
+    // ── Phase 1: Read maps (fast, no symbolization) ─────────────────
+
+    fn read_maps_raw(&self) -> EbpfSnapshot {
         #[allow(unused_mut)]
         let mut snap = EbpfSnapshot::default();
 
         #[cfg(feature = "ebpf")]
         {
-            self.read_offcpu(&mut snap);
+            self.read_offcpu_raw(&mut snap);
             self.read_syscalls(&mut snap);
-            self.read_locks(&mut snap);
+            self.read_locks_raw(&mut snap);
         }
 
         snap
     }
 
-    // ── Off-CPU (sched_switch) ──────────────────────────────────────
+    // ── Phase 2: Symbolize stored IPs ───────────────────────────────
 
     #[cfg(feature = "ebpf")]
-    fn read_offcpu(&self, snap: &mut EbpfSnapshot) {
+    fn resolve_stacks(&self, snap: &mut EbpfSnapshot) {
+        for entry in &mut snap.offcpu_stacks {
+            if !entry.raw_ips.is_empty() {
+                let resolved = self.symbolizer.resolve(&entry.raw_ips);
+                entry.stack_folded = resolved.folded();
+                entry.stack = Some(resolved);
+            }
+        }
+        for entry in &mut snap.lock_contentions {
+            if !entry.raw_ips.is_empty() {
+                let resolved = self.symbolizer.resolve(&entry.raw_ips);
+                entry.stack_folded = resolved.folded();
+                entry.stack = Some(resolved);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "ebpf"))]
+    fn resolve_stacks(&self, _snap: &mut EbpfSnapshot) {}
+
+    // ── Off-CPU (sched_switch) — raw phase ──────────────────────────
+
+    #[cfg(feature = "ebpf")]
+    fn read_offcpu_raw(&self, snap: &mut EbpfSnapshot) {
         let bpf = match self.programs.sched.as_ref() {
             Some(b) => b,
             None => return,
         };
 
-        // Read context switch counter
         if let Some(map) = bpf.map("cs_count") {
             if let Ok(arr) = AyaArray::<_, u64>::try_from(map) {
                 snap.total_context_switches = maps::read_counter(&arr);
             }
         }
 
-        // Read stack trace map (needed for symbolization)
         let stacks_map = bpf.map("stacks")
             .and_then(|m| StackTraceMap::try_from(m).ok());
 
-        // Read aggregated off-CPU data
         if let Some(map) = bpf.map("offcpu") {
             if let Ok(offcpu_map) = AyaHashMap::<_, types::OffCpuKey, types::OffCpuVal>::try_from(map) {
                 let entries = maps::drain_hashmap(&offcpu_map);
                 for (key, val) in entries {
-                    // Resolve stack if possible
-                    let ips = stacks_map.as_ref()
+                    let raw_ips = stacks_map.as_ref()
                         .map(|sm| maps::read_stack(sm, key.stack_id))
                         .unwrap_or_default();
-                    let resolved = if !ips.is_empty() {
-                        Some(self.symbolizer.resolve(&ips))
-                    } else {
-                        None
-                    };
-                    let folded = resolved.as_ref()
-                        .map(|r| r.folded())
-                        .unwrap_or_else(|| format!("[stack_id={}]", key.stack_id));
 
                     snap.total_offcpu_ns += val.total_ns;
                     snap.offcpu_stacks.push(events::OffCpuEntry {
                         tid: key.tid,
                         stack_id: key.stack_id,
-                        stack: resolved,
-                        stack_folded: folded,
+                        stack: None,
+                        stack_folded: format!("[stack_id={}]", key.stack_id),
+                        raw_ips,
                         total_ns: val.total_ns,
                         count: val.count,
                         max_ns: val.max_ns,
                     });
                 }
-
-                // Sort by total off-CPU time descending
                 snap.offcpu_stacks.sort_by(|a, b| b.total_ns.cmp(&a.total_ns));
             }
         }
     }
 
-    // ── Syscall latency ─────────────────────────────────────────────
+    // ── Syscall latency (no stacks, always fast) ────────────────────
 
     #[cfg(feature = "ebpf")]
     fn read_syscalls(&self, snap: &mut EbpfSnapshot) {
@@ -165,24 +243,17 @@ impl EbpfProfiler {
             None => return,
         };
 
-        // Total syscall counter
         if let Some(map) = bpf.map("total_syscalls") {
             if let Ok(arr) = AyaArray::<_, u64>::try_from(map) {
                 snap.total_syscalls = maps::read_counter(&arr);
             }
         }
 
-        // Per-syscall stats
         if let Some(map) = bpf.map("syscall_latency") {
             if let Ok(sc_map) = AyaHashMap::<_, u32, types::SyscallStats>::try_from(map) {
                 let entries = maps::drain_hashmap(&sc_map);
                 for (nr, stats) in entries {
-                    let avg = if stats.count > 0 {
-                        stats.total_ns / stats.count
-                    } else {
-                        0
-                    };
-
+                    let avg = if stats.count > 0 { stats.total_ns / stats.count } else { 0 };
                     snap.total_syscall_ns += stats.total_ns;
                     snap.syscall_stats.push(events::SyscallEntry {
                         nr,
@@ -194,63 +265,49 @@ impl EbpfProfiler {
                         avg_ns: avg,
                     });
                 }
-
-                // Sort by total time descending
                 snap.syscall_stats.sort_by(|a, b| b.total_ns.cmp(&a.total_ns));
             }
         }
     }
 
-    // ── Lock contention ─────────────────────────────────────────────
+    // ── Lock contention — raw phase ─────────────────────────────────
 
     #[cfg(feature = "ebpf")]
-    fn read_locks(&self, snap: &mut EbpfSnapshot) {
+    fn read_locks_raw(&self, snap: &mut EbpfSnapshot) {
         let bpf = match self.programs.lock.as_ref() {
             Some(b) => b,
             None => return,
         };
 
-        // Total lock wait counter
         if let Some(map) = bpf.map("lock_wait_count") {
             if let Ok(arr) = AyaArray::<_, u64>::try_from(map) {
                 snap.total_lock_waits = maps::read_counter(&arr);
             }
         }
 
-        // Stack traces for lock contention
         let stacks_map = bpf.map("lock_stacks")
             .and_then(|m| StackTraceMap::try_from(m).ok());
 
-        // Contention data
         if let Some(map) = bpf.map("contention") {
             if let Ok(lock_map) = AyaHashMap::<_, types::LockKey, types::LockVal>::try_from(map) {
                 let entries = maps::drain_hashmap(&lock_map);
                 for (key, val) in entries {
-                    let ips = stacks_map.as_ref()
+                    let raw_ips = stacks_map.as_ref()
                         .map(|sm| maps::read_stack(sm, key.stack_id))
                         .unwrap_or_default();
-                    let resolved = if !ips.is_empty() {
-                        Some(self.symbolizer.resolve(&ips))
-                    } else {
-                        None
-                    };
-                    let folded = resolved.as_ref()
-                        .map(|r| r.folded())
-                        .unwrap_or_else(|| format!("[stack_id={}]", key.stack_id));
 
                     snap.total_lock_wait_ns += val.total_wait_ns;
                     snap.lock_contentions.push(events::LockEntry {
                         addr: key.addr,
                         stack_id: key.stack_id,
-                        stack: resolved,
-                        stack_folded: folded,
+                        stack: None,
+                        stack_folded: format!("[stack_id={}]", key.stack_id),
+                        raw_ips,
                         total_wait_ns: val.total_wait_ns,
                         count: val.count,
                         max_wait_ns: val.max_wait_ns,
                     });
                 }
-
-                // Sort by total wait time descending
                 snap.lock_contentions.sort_by(|a, b| b.total_wait_ns.cmp(&a.total_wait_ns));
             }
         }

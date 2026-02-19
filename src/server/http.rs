@@ -3,7 +3,7 @@
 use axum::{
     Router,
     Json,
-    extract::State,
+    extract::{State, Query},
     routing::get,
 };
 use super::state::ServerState;
@@ -24,6 +24,13 @@ pub fn router(state: ServerState) -> Router {
         .route("/config", get(config))
         .route("/bench", get(bench))
         .with_state(state)
+}
+
+/// Query params for endpoints that support options.
+#[derive(serde::Deserialize, Default)]
+struct EbpfParams {
+    #[serde(default)]
+    resolve: bool,
 }
 
 async fn index(State(s): State<ServerState>) -> Json<serde_json::Value> {
@@ -54,8 +61,15 @@ async fn pmu(State(s): State<ServerState>) -> Json<serde_json::Value> {
     Json(queries::pmu(&s).unwrap_or_default())
 }
 
-async fn ebpf(State(s): State<ServerState>) -> Json<serde_json::Value> {
-    Json(queries::ebpf(&s).unwrap_or_default())
+async fn ebpf(
+    State(s): State<ServerState>,
+    Query(params): Query<EbpfParams>,
+) -> Json<serde_json::Value> {
+    if params.resolve {
+        Json(queries::ebpf_resolved(&s).unwrap_or_default())
+    } else {
+        Json(queries::ebpf(&s).unwrap_or_default())
+    }
 }
 
 async fn analysis(State(s): State<ServerState>) -> Json<serde_json::Value> {

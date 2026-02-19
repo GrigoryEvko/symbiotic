@@ -141,6 +141,21 @@ async fn server_main(
         }));
     }
 
+    // ── Background eBPF symbolization (refresh resolved cache) ────
+    #[cfg(feature = "ebpf")]
+    if let Some(ref ebpf) = *state.ebpf_profiler {
+        let ebpf = std::sync::Arc::clone(&state.ebpf_profiler);
+        handles.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            loop {
+                interval.tick().await;
+                if let Some(ref profiler) = *ebpf {
+                    profiler.refresh_resolved();
+                }
+            }
+        }));
+    }
+
     if handles.is_empty() {
         return;
     }
