@@ -24,6 +24,9 @@ mod resolver;
 mod sampler;
 pub mod symbiot;
 
+#[cfg(feature = "disasm")]
+pub mod disasm;
+
 use hashbrown::HashMap;
 use std::collections::BTreeMap;
 use std::io;
