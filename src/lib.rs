@@ -30,6 +30,10 @@ pub mod tui;
 #[cfg(feature = "profiling")]
 pub mod regions;
 
+// Per-line hardware profiling (IP sampling → DWARF → .symbiot trace)
+#[cfg(feature = "line-profiler")]
+pub mod line_profiler;
+
 // Sensory system — complete /proc/self self-awareness
 pub mod senses;
 

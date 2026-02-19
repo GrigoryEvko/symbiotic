@@ -23,4 +23,7 @@ pub struct ReportData {
     pub attributed_fns: Vec<AttributedFunction>,
     #[cfg(feature = "profiling")]
     pub region_tree: Option<crate::regions::RegionNode>,
+    /// Per-line hardware profiling trace (.symbiot data).
+    #[cfg(feature = "line-profiler")]
+    pub line_trace: Option<crate::line_profiler::SymbiotTrace>,
 }

@@ -30,7 +30,10 @@ use ratatui::{
 };
 use data::ReportData;
 
-/// The 7 report tabs.
+/// Number of report tabs.
+const TAB_COUNT: usize = 8;
+
+/// The 8 report tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReportTab {
     Overview,
@@ -40,6 +43,7 @@ pub enum ReportTab {
     Analysis,
     Senses,
     Regions,
+    Lines,
 }
 
 impl ReportTab {
@@ -52,6 +56,7 @@ impl ReportTab {
             ReportTab::Analysis,
             ReportTab::Senses,
             ReportTab::Regions,
+            ReportTab::Lines,
         ]
     }
 
@@ -64,6 +69,7 @@ impl ReportTab {
             ReportTab::Analysis  => "Analysis",
             ReportTab::Senses    => "Senses",
             ReportTab::Regions   => "Regions",
+            ReportTab::Lines     => "Lines",
         }
     }
 }
@@ -72,8 +78,8 @@ impl ReportTab {
 pub struct ReportApp {
     pub running: bool,
     pub current_tab: usize,
-    pub scroll: [u16; 7],
-    pub content: [Vec<Line<'static>>; 7],
+    pub scroll: [u16; TAB_COUNT],
+    pub content: [Vec<Line<'static>>; TAB_COUNT],
     /// Cached height of visible body area (updated on each render).
     pub visible_height: u16,
     // Summary data for title bar
@@ -90,7 +96,7 @@ impl ReportApp {
         Self {
             running: true,
             current_tab: 0,
-            scroll: [0; 7],
+            scroll: [0; TAB_COUNT],
             content,
             visible_height: 24,
             name: data.name.clone(),
@@ -133,16 +139,19 @@ impl ReportApp {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.running = false,
 
             // Tab selection by number
-            KeyCode::Char(c @ '1'..='7') => {
-                self.current_tab = (c as usize) - ('1' as usize);
+            KeyCode::Char(c @ '1'..='8') => {
+                let idx = (c as usize) - ('1' as usize);
+                if idx < TAB_COUNT {
+                    self.current_tab = idx;
+                }
             }
 
             // Tab cycling
             KeyCode::Tab => {
-                self.current_tab = (self.current_tab + 1) % 7;
+                self.current_tab = (self.current_tab + 1) % TAB_COUNT;
             }
             KeyCode::BackTab => {
-                self.current_tab = (self.current_tab + 6) % 7;
+                self.current_tab = (self.current_tab + TAB_COUNT - 1) % TAB_COUNT;
             }
 
             // Scroll down

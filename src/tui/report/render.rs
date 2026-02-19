@@ -8,7 +8,7 @@
 //! │  (scrollable tab content)                                           █│
 //! │                                                                     ▼│
 //! ├───────────────────────────────────────────────────────────────────────┤
-//! │ [1-7] Section  [↑↓/jk] Scroll  [q] Quit                             │
+//! │ [1-8] Section  [↑↓/jk] Scroll  [q] Quit                             │
 //! └───────────────────────────────────────────────────────────────────────┘
 
 use ratatui::Frame;
@@ -129,7 +129,7 @@ fn render_body(frame: &mut Frame, area: Rect, app: &ReportApp) {
 
 fn render_status_bar(frame: &mut Frame, area: Rect) {
     let status = Line::from(vec![
-        Span::styled(" [1-7]", Style::default().fg(Color::Yellow)),
+        Span::styled(" [1-8]", Style::default().fg(Color::Yellow)),
         Span::raw(" Section  "),
         Span::styled("[↑↓/jk]", Style::default().fg(Color::Yellow)),
         Span::raw(" Scroll  "),

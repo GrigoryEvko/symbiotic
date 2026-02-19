@@ -9,12 +9,13 @@ mod threads;
 mod analysis;
 mod senses;
 mod regions;
+mod lines;
 
 use ratatui::text::Line;
 use super::data::ReportData;
 
 /// Build pre-rendered content for all tabs.
-pub fn build_all(data: &ReportData, width: u16) -> [Vec<Line<'static>>; 7] {
+pub fn build_all(data: &ReportData, width: u16) -> [Vec<Line<'static>>; 8] {
     [
         overview::build(data, width),
         cpu::build(data, width),
@@ -23,6 +24,6 @@ pub fn build_all(data: &ReportData, width: u16) -> [Vec<Line<'static>>; 7] {
         analysis::build(data, width),
         senses::build(data, width),
         regions::build(data, width),
+        lines::build(data, width),
     ]
 }
-

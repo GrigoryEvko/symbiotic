@@ -107,7 +107,8 @@ cli = ["dep:clap", "tui"]
 flamegraph = ["dep:inferno", "profiling"]
 html-report = []
 ebpf = ["dep:aya", "dep:aya-log", "dep:blazesym"]
-full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report", "ebpf"]
+line-profiler = ["pmu", "dep:blazesym"]
+full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report", "ebpf", "line-profiler"]
 
 [dev-dependencies]
 rand = "0.8"

@@ -84,6 +84,11 @@ pub struct BenchProfiler {
     /// Wrapped in Mutex for interior mutability in report().
     #[cfg(feature = "ebpf")]
     ebpf_profiler: parking_lot::Mutex<Option<crate::ebpf::EbpfProfiler>>,
+
+    /// Per-line hardware profiler (IP sampling → DWARF → .symbiot trace).
+    /// Wrapped in Mutex so report() can take() it via &self.
+    #[cfg(feature = "line-profiler")]
+    line_profiler: parking_lot::Mutex<Option<crate::line_profiler::LineProfiler>>,
 }
 
 impl BenchProfiler {
@@ -146,6 +151,29 @@ impl BenchProfiler {
         #[cfg(feature = "ebpf")]
         let ebpf_profiler = Some(crate::ebpf::EbpfProfiler::new());
 
+        // Per-line hardware profiler (IP sampling across all CPUs)
+        #[cfg(feature = "line-profiler")]
+        let line_profiler = match crate::line_profiler::LineProfiler::new(
+            crate::line_profiler::SamplerConfig::default(),
+        ) {
+            Ok(lp) => {
+                println!("{} Line Profiler: {} ({} samplers)",
+                    "║".bright_cyan(),
+                    "✓ Enabled".bright_green(),
+                    lp.sampler_count(),
+                );
+                Some(lp)
+            }
+            Err(e) => {
+                println!("{} Line Profiler: {} ({})",
+                    "║".bright_cyan(),
+                    "✗ Disabled".bright_red(),
+                    e,
+                );
+                None
+            }
+        };
+
         Self {
             name: name.clone(),
             _handle: None,
@@ -158,6 +186,8 @@ impl BenchProfiler {
             start_stat,
             #[cfg(feature = "ebpf")]
             ebpf_profiler: parking_lot::Mutex::new(ebpf_profiler),
+            #[cfg(feature = "line-profiler")]
+            line_profiler: parking_lot::Mutex::new(line_profiler),
         }
     }
 
@@ -276,6 +306,26 @@ impl BenchProfiler {
         // Full sensory snapshot — organism knows itself
         snapshot.sensory_snapshot = Some(crate::senses::SensorySnapshot::capture());
 
+        // Per-line profiling: stop sampling, resolve IPs, export .symbiot
+        #[cfg(feature = "line-profiler")]
+        let line_trace = {
+            let lp = self.line_profiler.lock().take();
+            lp.map(|profiler| {
+                let trace = profiler.stop_and_resolve(&self.name, wall_secs);
+                let path = std::path::PathBuf::from(format!("{}.symbiot", self.name));
+                if let Err(e) = trace.write_to(&path) {
+                    eprintln!("[line-profiler] Failed to write {}: {}", path.display(), e);
+                } else {
+                    eprintln!("[line-profiler] Wrote {} ({} lines across {} files)",
+                        path.display(),
+                        trace.hottest_lines.len(),
+                        trace.files.len(),
+                    );
+                }
+                trace
+            })
+        };
+
         // ── Compute analysis data ────────────────────────────────────
         let bottleneck_analyzer = BottleneckAnalyzer::new();
         let bottlenecks = bottleneck_analyzer.analyze_from_metrics(
@@ -317,6 +367,8 @@ impl BenchProfiler {
                 attributed_fns,
                 #[cfg(feature = "profiling")]
                 region_tree: Some(crate::RegionRegistry::global().merged_tree()),
+                #[cfg(feature = "line-profiler")]
+                line_trace,
             };
 
             if let Err(e) = crate::tui::report::run(report_data) {
@@ -327,6 +379,8 @@ impl BenchProfiler {
         #[cfg(not(feature = "tui"))]
         {
             let _ = (&bottlenecks, &contentions, &attributed_fns);
+            #[cfg(feature = "line-profiler")]
+            let _ = &line_trace;
             // Compact ~30-line summary when ratatui is not available
             println!("\n═══ {} ═══ {} ═══", self.name, format_duration(duration));
 
