@@ -136,13 +136,18 @@ impl LineProfiler {
         )
     }
 
-    /// Export a `.symbiot` trace file after stopping.
+    /// Export a `.symbiot` trace file (zstd-compressed) after stopping.
     ///
-    /// Convenience wrapper that calls `stop_and_resolve` then writes JSON.
+    /// Convenience wrapper that calls `stop_and_resolve` then writes compressed trace.
     pub fn export(self, name: &str, duration_secs: f64, path: &Path) -> io::Result<SymbiotTrace> {
         let trace = self.stop_and_resolve(name, duration_secs);
         trace.write_to(path)?;
-        eprintln!("[line-profiler] Wrote {}", path.display());
+        let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        eprintln!(
+            "[line-profiler] Wrote {} ({} compressed)",
+            path.display(),
+            humansize::format_size(file_size, humansize::BINARY),
+        );
         Ok(trace)
     }
 

@@ -74,6 +74,7 @@ perf-event2 = { version = "0.7", optional = true }
 aya = { version = "0.13", optional = true }
 aya-log = { version = "0.2", optional = true }
 blazesym = { version = "0.2", optional = true, features = ["apk", "dwarf", "gsym", "zlib", "zstd", "xz"] }
+zstd = { version = "0.13", optional = true }
 
 # Optional: jemalloc memory profiling
 [dependencies.tikv-jemalloc-ctl]
@@ -107,7 +108,7 @@ cli = ["dep:clap", "tui"]
 flamegraph = ["dep:inferno", "profiling"]
 html-report = []
 ebpf = ["dep:aya", "dep:aya-log", "dep:blazesym"]
-line-profiler = ["pmu", "dep:blazesym"]
+line-profiler = ["pmu", "dep:blazesym", "dep:zstd"]
 full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report", "ebpf", "line-profiler"]
 
 [dev-dependencies]

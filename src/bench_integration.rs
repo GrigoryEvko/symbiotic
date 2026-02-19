@@ -316,8 +316,10 @@ impl BenchProfiler {
                 if let Err(e) = trace.write_to(&path) {
                     eprintln!("[line-profiler] Failed to write {}: {}", path.display(), e);
                 } else {
-                    eprintln!("[line-profiler] Wrote {} ({} lines across {} files)",
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    eprintln!("[line-profiler] Wrote {} ({}, {} lines across {} files)",
                         path.display(),
+                        humansize::format_size(size, humansize::BINARY),
                         trace.hottest_lines.len(),
                         trace.files.len(),
                     );

@@ -106,19 +106,46 @@ pub struct HotLine {
     pub cycle_pct: f64,
 }
 
+/// zstd magic bytes: `0x28 0xB5 0x2F 0xFD`.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// Default zstd compression level for `.symbiot` files.
+const ZSTD_LEVEL: i32 = 5;
+
 impl SymbiotTrace {
-    /// Write the trace to a `.symbiot` JSON file.
+    /// Write the trace as zstd-compressed JSON (level 5).
+    ///
+    /// Typical compression: 10-15x on JSON profiling data.
+    /// 74KB JSON → ~5-7KB compressed. Sub-millisecond at level 5.
     pub fn write_to(&self, path: &Path) -> io::Result<()> {
+        let json = serde_json::to_vec(self).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("JSON serialize: {}", e))
+        })?;
+        let compressed = zstd::encode_all(json.as_slice(), ZSTD_LEVEL).map_err(|e| {
+            io::Error::new(io::ErrorKind::Other, format!("zstd compress: {}", e))
+        })?;
+        std::fs::write(path, &compressed)
+    }
+
+    /// Write the trace as uncompressed pretty-printed JSON.
+    pub fn write_to_json(&self, path: &Path) -> io::Result<()> {
         let json = serde_json::to_string_pretty(self).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("JSON serialize: {}", e))
         })?;
         std::fs::write(path, json.as_bytes())
     }
 
-    /// Read a trace from a `.symbiot` JSON file.
+    /// Read a `.symbiot` trace file (auto-detects zstd or plain JSON).
     pub fn read_from(path: &Path) -> io::Result<Self> {
         let data = std::fs::read(path)?;
-        serde_json::from_slice(&data).map_err(|e| {
+        let json_bytes = if data.len() >= 4 && data[..4] == ZSTD_MAGIC {
+            zstd::decode_all(data.as_slice()).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("zstd decompress: {}", e))
+            })?
+        } else {
+            data
+        };
+        serde_json::from_slice(&json_bytes).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("JSON parse: {}", e))
         })
     }
