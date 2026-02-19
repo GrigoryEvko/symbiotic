@@ -22,8 +22,6 @@ pub mod pmu;
 pub mod correlation;
 pub mod analysis;
 pub mod report;
-#[allow(unused)]
-pub mod hybrid;
 #[cfg(feature = "tui")]
 pub mod tui;
 

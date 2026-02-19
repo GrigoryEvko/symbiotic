@@ -12,7 +12,6 @@ use std::fmt::Write;
 // TODO: Import dependencies
 // use colored::*;
 // use prettytable::{Table, Row, Cell, format};
-// use crate::hybrid::ProfileResults;
 
 /// Generate an extremely detailed performance report
 pub fn generate_extreme_detail_report(results: &ProfileResults) -> String {
