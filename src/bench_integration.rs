@@ -345,24 +345,27 @@ impl BenchProfiler {
 
         // Per-line profiling: stop sampling, resolve IPs, export .symbiot
         #[cfg(feature = "line-profiler")]
-        let line_trace = {
+        let (line_trace, line_ip_histograms) = {
             let lp = self.line_profiler.lock().take();
-            lp.map(|profiler| {
-                let trace = profiler.stop_and_resolve(&self.name, wall_secs);
-                let path = std::path::PathBuf::from(format!("{}.symbiot", self.name));
-                if let Err(e) = trace.write_to(&path) {
-                    eprintln!("[line-profiler] Failed to write {}: {}", path.display(), e);
-                } else {
-                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    eprintln!("[line-profiler] Wrote {} ({}, {} lines across {} files)",
-                        path.display(),
-                        humansize::format_size(size, humansize::BINARY),
-                        trace.hottest_lines.len(),
-                        trace.files.len(),
-                    );
+            match lp {
+                Some(profiler) => {
+                    let result = profiler.stop_and_resolve(&self.name, wall_secs);
+                    let path = std::path::PathBuf::from(format!("{}.symbiot", self.name));
+                    if let Err(e) = result.trace.write_to(&path) {
+                        eprintln!("[line-profiler] Failed to write {}: {}", path.display(), e);
+                    } else {
+                        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        eprintln!("[line-profiler] Wrote {} ({}, {} lines across {} files)",
+                            path.display(),
+                            humansize::format_size(size, humansize::BINARY),
+                            result.trace.hottest_lines.len(),
+                            result.trace.files.len(),
+                        );
+                    }
+                    (Some(result.trace), result.ip_histograms)
                 }
-                trace
-            })
+                None => (None, hashbrown::HashMap::new()),
+            }
         };
 
         // ── Compute analysis data ────────────────────────────────────
@@ -413,7 +416,57 @@ impl BenchProfiler {
             // Export VS Code-like HTML dashboard (self-contained, offline)
             #[cfg(feature = "dashboard")]
             {
-                let dashboard_data = crate::dashboard::DashboardData::from_report(&report_data);
+                let mut dashboard_data = crate::dashboard::DashboardData::from_report(&report_data);
+
+                // ── Build unified Timeline from BPF + region events ──
+                #[cfg(feature = "profiling")]
+                {
+                    let mut last_s = 0u64;
+                    let mut last_sc = 0u64;
+                    let mut last_l = 0u64;
+
+                    #[cfg(feature = "ebpf")]
+                    let ebpf_tl = self.ebpf_profiler.as_ref().as_ref().map(|e| &e.timeline);
+                    #[cfg(not(feature = "ebpf"))]
+                    let ebpf_tl: Option<&crate::ebpf::timeline::TimelineReader> = None;
+
+                    let sources = crate::timeline::TimelineSources::collect(
+                        ebpf_tl,
+                        &mut last_s,
+                        &mut last_sc,
+                        &mut last_l,
+                    );
+
+                    let tl = crate::timeline::Timeline::build(sources);
+                    if !tl.is_empty() {
+                        eprintln!(
+                            "[timeline] {} events across {} threads ({:.2}ms span)",
+                            tl.len(),
+                            tl.tids.len(),
+                            tl.duration_ns() as f64 / 1e6,
+                        );
+                        dashboard_data.timeline = Some(tl);
+                    }
+                }
+
+                // ── Hot-function disassembly for multi-level code view ──
+                #[cfg(feature = "disasm")]
+                {
+                    if !line_ip_histograms.is_empty() {
+                        let hot_fns = crate::line_profiler::disasm::disassemble_hot_functions(
+                            &line_ip_histograms, 20,
+                        );
+                        if !hot_fns.is_empty() {
+                            eprintln!(
+                                "[disasm] Disassembled {} hot functions ({} total insns)",
+                                hot_fns.len(),
+                                hot_fns.iter().map(|f| f.instructions.len()).sum::<usize>(),
+                            );
+                            dashboard_data.assembly = hot_fns;
+                        }
+                    }
+                }
+
                 let reports_dir = std::path::PathBuf::from("reports");
                 if !reports_dir.exists() {
                     let _ = std::fs::create_dir_all(&reports_dir);
@@ -422,6 +475,22 @@ impl BenchProfiler {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
+
+                // Chrome trace with real Timeline timestamps (for Perfetto)
+                {
+                    let trace_path = reports_dir.join(format!("{}-{}.trace.json", self.name, timestamp));
+                    let tl_ref = dashboard_data.timeline.as_ref();
+                    match crate::export::chrome_trace::write_chrome_trace(&trace_path, tl_ref) {
+                        Ok(()) => {
+                            let size = std::fs::metadata(&trace_path).map(|m| m.len()).unwrap_or(0);
+                            eprintln!("[chrome-trace] Wrote {} ({})",
+                                trace_path.display(),
+                                humansize::format_size(size, humansize::BINARY));
+                        }
+                        Err(e) => eprintln!("[chrome-trace] Failed: {}", e),
+                    }
+                }
+
                 let html_path = reports_dir.join(format!("{}-{}.html", self.name, timestamp));
                 match crate::dashboard::write_html(&dashboard_data, &html_path) {
                     Ok(()) => {
@@ -443,7 +512,7 @@ impl BenchProfiler {
         {
             let _ = (&bottlenecks, &contentions, &attributed_fns);
             #[cfg(feature = "line-profiler")]
-            let _ = &line_trace;
+            let _ = (&line_trace, &line_ip_histograms);
             // Compact ~30-line summary when ratatui is not available
             println!("\n═══ {} ═══ {} ═══", self.name, format_duration(duration));
 

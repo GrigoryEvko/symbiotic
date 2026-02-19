@@ -47,6 +47,16 @@ use std::path::Path;
 pub use sampler::{EventKind, SamplerConfig};
 pub use symbiot::SymbiotTrace;
 
+/// Result of stopping the line profiler: resolved trace + raw IP histograms.
+///
+/// The trace contains per-(file, line) aggregated sample counts.
+/// The IP histograms are the raw per-event, per-instruction-pointer counts
+/// needed by the disassembler to annotate individual machine instructions.
+pub struct LineProfileResult {
+    pub trace: SymbiotTrace,
+    pub ip_histograms: HashMap<EventKind, HashMap<u64, u64>>,
+}
+
 /// Per-line hardware profiler.
 ///
 /// Created at profiling start, consumed at stop to produce a `SymbiotTrace`.
@@ -69,7 +79,10 @@ impl LineProfiler {
     ///
     /// This is the expensive step: DWARF resolution can take 100-500ms for
     /// 10K unique IPs. Call this at the end of profiling, not on the hot path.
-    pub fn stop_and_resolve(mut self, name: &str, duration_secs: f64) -> SymbiotTrace {
+    ///
+    /// Returns both the resolved trace and the raw IP histograms. The histograms
+    /// are needed by the disassembler to annotate individual instructions.
+    pub fn stop_and_resolve(mut self, name: &str, duration_secs: f64) -> LineProfileResult {
         // 1. Drain all ring buffers → per-event IP histograms
         let ip_histograms = self.samplers.drain_all();
 
@@ -141,29 +154,31 @@ impl LineProfiler {
             dtlb_miss: self.config.dtlb_period,
         };
 
-        symbiot::build_trace(
+        let trace = symbiot::build_trace(
             name,
             duration_secs,
             sample_config,
             per_line,
             &ip_functions,
             resolution.unresolved_count as u64,
-        )
+        );
+
+        LineProfileResult { trace, ip_histograms }
     }
 
     /// Export a `.symbiot` trace file (zstd-compressed) after stopping.
     ///
     /// Convenience wrapper that calls `stop_and_resolve` then writes compressed trace.
-    pub fn export(self, name: &str, duration_secs: f64, path: &Path) -> io::Result<SymbiotTrace> {
-        let trace = self.stop_and_resolve(name, duration_secs);
-        trace.write_to(path)?;
+    pub fn export(self, name: &str, duration_secs: f64, path: &Path) -> io::Result<LineProfileResult> {
+        let result = self.stop_and_resolve(name, duration_secs);
+        result.trace.write_to(path)?;
         let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         eprintln!(
             "[line-profiler] Wrote {} ({} compressed)",
             path.display(),
             humansize::format_size(file_size, humansize::BINARY),
         );
-        Ok(trace)
+        Ok(result)
     }
 
     /// Number of active samplers (events × CPUs).
