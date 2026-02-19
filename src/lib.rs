@@ -39,6 +39,10 @@ pub mod senses;
 // Export formats (JSON, Chrome Trace, Flamegraph, HTML)
 pub mod export;
 
+// Unified timeline (merges BPF + region + PMU events)
+#[cfg(feature = "profiling")]
+pub mod timeline;
+
 // Differential profiling (compare two runs)
 pub mod diff;
 
