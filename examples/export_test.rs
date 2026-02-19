@@ -62,7 +62,7 @@ fn main() {
 
     // Export Chrome Trace
     let trace_path = std::path::Path::new("/tmp/di-export-test-trace.json");
-    match deep_inspector::export::chrome_trace::write_chrome_trace(trace_path) {
+    match deep_inspector::export::chrome_trace::write_chrome_trace(trace_path, None) {
         Ok(()) => println!("Chrome trace exported to {}", trace_path.display()),
         Err(e) => println!("Chrome trace export failed: {}", e),
     }

@@ -2,13 +2,10 @@
 //!
 //! Emits the JSON Array Format: `[{"ph":"X","name":"sort","ts":0,"dur":1234,...}]`
 //!
-//! Each profiled region becomes a "complete" event (`ph: "X"`) with:
-//! - `name`: region name
-//! - `ts`: start timestamp in microseconds
-//! - `dur`: duration in microseconds
-//! - `pid`: process ID (always 1 for single-process)
-//! - `tid`: thread ID
-//! - `args`: hardware metrics (IPC, cache misses, etc.)
+//! Two modes:
+//! - **With Timeline**: uses real CLOCK_MONOTONIC timestamps from the unified
+//!   timeline, including regions, off-CPU, syscalls, and locks.
+//! - **Fallback**: synthetic sequential timestamps from the region tree.
 //!
 //! Open the output in:
 //! - https://ui.perfetto.dev/ (drag & drop the .json file)
@@ -20,7 +17,7 @@
 struct TraceEvent {
     /// Event name (region name)
     name: String,
-    /// Category (always "region" for our events)
+    /// Category
     cat: &'static str,
     /// Phase: "X" = complete event (has start + duration)
     ph: &'static str,
@@ -58,6 +55,10 @@ struct TraceArgs {
     alloc_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     call_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    syscall: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    futex_addr: Option<String>,
 }
 
 #[cfg(feature = "profiling")]
@@ -66,12 +67,105 @@ impl TraceArgs {
         self.ipc.is_none()
             && self.cycles.is_none()
             && self.l1d_misses.is_none()
+            && self.syscall.is_none()
+            && self.futex_addr.is_none()
     }
 }
 
-/// Generate Chrome Trace events from the region registry.
+/// Generate Chrome Trace from a unified Timeline (real timestamps).
 ///
-/// Returns a JSON string in the Chrome Trace Array Format.
+/// Each timeline event becomes a trace event with actual CLOCK_MONOTONIC
+/// timestamps, giving accurate thread-level parallelism in Perfetto.
+#[cfg(feature = "profiling")]
+pub fn generate_chrome_trace_from_timeline(
+    timeline: &crate::timeline::Timeline,
+) -> Result<String, String> {
+    use crate::timeline::TimelineEventKind;
+
+    let t0 = timeline.start_ns;
+    let mut events: Vec<TraceEvent> = Vec::with_capacity(timeline.events.len());
+
+    for ev in &timeline.events {
+        let ts_us = (ev.ts_ns - t0) as f64 / 1000.0;
+        let dur_ns = ev.end_ns.saturating_sub(ev.ts_ns);
+        let dur_us = dur_ns as f64 / 1000.0;
+
+        // Skip zero-duration point events (PMU samples don't map to "X" events)
+        if dur_ns == 0 {
+            continue;
+        }
+
+        let (name, cat, args) = match &ev.kind {
+            TimelineEventKind::Region { name, .. } => {
+                (name.clone(), "region", TraceArgs::default())
+            }
+            TimelineEventKind::OffCpu { off_cpu_ns, .. } => {
+                let mut args = TraceArgs::default();
+                args.cycles = Some(*off_cpu_ns);
+                (
+                    format!("off-cpu ({})", fmt_ns(*off_cpu_ns)),
+                    "sched",
+                    args,
+                )
+            }
+            TimelineEventKind::Syscall {
+                name, duration_ns, ..
+            } => {
+                let mut args = TraceArgs::default();
+                args.syscall = Some(name.clone());
+                (
+                    format!("{} ({})", name, fmt_ns(*duration_ns)),
+                    "syscall",
+                    args,
+                )
+            }
+            TimelineEventKind::Lock {
+                futex_addr,
+                wait_ns,
+            } => {
+                let mut args = TraceArgs::default();
+                args.futex_addr = Some(format!("0x{:x}", futex_addr));
+                (
+                    format!("lock wait ({})", fmt_ns(*wait_ns)),
+                    "lock",
+                    args,
+                )
+            }
+            TimelineEventKind::PmuSample { .. } => continue,
+        };
+
+        events.push(TraceEvent {
+            name,
+            cat,
+            ph: "X",
+            ts: ts_us,
+            dur: dur_us.max(0.001), // Perfetto needs dur > 0
+            pid: 1,
+            tid: ev.tid as u64,
+            args,
+        });
+    }
+
+    serde_json::to_string_pretty(&events)
+        .map_err(|e| format!("Chrome trace serialization failed: {}", e))
+}
+
+#[cfg(feature = "profiling")]
+fn fmt_ns(ns: u64) -> String {
+    if ns < 1_000 {
+        format!("{}ns", ns)
+    } else if ns < 1_000_000 {
+        format!("{:.1}\u{00B5}s", ns as f64 / 1e3)
+    } else if ns < 1_000_000_000 {
+        format!("{:.2}ms", ns as f64 / 1e6)
+    } else {
+        format!("{:.3}s", ns as f64 / 1e9)
+    }
+}
+
+/// Generate Chrome Trace events from the region registry (fallback).
+///
+/// Uses synthetic sequential timestamps when no Timeline is available.
 #[cfg(feature = "profiling")]
 pub fn generate_chrome_trace() -> Result<String, String> {
     let registry = crate::regions::RegionRegistry::global();
@@ -80,8 +174,6 @@ pub fn generate_chrome_trace() -> Result<String, String> {
     let mut events: Vec<TraceEvent> = Vec::new();
 
     for (tid, tree) in &per_thread {
-        // Each thread's regions are laid out sequentially.
-        // We assign timestamps based on wall_time_ns, starting from 0.
         let mut offset_us = 0.0;
         flatten_tree(&tree.children, *tid, &mut offset_us, &mut events);
     }
@@ -90,11 +182,24 @@ pub fn generate_chrome_trace() -> Result<String, String> {
         .map_err(|e| format!("Chrome trace serialization failed: {}", e))
 }
 
-/// Write Chrome Trace JSON to a file.
+/// Write Chrome Trace JSON to a file, preferring real Timeline timestamps.
 #[cfg(feature = "profiling")]
-pub fn write_chrome_trace(path: &std::path::Path) -> Result<(), String> {
+pub fn write_chrome_trace(
+    path: &std::path::Path,
+    timeline: Option<&crate::timeline::Timeline>,
+) -> Result<(), String> {
     use std::io::Write;
-    let json = generate_chrome_trace()?;
+
+    let json = if let Some(tl) = timeline {
+        if !tl.is_empty() {
+            generate_chrome_trace_from_timeline(tl)?
+        } else {
+            generate_chrome_trace()?
+        }
+    } else {
+        generate_chrome_trace()?
+    };
+
     let mut file = std::fs::File::create(path)
         .map_err(|e| format!("Failed to create {}: {}", path.display(), e))?;
     file.write_all(json.as_bytes())
@@ -102,10 +207,7 @@ pub fn write_chrome_trace(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Recursively flatten the region tree into trace events.
-///
-/// Children are placed sequentially within the parent's duration,
-/// creating a nested timeline view in Perfetto.
+/// Recursively flatten the region tree into trace events (synthetic timestamps).
 #[cfg(feature = "profiling")]
 fn flatten_tree(
     children: &[crate::regions::RegionNode],
@@ -133,23 +235,57 @@ fn flatten_tree(
             pid: 1,
             tid,
             args: TraceArgs {
-                ipc: if ipc > 0.0 { Some((ipc * 100.0).round() / 100.0) } else { None },
-                cycles: if node.counters.cycles > 0 { Some(node.counters.cycles) } else { None },
-                instructions: if node.counters.instructions > 0 { Some(node.counters.instructions) } else { None },
-                branch_miss_rate: if bmr > 0.0 { Some((bmr * 10000.0).round() / 100.0) } else { None },
-                l1d_misses: if node.counters.l1d_misses > 0 { Some(node.counters.l1d_misses) } else { None },
-                llc_misses: if node.counters.llc_misses > 0 { Some(node.counters.llc_misses) } else { None },
-                alloc_count: if node.counters.alloc_count > 0 { Some(node.counters.alloc_count) } else { None },
-                alloc_bytes: if node.counters.alloc_bytes > 0 { Some(node.counters.alloc_bytes) } else { None },
-                call_count: if node.call_count > 1 { Some(node.call_count) } else { None },
+                ipc: if ipc > 0.0 {
+                    Some((ipc * 100.0).round() / 100.0)
+                } else {
+                    None
+                },
+                cycles: if node.counters.cycles > 0 {
+                    Some(node.counters.cycles)
+                } else {
+                    None
+                },
+                instructions: if node.counters.instructions > 0 {
+                    Some(node.counters.instructions)
+                } else {
+                    None
+                },
+                branch_miss_rate: if bmr > 0.0 {
+                    Some((bmr * 10000.0).round() / 100.0)
+                } else {
+                    None
+                },
+                l1d_misses: if node.counters.l1d_misses > 0 {
+                    Some(node.counters.l1d_misses)
+                } else {
+                    None
+                },
+                llc_misses: if node.counters.llc_misses > 0 {
+                    Some(node.counters.llc_misses)
+                } else {
+                    None
+                },
+                alloc_count: if node.counters.alloc_count > 0 {
+                    Some(node.counters.alloc_count)
+                } else {
+                    None
+                },
+                alloc_bytes: if node.counters.alloc_bytes > 0 {
+                    Some(node.counters.alloc_bytes)
+                } else {
+                    None
+                },
+                call_count: if node.call_count > 1 {
+                    Some(node.call_count)
+                } else {
+                    None
+                },
+                ..Default::default()
             },
         });
 
-        // Recurse into children — they sit inside the parent's time span
         let mut child_offset = start_us;
         flatten_tree(&node.children, tid, &mut child_offset, events);
-
-        // Advance offset past this node's duration
         *offset_us += dur_us;
     }
 }

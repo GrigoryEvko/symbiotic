@@ -504,7 +504,7 @@ impl BenchProfiler {
     /// Open the resulting JSON in https://ui.perfetto.dev/
     #[cfg(feature = "profiling")]
     pub fn export_chrome_trace(&self, path: &std::path::Path) -> Result<(), String> {
-        crate::export::chrome_trace::write_chrome_trace(path)
+        crate::export::chrome_trace::write_chrome_trace(path, None)
     }
 
     /// Export a flamegraph SVG from the region tree.
