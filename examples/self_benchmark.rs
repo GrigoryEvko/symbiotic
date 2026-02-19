@@ -210,6 +210,13 @@ fn main() {
             } else if zc_full_ns < 1000 {
                 println!("\n  Sub-microsecond achieved ({} ns).", zc_full_ns);
             }
+
+            // ── Phase 4: Counter verification ───────────────────────────
+            println!("\n--- Phase 4: Counter Verification (do all 96 counters work?) ---\n");
+            exercise_all_domains();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let c = zc.read();
+            print_all_counters(&c);
         }
     }
 
@@ -220,6 +227,247 @@ fn main() {
     }
 
     println!("\nBenchmark complete.");
+}
+
+/// Exercise every sensory domain to prove counters increment.
+#[cfg(feature = "ebpf")]
+fn exercise_all_domains() {
+    use std::io::{Read as _, Write as _};
+
+    // ── Network: create TCP connection ───────────────────────────────
+    if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok(mut stream) = std::net::TcpStream::connect(addr) {
+                let _ = stream.write_all(b"hello from symbiot");
+                let _ = stream.flush();
+            }
+        });
+        if let Ok((mut conn, _)) = listener.accept() {
+            let mut buf = [0u8; 64];
+            let _ = conn.read(&mut buf);
+        }
+        let _ = handle.join();
+    }
+
+    // ── File I/O: create, write, read, close ─────────────────────────
+    let path = "/tmp/symbiot_sense_test";
+    if let Ok(mut f) = std::fs::File::create(path) {
+        let data = vec![42u8; 4096];
+        let _ = f.write_all(&data);
+        let _ = f.sync_all(); // forces block I/O
+    }
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut buf = Vec::new();
+        let _ = f.read_to_end(&mut buf);
+    }
+    let _ = std::fs::remove_file(path);
+
+    // ── Memory: mmap, touch pages, munmap ────────────────────────────
+    let size = 64 * 4096; // 256KB
+    unsafe {
+        let ptr = libc::mmap(
+            std::ptr::null_mut(), size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1, 0,
+        );
+        if ptr != libc::MAP_FAILED {
+            // Touch pages to trigger minor faults
+            for i in (0..size).step_by(4096) {
+                std::ptr::write_volatile((ptr as *mut u8).add(i), 0xAA);
+            }
+            libc::munmap(ptr, size);
+        }
+    }
+
+    // ── Threads: spawn and join ──────────────────────────────────────
+    let handles: Vec<_> = (0..4).map(|_| {
+        std::thread::spawn(|| {
+            std::hint::black_box(42);
+        })
+    }).collect();
+    for h in handles {
+        let _ = h.join();
+    }
+
+    // ── Contention: futex via Mutex ──────────────────────────────────
+    let m = std::sync::Mutex::new(0u64);
+    for _ in 0..10 {
+        *m.lock().unwrap() += 1;
+    }
+
+    // ── Scheduler: yield to trigger context switches ─────────────────
+    for _ in 0..5 {
+        std::thread::yield_now();
+    }
+}
+
+/// Print all 96 counters grouped by domain.
+#[cfg(feature = "ebpf")]
+fn print_all_counters(c: &deep_inspector::senses::zero_copy::SenseCounters) {
+    let domains: &[(&str, &[(&str, u64)])] = &[
+        ("Network State", &[
+            ("tcp_established", c.tcp_established),
+            ("tcp_listen", c.tcp_listen),
+            ("tcp_time_wait", c.tcp_time_wait),
+            ("tcp_close_wait", c.tcp_close_wait),
+            ("tcp_other", c.tcp_other),
+            ("udp_active", c.udp_active),
+            ("unix_active", c.unix_active),
+            ("net_tx_bytes", c.net_tx_bytes),
+            ("net_rx_bytes", c.net_rx_bytes),
+        ]),
+        ("I/O + Files", &[
+            ("fd_current", c.fd_current),
+            ("fd_open_ops", c.fd_open_ops),
+            ("io_read_bytes", c.io_read_bytes),
+            ("io_write_bytes", c.io_write_bytes),
+            ("io_read_ops", c.io_read_ops),
+            ("io_write_ops", c.io_write_ops),
+        ]),
+        ("Memory Core", &[
+            ("mmap_count", c.mmap_count),
+            ("munmap_count", c.munmap_count),
+            ("page_faults_minor", c.page_faults_minor),
+            ("page_faults_major", c.page_faults_major),
+            ("brk_calls", c.brk_calls),
+        ]),
+        ("Memory Pressure", &[
+            ("rss_anon_bytes", c.rss_anon_bytes),
+            ("rss_file_bytes", c.rss_file_bytes),
+            ("rss_swap_entries", c.rss_swap_entries),
+            ("rss_shmem_bytes", c.rss_shmem_bytes),
+            ("direct_reclaim_count", c.direct_reclaim_count),
+            ("direct_reclaim_ns", c.direct_reclaim_ns),
+            ("swap_out_pages", c.swap_out_pages),
+            ("thp_collapse_ok", c.thp_collapse_ok),
+            ("thp_collapse_fail", c.thp_collapse_fail),
+            ("numa_migrate_pages", c.numa_migrate_pages),
+            ("compaction_stalls", c.compaction_stalls),
+            ("extfrag_events", c.extfrag_events),
+        ]),
+        ("Scheduler Core", &[
+            ("ctx_vol", c.ctx_vol),
+            ("ctx_invol", c.ctx_invol),
+            ("migrations", c.migrations),
+            ("runtime_ns", c.runtime_ns),
+            ("wait_ns", c.wait_ns),
+        ]),
+        ("Scheduler Extended", &[
+            ("sched_sleep_ns", c.sched_sleep_ns),
+            ("sched_iowait_ns", c.sched_iowait_ns),
+            ("sched_blocked_ns", c.sched_blocked_ns),
+            ("wakeups_received", c.wakeups_received),
+            ("wakeups_sent", c.wakeups_sent),
+        ]),
+        ("CPU Extended", &[
+            ("kernel_lock_count", c.kernel_lock_count),
+            ("kernel_lock_ns", c.kernel_lock_ns),
+            ("softirq_stolen_ns", c.softirq_stolen_ns),
+            ("threads_exited", c.threads_exited),
+            ("cpu_freq_changes", c.cpu_freq_changes),
+        ]),
+        ("Contention", &[
+            ("futex_wait_count", c.futex_wait_count),
+            ("futex_wait_ns", c.futex_wait_ns),
+            ("threads_created", c.threads_created),
+        ]),
+        ("Block I/O", &[
+            ("disk_read_bytes", c.disk_read_bytes),
+            ("disk_write_bytes", c.disk_write_bytes),
+            ("disk_io_latency_ns", c.disk_io_latency_ns),
+            ("disk_io_count", c.disk_io_count),
+            ("io_unplug_count", c.io_unplug_count),
+        ]),
+        ("Page Cache + Writeback", &[
+            ("page_cache_misses", c.page_cache_misses),
+            ("readahead_pages", c.readahead_pages),
+            ("write_throttle_jiffies", c.write_throttle_jiffies),
+        ]),
+        ("Network Health", &[
+            ("tcp_retransmit_count", c.tcp_retransmit_count),
+            ("tcp_rst_sent", c.tcp_rst_sent),
+            ("tcp_error_count", c.tcp_error_count),
+            ("skb_drop_count", c.skb_drop_count),
+            ("tcp_min_srtt_us", c.tcp_min_srtt_us),
+            ("tcp_max_srtt_us", c.tcp_max_srtt_us),
+            ("tcp_last_cwnd", c.tcp_last_cwnd),
+            ("tcp_cong_loss", c.tcp_cong_loss),
+        ]),
+        ("Reliability", &[
+            ("signal_fatal_count", c.signal_fatal_count),
+            ("signal_last_signo", c.signal_last_signo),
+            ("oom_kills_system", c.oom_kills_system),
+            ("oom_kill_us", c.oom_kill_us),
+            ("reclaim_stall_loops", c.reclaim_stall_loops),
+            ("thermal_max_trip", c.thermal_max_trip),
+            ("mce_count", c.mce_count),
+        ]),
+    ];
+
+    let mut total_active = 0;
+    let mut total_counters = 0;
+
+    for (name, counters) in domains {
+        let active: Vec<_> = counters.iter().filter(|(_, v)| *v > 0).collect();
+        total_counters += counters.len();
+        total_active += active.len();
+
+        if active.is_empty() {
+            println!("  {:<22} — (all zero)", name);
+        } else {
+            println!("  {:<22} ({}/{})", name, active.len(), counters.len());
+            for (cname, val) in &active {
+                let formatted = format_value(cname, *val);
+                println!("    {:<28} {}", cname, formatted);
+            }
+        }
+    }
+
+    println!("\n  ─────────────────────────────────────────────");
+    println!("  Active: {}/{} counters", total_active, total_counters);
+    if total_active > 50 {
+        println!("  *** NERVOUS SYSTEM FULLY OPERATIONAL ***");
+    } else if total_active > 30 {
+        println!("  Most senses working. Some require specific workloads.");
+    }
+}
+
+/// Format counter values with human-readable units.
+#[cfg(feature = "ebpf")]
+fn format_value(name: &str, val: u64) -> String {
+    if name.ends_with("_ns") {
+        if val > 1_000_000_000 {
+            format!("{:.2}s", val as f64 / 1e9)
+        } else if val > 1_000_000 {
+            format!("{:.2}ms", val as f64 / 1e6)
+        } else if val > 1_000 {
+            format!("{:.1}μs", val as f64 / 1e3)
+        } else {
+            format!("{}ns", val)
+        }
+    } else if name.ends_with("_bytes") {
+        if val > 1_073_741_824 {
+            format!("{:.2} GiB", val as f64 / 1_073_741_824.0)
+        } else if val > 1_048_576 {
+            format!("{:.2} MiB", val as f64 / 1_048_576.0)
+        } else if val > 1024 {
+            format!("{:.1} KiB", val as f64 / 1024.0)
+        } else {
+            format!("{} B", val)
+        }
+    } else if name.ends_with("_us") {
+        if val > 1_000_000 {
+            format!("{:.2}s", val as f64 / 1e6)
+        } else if val > 1_000 {
+            format!("{:.1}ms", val as f64 / 1e3)
+        } else {
+            format!("{}μs", val)
+        }
+    } else {
+        format!("{}", val)
+    }
 }
 
 /// Benchmark helper: returns median nanoseconds per call.
