@@ -12,14 +12,10 @@ use crate::metrics::{
     CpuMetrics, MemoryMetrics, ThreadMetrics, JemallocSummaryMetrics,
     PerfMetrics, CacheMetrics, SimdMetrics,
 };
-use crate::display::{
-    format_bytes, format_number, format_duration,
-    gradient_progress_bar as create_progress_bar_impl,
-};
 use colored::Colorize;
 use crate::analysis::bottleneck::BottleneckAnalyzer;
-use crate::analysis::contention::ContentionAnalyzer;
-use crate::analysis::BottleneckType;
+#[cfg(not(feature = "tui"))]
+use crate::display::{format_bytes, format_duration};
 
 /// Simplified snapshot for benchmark profiling
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -51,11 +47,6 @@ pub struct BenchSnapshot {
     /// Full sensory snapshot (/proc/self identity, memory maps, FDs, network, scheduler)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensory_snapshot: Option<crate::senses::SensorySnapshot>,
-}
-
-/// Wrapper for gradient progress bar from display module
-fn create_progress_bar(percentage: f64, width: usize) -> String {
-    create_progress_bar_impl(percentage, 100.0, width)
 }
 
 /// RAII profiler for automatic benchmark profiling
@@ -285,669 +276,99 @@ impl BenchProfiler {
         // Full sensory snapshot — organism knows itself
         snapshot.sensory_snapshot = Some(crate::senses::SensorySnapshot::capture());
 
-        let width = 92;
-        let title = format!(" Benchmark Performance Results ");
-
-        // Header
-        println!("\n╭{}─ {} ─{}╮",
-            "─".repeat((width - title.len() - 4) / 2).bright_cyan(),
-            title.bright_white().bold(),
-            "─".repeat((width - title.len() - 4) / 2).bright_cyan()
-        );
-
-        println!("│ {:<40} {:<47} │",
-            format!("Benchmark: {}", self.name.bright_yellow()),
-            format!("Duration: {}", format_duration(duration).bright_green())
-        );
-
-        // CPU UTILIZATION Section — use process-wide snapshot when available
-        // (polling-based /proc/stat metrics show 0% for short workloads)
-        if let Some(cpu) = snapshot.cpu_metrics.as_ref() {
-            println!("├{}┤", "─".repeat(width).bright_cyan());
-            let cpu_header = format!("{}", "CPU UTILIZATION".bright_yellow().bold());
-            println!("│ {:<width$} │", cpu_header, width = width - 2);
-
-            // Prefer process-wide /proc/self/stat delta — exact even for short workloads
-            let (_total_pct, total_cores, user_pct, sys_pct) =
-                if let Some(ps) = snapshot.process_snapshot.as_ref() {
-                    if ps.cores_utilized > 0.001 {
-                        (
-                            ps.cores_utilized * 100.0,
-                            ps.cores_utilized,
-                            ps.user_percent * 100.0,
-                            ps.system_percent * 100.0,
-                        )
-                    } else {
-                        (cpu.total_usage_percent, cpu.total_usage_percent / 100.0, cpu.user_percent, cpu.system_percent)
-                    }
-                } else {
-                    (cpu.total_usage_percent, cpu.total_usage_percent / 100.0, cpu.user_percent, cpu.system_percent)
-                };
-
-            let cores_indicator = if total_cores > 4.0 {
-                "✓ PARALLEL".bright_green()
-            } else if total_cores > 1.5 {
-                "⚠ MODERATE".bright_yellow()
-            } else {
-                "✗ SERIAL".bright_red()
-            };
-
-            println!("│  {:.2} cores {}   Frequency: {:.1}/{:.1} GHz   Throttle: {:.0}% {:<24} │",
-                total_cores,
-                cores_indicator,
-                cpu.frequency_ghz,
-                cpu.max_frequency_ghz,
-                cpu.throttle_percent,
-                ""
-            );
-
-            // Per-core bars — only show when polling captured real data
-            let has_real_core_data = cpu.per_core_usage.iter().any(|u| *u > 1.0);
-            if has_real_core_data && !cpu.per_core_usage.is_empty() {
-                for (i, usage) in cpu.per_core_usage.iter().enumerate() {
-                    if i % 2 == 0 {
-                        print!("│  ");
-                    }
-                    print!("{} C{:02}:{:>3.0}%  ",
-                        create_progress_bar(*usage, 18),
-                        i, usage
-                    );
-                    if i % 2 == 1 || i == cpu.per_core_usage.len() - 1 {
-                        let padding = if i % 2 == 0 { 44 } else { 0 };
-                        println!("{:width$}│", "", width = padding);
-                    }
-                }
-            }
-
-            println!("│  User: {:>6.1}%  System: {:>5.1}%  IOWait: {:.1}%  Steal: {:.1}% {:<31} │",
-                user_pct,
-                sys_pct,
-                cpu.iowait_percent,
-                cpu.steal_percent,
-                ""
-            );
-        }
-
-        // MEMORY Section
-        if let Some(mem) = snapshot.memory_metrics.as_ref() {
-            println!("├{}┤", "─".repeat(width).bright_cyan());
-            let mem_header = format!("{}", "MEMORY".bright_yellow().bold());
-            println!("│ {:<width$} │", mem_header, width = width - 2);
-
-            let total_memory = crate::collectors::memory::total_memory_bytes();
-            let rss_percent = if total_memory > 0 {
-                (mem.rss_bytes as f64 / total_memory as f64) * 100.0
-            } else { 0.0 };
-
-            println!("│  RSS:     {:>6} / {} ({:>4.1}%)   Virtual: {:>6} {:<22} │",
-                format_bytes(mem.rss_bytes),
-                format_bytes(total_memory),
-                rss_percent,
-                format_bytes(mem.virtual_bytes),
-                ""
-            );
-            println!("│  Peak RSS: {:>6}                     Shared:   {:>6} {:<29} │",
-                format_bytes(mem.peak_rss_bytes),
-                format_bytes(mem.shared_bytes),
-                ""
-            );
-            println!("│  Heap:     {:>6}   Stack: {:>6}     Dirty:    {:>6} {:<29} │",
-                format_bytes(mem.heap_bytes),
-                format_bytes(mem.stack_bytes),
-                format_bytes(mem.dirty_bytes),
-                ""
-            );
-            println!("│  Page Faults: {} minor/s   {} major/s     Swap: {} {:<31} │",
-                format_number(mem.page_faults_per_sec),
-                mem.major_faults_per_sec,
-                format_bytes(mem.swap_bytes),
-                ""
-            );
-        }
-
-        // THREAD POOL Section
-        if let Some(threads) = snapshot.thread_metrics.as_ref() {
-            println!("├{}┤", "─".repeat(width).bright_cyan());
-            let thread_header = format!("{}", "THREAD POOL".bright_yellow().bold());
-            println!("│ {:<width$} │", thread_header, width = width - 2);
-
-            println!("│  Active/Total: {}/{} threads    Queue Depth: {} tasks {:<36} │",
-                threads.active_threads,
-                threads.total_threads,
-                threads.queue_depth,
-                ""
-            );
-
-            // Show individual threads
-            for (idx, thread) in threads.threads.iter().enumerate() {
-                let cpu_str = thread.cpu.map_or("--".to_string(), |c| format!("C{:02}", c));
-                let work_bar = if thread.work_percent > 0.0 {
-                    create_progress_bar(thread.work_percent, 16)
-                } else {
-                    "[░░░░░░░░░░░░░░░░]".to_string()
-                };
-
-                let thread_name = if thread.name.len() > 20 {
-                    format!("{}...", &thread.name[..17])
-                } else {
-                    thread.name.clone()
-                };
-
-                println!("│  T{:02}: {} {:<20} CPU: {}  Work: {:>3.0}% {:<20} │",
-                    idx,
-                    work_bar,
-                    thread_name,
-                    cpu_str,
-                    thread.work_percent,
-                    ""
-                );
-            }
-
-            if threads.work_stealing_per_sec > 0 || threads.context_switches_per_sec > 0 {
-                println!("│  Work Stealing: {}/s   Migrations: {}/s   Context Switches: {}/s ({:.0}% voluntary) │",
-                    threads.work_stealing_per_sec,
-                    threads.migrations_per_sec,
-                    threads.context_switches_per_sec,
-                    threads.voluntary_switches_percent
-                );
-            }
-        }
-
-        // ALLOCATOR (jemalloc) Section
-        if self.config.enable_jemalloc {
-            if let Some(jemalloc) = snapshot.jemalloc_metrics.as_ref() {
-                println!("├{}┤", "─".repeat(width).bright_cyan());
-                let alloc_header = format!("{}", "ALLOCATOR (jemalloc)".bright_yellow().bold());
-                println!("│ {:<width$} │", alloc_header, width = width - 2);
-
-                println!("│  Allocated: {:>7}     Active: {:>7}     Resident: {:>7} {:<22} │",
-                    format_bytes(jemalloc.allocated_bytes as u64),
-                    format_bytes(jemalloc.active_bytes as u64),
-                    format_bytes(jemalloc.resident_bytes as u64),
-                    ""
-                );
-
-                let frag_indicator = if jemalloc.fragmentation_percent < 10.0 {
-                    "✓ GOOD".bright_green()
-                } else if jemalloc.fragmentation_percent < 20.0 {
-                    "⚠ OK".bright_yellow()
-                } else {
-                    "✗ HIGH".bright_red()
-                };
-
-                println!("│  Fragmentation: {:.1}% {} {:<58} │",
-                    jemalloc.fragmentation_percent,
-                    frag_indicator,
-                    ""
-                );
-            }
-        }
-
-        // CPU PIPELINE Section (from PMU counters)
-        if let Some(pipe) = snapshot.pipeline_metrics.as_ref() {
-            println!("├{}┤", "─".repeat(width).bright_cyan());
-            let pipe_header = format!("{}", "CPU PIPELINE (PMU, sampling thread)".bright_yellow().bold());
-            println!("│ {:<width$} │", pipe_header, width = width - 2);
-
-            let ipc_indicator = if pipe.ipc > 2.0 {
-                "✓ EXCELLENT".bright_green()
-            } else if pipe.ipc > 1.0 {
-                "✓ GOOD".bright_green()
-            } else {
-                "⚠ LOW".bright_yellow()
-            };
-
-            println!("│  IPC: {:.2} {}  CPI: {:.2}  Instructions: {}  Cycles: {} {:>5} │",
-                pipe.ipc, ipc_indicator, pipe.cpi,
-                format_number(pipe.instructions),
-                format_number(pipe.cycles),
-                ""
-            );
-            println!("│  Branches: {}  Misses: {} ({:.3}%)  Frontend stall: {:.1}%  Backend: {:.1}% {:>3} │",
-                format_number(pipe.branches),
-                format_number(pipe.branch_misses),
-                pipe.branch_miss_rate * 100.0,
-                pipe.frontend_stalls_percent,
-                pipe.backend_stalls_percent,
-                ""
-            );
-        }
-
-        // CACHE HIERARCHY Section (from PMU counters)
-        if let Some(cache) = snapshot.cache_metrics.as_ref() {
-            println!("├{}┤", "─".repeat(width).bright_cyan());
-            let cache_header = format!("{}", "CACHE HIERARCHY (PMU)".bright_yellow().bold());
-            println!("│ {:<width$} │", cache_header, width = width - 2);
-
-            let l1d_indicator = if cache.l1d_miss_rate < 1.0 { "✓".bright_green() } else { "⚠".bright_yellow() };
-            let l3_indicator = if cache.l3_miss_rate < 5.0 { "✓".bright_green() } else { "✗".bright_red() };
-
-            println!("│  L1D: {} refs / {} misses ({:.2}% miss) {}  {:<30} │",
-                format_number(cache.l1d_refs),
-                format_number(cache.l1d_misses),
-                cache.l1d_miss_rate,
-                l1d_indicator,
-                ""
-            );
-            if cache.l2_refs > 0 {
-                println!("│  L2:  {} refs / {} misses ({:.2}% miss)    {:<34} │",
-                    format_number(cache.l2_refs),
-                    format_number(cache.l2_misses),
-                    cache.l2_miss_rate,
-                    ""
-                );
-            }
-            println!("│  L3:  {} refs / {} misses ({:.2}% miss) {}  {:<30} │",
-                format_number(cache.l3_refs),
-                format_number(cache.l3_misses),
-                cache.l3_miss_rate,
-                l3_indicator,
-                ""
-            );
-            if cache.dtlb_refs > 0 {
-                println!("│  DTLB: {} refs / {} misses ({:.4}% miss) {:<34} │",
-                    format_number(cache.dtlb_refs),
-                    format_number(cache.dtlb_misses),
-                    cache.dtlb_miss_rate,
-                    ""
-                );
-            }
-        }
-
-        // SIMD Section
-        if let Some(simd) = snapshot.simd_metrics.as_ref() {
-            let x86_total = simd.scalar_ops + simd.sse_ops + simd.avx2_ops + simd.avx512_ops;
-            let arm_total = simd.neon_ops + simd.sve_ops;
-            if x86_total > 0 || arm_total > 0 {
-                println!("├{}┤", "─".repeat(width).bright_cyan());
-                let simd_header = format!("{}", "SIMD UTILIZATION (PMU)".bright_yellow().bold());
-                println!("│ {:<width$} │", simd_header, width = width - 2);
-                if x86_total > 0 {
-                    println!("│  Scalar: {}  SSE: {}  AVX2: {}  AVX512: {}  Efficiency: {:.1}% {:<8} │",
-                        format_number(simd.scalar_ops),
-                        format_number(simd.sse_ops),
-                        format_number(simd.avx2_ops),
-                        format_number(simd.avx512_ops),
-                        simd.vector_efficiency,
-                        ""
-                    );
-                } else {
-                    println!("│  NEON: {}  SVE: {}  Efficiency: {:.1}% {:<40} │",
-                        format_number(simd.neon_ops),
-                        format_number(simd.sve_ops),
-                        simd.vector_efficiency,
-                        ""
-                    );
-                }
-            }
-        }
-
-        // ENERGY Section (from RAPL)
-        if let Some(energy) = snapshot.energy_metrics.as_ref() {
-            println!("├{}┤", "─".repeat(width).bright_cyan());
-            let energy_header = format!("{}", "ENERGY (RAPL)".bright_yellow().bold());
-            println!("│ {:<width$} │", energy_header, width = width - 2);
-
-            println!("│  Package: {:.1} W   DRAM: {:.1} W   Cumulative: {:.3} J {:<30} │",
-                energy.package_watts,
-                energy.dram_watts,
-                energy.cumulative_package_joules,
-                ""
-            );
-            if energy.energy_per_instruction_nj > 0.0 {
-                let eff = if energy.energy_per_instruction_nj < 10.0 {
-                    "✓ EFFICIENT".bright_green()
-                } else if energy.energy_per_instruction_nj < 30.0 {
-                    "⚠ MODERATE".bright_yellow()
-                } else {
-                    "✗ HIGH".bright_red()
-                };
-                println!("│  Energy/instruction: {:.1} nJ {} {:<46} │",
-                    energy.energy_per_instruction_nj, eff, "");
-            }
-        }
-
-        // MEMORY BANDWIDTH Section
-        if let Some(bw) = snapshot.bandwidth_metrics.as_ref() {
-            let total_bw = bw.read_gb_per_sec + bw.write_gb_per_sec;
-            if total_bw > 0.0 {
-                println!("├{}┤", "─".repeat(width).bright_cyan());
-                let bw_header = format!("{}", "MEMORY BANDWIDTH".bright_yellow().bold());
-                println!("│ {:<width$} │", bw_header, width = width - 2);
-                println!("│  Read: {:.1} GB/s   Write: {:.1} GB/s   Total: {:.1} GB/s {:<30} │",
-                    bw.read_gb_per_sec,
-                    bw.write_gb_per_sec,
-                    total_bw,
-                    ""
-                );
-            }
-        }
-
-        // MEMORY LOAD LATENCY Section (IBS/PEBS)
-        if let Some(ml) = snapshot.mem_latency_metrics.as_ref() {
-            if ml.total_samples > 0 {
-                println!("├{}┤", "─".repeat(width).bright_cyan());
-                let ml_header = format!("{}", "MEMORY LOAD LATENCY (IBS/PEBS)".bright_yellow().bold());
-                println!("│ {:<width$} │", ml_header, width = width - 2);
-
-                println!("│  Avg: {:.0} cyc   P50: {} cyc   P99: {} cyc   Max: {} cyc   Samples: {} {:<5} │",
-                    ml.avg_latency_cycles,
-                    format_number(ml.p50_latency_cycles),
-                    format_number(ml.p99_latency_cycles),
-                    format_number(ml.max_latency_cycles),
-                    format_number(ml.total_samples),
-                    ""
-                );
-
-                let total_src = ml.loads_from_l1 + ml.loads_from_l2 + ml.loads_from_l3
-                    + ml.loads_from_dram + ml.loads_from_other;
-                if total_src > 0 {
-                    let pct = |v: u64| v as f64 / total_src as f64 * 100.0;
-                    println!("│  Data source: L1 {:.0}%  L2 {:.0}%  L3 {:.0}%  DRAM {:.0}%  Other {:.0}% {:<22} │",
-                        pct(ml.loads_from_l1), pct(ml.loads_from_l2),
-                        pct(ml.loads_from_l3), pct(ml.loads_from_dram),
-                        pct(ml.loads_from_other), ""
-                    );
-                }
-
-                // Histogram: [0-10), [10-50), [50-200), [200-500), [500+)
-                let hist_labels = ["<10", "10-50", "50-200", "200-500", "500+"];
-                let hist_total: u64 = ml.histogram.iter().sum();
-                if hist_total > 0 {
-                    let mut hist_str = String::from("  Histogram: ");
-                    for (i, label) in hist_labels.iter().enumerate() {
-                        let pct = ml.histogram[i] as f64 / hist_total as f64 * 100.0;
-                        hist_str.push_str(&format!("{}: {:.0}%  ", label, pct));
-                    }
-                    let pad = width.saturating_sub(hist_str.len() + 2);
-                    println!("│{}{:>pad$} │", hist_str, "", pad = pad);
-                }
-            }
-        }
-
-        // ANALYSIS Section — real TMA bottleneck analysis
-        println!("├{}┤", "─".repeat(width).bright_cyan());
-        let analysis_header = format!("{}", "ANALYSIS (TMA + heuristics)".bright_yellow().bold());
-        println!("│ {:<width$} │", analysis_header, width = width - 2);
-
-        // Run bottleneck analysis from PMU data
+        // ── Compute analysis data ────────────────────────────────────
         let bottleneck_analyzer = BottleneckAnalyzer::new();
         let bottlenecks = bottleneck_analyzer.analyze_from_metrics(
             snapshot.pipeline_metrics.as_ref(),
             snapshot.cache_metrics.as_ref(),
         );
 
-        if bottlenecks.is_empty() {
-            println!("│  {} No significant bottlenecks detected {:<49} │",
-                "✓".bright_green(), "");
-        } else {
-            for b in bottlenecks.iter().take(5) {
-                let icon = match b.type_ {
-                    BottleneckType::CpuBound => "⚠".bright_yellow(),
-                    BottleneckType::MemoryBandwidth => "⚠".bright_red(),
-                    BottleneckType::CacheMisses => "✗".bright_red(),
-                    BottleneckType::LockContention => "⚡".bright_blue(),
-                    BottleneckType::IoWait => "⏳".bright_cyan(),
-                };
-                let msg = format!("{} ({:.1}% impact)", b.location, b.impact_percent);
-                let pad = width.saturating_sub(msg.len() + 5);
-                println!("│  {} {}{:>pad$} │", icon, msg, "", pad = pad);
-            }
-        }
-
-        // Run contention analysis
-        let contention_analyzer = ContentionAnalyzer::new();
+        let contention_analyzer = crate::analysis::contention::ContentionAnalyzer::new();
         let contentions = contention_analyzer.analyze_from_metrics(
             snapshot.cpu_metrics.as_ref(),
             snapshot.thread_metrics.as_ref(),
-            None, // IoMetrics not in bench snapshot
+            None,
         );
 
-        for c in contentions.iter().take(3) {
-            let msg = format!("{}", c.resource);
-            let pad = width.saturating_sub(msg.len() + 5);
-            println!("│  {} {}{:>pad$} │", "⚡".bright_blue(), msg, "", pad = pad);
-        }
+        let engine = crate::analysis::insights::InsightEngine::new();
+        let insights = engine.analyze_global(&snapshot);
 
-        // HOT FUNCTIONS (attributed) — proportionally distribute PMU counters
-        if let Some(hot_fns) = snapshot.hot_functions.as_ref() {
-            if !hot_fns.is_empty() {
-                println!("├{}┤", "─".repeat(width).bright_cyan());
-                let hf_header = format!("{}", "HOT FUNCTIONS (attributed)".bright_yellow().bold());
-                println!("│ {:<width$} │", hf_header, width = width - 2);
+        let attributed_fns = snapshot.hot_functions.as_ref()
+            .filter(|fns| !fns.is_empty())
+            .map(|fns| crate::correlation::attribution::attribute(
+                fns,
+                snapshot.pipeline_metrics.as_ref(),
+                snapshot.cache_metrics.as_ref(),
+            ))
+            .unwrap_or_default();
 
-                let attributed = crate::correlation::attribution::attribute(
-                    hot_fns,
-                    snapshot.pipeline_metrics.as_ref(),
-                    snapshot.cache_metrics.as_ref(),
-                );
-
-                for line in crate::correlation::attribution::format_report(&attributed) {
-                    let pad = width.saturating_sub(line.len() + 2);
-                    println!("│{}{:>pad$}│", line, "", pad = pad);
-                }
-            }
-        }
-
-        // OFF-CPU Section
-        if let Some(offcpu) = snapshot.offcpu_metrics.as_ref() {
-            if offcpu.context_switches_per_sec > 0 || offcpu.estimated_offcpu_percent > 1.0 {
-                println!("├{}┤", "─".repeat(width).bright_cyan());
-                let offcpu_header = format!("{}", "OFF-CPU ANALYSIS".bright_yellow().bold());
-                println!("│ {:<width$} │", offcpu_header, width = width - 2);
-
-                let cs_indicator = if offcpu.context_switches_per_sec > 10000 {
-                    "✗ HIGH".bright_red()
-                } else if offcpu.context_switches_per_sec > 1000 {
-                    "⚠ ELEVATED".bright_yellow()
-                } else {
-                    "✓ NORMAL".bright_green()
-                };
-
-                println!("│  Context switches: {}/s {}   Total: {}   Off-CPU: {:.1}% {:<10} │",
-                    format_number(offcpu.context_switches_per_sec),
-                    cs_indicator,
-                    format_number(offcpu.total_context_switches),
-                    offcpu.estimated_offcpu_percent,
-                    ""
-                );
-
-                if offcpu.run_delay_ns > 0 {
-                    let delay_ms = offcpu.run_delay_ns as f64 / 1_000_000.0;
-                    println!("│  Scheduling delay: {:.1} ms   Wait channel: {} {:<36} │",
-                        delay_ms, offcpu.wait_channel, "");
-                }
-
-                if !offcpu.offcpu_stacks.is_empty() {
-                    println!("│  Top off-CPU stacks ({} unique): {:<52} │",
-                        offcpu.offcpu_stacks.len(), "");
-                    for (i, stack) in offcpu.offcpu_stacks.iter().take(3).enumerate() {
-                        let addrs: String = stack.ips.iter().take(4)
-                            .map(|ip| format!("{:#x}", ip))
-                            .collect::<Vec<_>>()
-                            .join(" → ");
-                        let msg = format!("  #{}: {} (×{})", i + 1, addrs, stack.count);
-                        let pad = width.saturating_sub(msg.len() + 4);
-                        println!("│  {}{:>pad$} │", msg, "", pad = pad);
-                    }
-                }
-            }
-        }
-
-        // PROCESS-WIDE PMU Section (inherit-mode counters across all threads)
-        if let Some(proc_snap) = snapshot.process_snapshot.as_ref() {
-            let has_pmu = proc_snap.process_ipc.is_some();
-            if has_pmu {
-                println!("├{}┤", "─".repeat(width).bright_cyan());
-                let pw_header = format!("{}", "PROCESS-WIDE PMU (all threads, inherit mode)".bright_yellow().bold());
-                println!("│ {:<width$} │", pw_header, width = width - 2);
-
-                if let Some(ipc) = proc_snap.process_ipc {
-                    let ipc_ind = if ipc > 2.0 { "✓".bright_green() } else if ipc > 1.0 { "⚠".bright_yellow() } else { "✗".bright_red() };
-                    let cycles_str = proc_snap.total_cycles.map_or(String::new(), |c| format!("  Cycles: {}", format_number(c)));
-                    let instr_str = proc_snap.total_instructions.map_or(String::new(), |i| format!("  Instr: {}", format_number(i)));
-                    let msg = format!("IPC: {:.2} {}{}{}", ipc, ipc_ind, cycles_str, instr_str);
-                    let pad = width.saturating_sub(msg.len() + 4);
-                    println!("│  {}{:>pad$} │", msg, "", pad = pad);
-                }
-
-                if let Some(bmr) = proc_snap.branch_miss_rate {
-                    let msg = format!("Branch miss rate: {:.3}%", bmr * 100.0);
-                    let pad = width.saturating_sub(msg.len() + 4);
-                    println!("│  {}{:>pad$} │", msg, "", pad = pad);
-                }
-            }
-        }
-
-        // UTILIZATION TIMELINE Section
-        if let Some(ref tl) = snapshot.utilization_timeline {
-            if tl.samples.len() > 1 {
-                println!("├{}┤", "─".repeat(width).bright_cyan());
-                let tl_header = format!("{}", "UTILIZATION TIMELINE".bright_yellow().bold());
-                println!("│ {:<width$} │", tl_header, width = width - 2);
-
-                let chart = tl.render_ascii(width - 4);
-                for line in &chart {
-                    let pad = width.saturating_sub(line.len() + 4);
-                    println!("│  {}{:>pad$} │", line, "", pad = pad);
-                }
-            }
-        }
-
-        // SENSORY SNAPSHOT Section
-        if let Some(senses) = snapshot.sensory_snapshot.as_ref() {
-            println!("├{}┤", "─".repeat(width).bright_cyan());
-            let sense_header = format!("{}", "ORGANISM SENSES (/proc/self)".bright_yellow().bold());
-            println!("│ {:<width$} │", sense_header, width = width - 2);
-
-            // Identity
-            let id = &senses.identity;
-            let exe_short = id.exe.rsplit('/').next().unwrap_or(&id.exe);
-            let msg = format!("Identity: {} (pid {}, uid {}, {} threads, seccomp={})",
-                exe_short, id.pid, id.uid, id.threads, id.seccomp);
-            let pad = width.saturating_sub(msg.len() + 4);
-            println!("│  {}{:>pad$} │", msg, "", pad = pad);
-
-            if !id.cpus_allowed.is_empty() {
-                let msg = format!("CPUs allowed: {}   Capabilities: {}",
-                    id.cpus_allowed,
-                    if id.capabilities.is_empty() { "none" } else { &id.capabilities });
-                let pad = width.saturating_sub(msg.len() + 4);
-                println!("│  {}{:>pad$} │", msg, "", pad = pad);
-            }
-
-            // Memory layout
-            let mem = &senses.memory;
-            let agg = &mem.aggregate;
-            let msg = format!("Memory: {} mappings, RSS {} PSS {} Swap {} ({})",
-                mem.num_mappings,
-                format_bytes(agg.rss_bytes),
-                format_bytes(agg.pss_bytes),
-                format_bytes(agg.swap_bytes),
-                format_bytes(mem.total_virtual_bytes));
-            let pad = width.saturating_sub(msg.len() + 4);
-            println!("│  {}{:>pad$} │", msg, "", pad = pad);
-
-            // Top memory categories
-            for cat in mem.by_category.iter().take(3) {
-                let msg = format!("  {}: {} ({} regions, largest {})",
-                    cat.category, format_bytes(cat.total_bytes),
-                    cat.count, format_bytes(cat.largest_bytes));
-                let pad = width.saturating_sub(msg.len() + 4);
-                println!("│  {}{:>pad$} │", msg, "", pad = pad);
-            }
-
-            // File descriptors
-            let files = &senses.files;
-            let io = &files.io_counters;
-            let msg = format!("Files: {} open FDs ({} files, {} sockets, {} pipes)   I/O: r:{} w:{}",
-                files.summary.total, files.summary.regular_files,
-                files.summary.sockets, files.summary.pipes,
-                format_bytes(io.read_bytes), format_bytes(io.write_bytes));
-            let pad = width.saturating_sub(msg.len() + 4);
-            println!("│  {}{:>pad$} │", msg, "", pad = pad);
-
-            // Network
-            let net = &senses.network;
-            let ns = &net.summary;
-            if ns.tcp_established > 0 || ns.tcp_listen > 0 || ns.udp_count > 0 || ns.unix_count > 0 {
-                let msg = format!("Network: {} established, {} listen, {} UDP, {} UNIX   Queued: tx={} rx={}",
-                    ns.tcp_established, ns.tcp_listen, ns.udp_count, ns.unix_count,
-                    format_bytes(ns.total_tx_queued), format_bytes(ns.total_rx_queued));
-                let pad = width.saturating_sub(msg.len() + 4);
-                println!("│  {}{:>pad$} │", msg, "", pad = pad);
-            }
-
-            // Scheduler
-            let sched = &senses.scheduler;
-            let ps = &sched.process;
-            let msg = format!("Scheduler: {} vol + {} invol switches, {} migrations, policy={}",
-                format_number(ps.voluntary_switches),
-                format_number(ps.involuntary_switches),
-                format_number(ps.nr_migrations),
-                ps.policy);
-            let pad = width.saturating_sub(msg.len() + 4);
-            println!("│  {}{:>pad$} │", msg, "", pad = pad);
-
-            // Top threads by wait%
-            let top_waiters: Vec<_> = sched.threads.iter()
-                .filter(|t| t.wait_percent > 10.0)
-                .take(3)
-                .collect();
-            if !top_waiters.is_empty() {
-                let tw_msg: String = top_waiters.iter()
-                    .map(|t| format!("{}:{:.0}%wait", t.name, t.wait_percent))
-                    .collect::<Vec<_>>()
-                    .join("  ");
-                let msg = format!("  High-wait threads: {}", tw_msg);
-                let pad = width.saturating_sub(msg.len() + 4);
-                println!("│  {}{:>pad$} │", msg, "", pad = pad);
-            }
-        }
-
-        // Basic heuristics for metrics not covered by TMA
-        if let Some(mem) = snapshot.memory_metrics.as_ref() {
-            if mem.page_faults_per_sec > 1000 {
-                let msg = format!("High page fault rate ({}/s) — consider huge pages", mem.page_faults_per_sec);
-                let pad = width.saturating_sub(msg.len() + 5);
-                println!("│  {} {}{:>pad$} │", "⚠".bright_yellow(), msg, "", pad = pad);
-            }
-        }
-
-        // INSIGHTS Section — rule-based optimization hints
+        // ── Launch interactive viewer or print compact summary ────────
+        #[cfg(feature = "tui")]
         {
-            let engine = crate::analysis::insights::InsightEngine::new();
-            let insights = engine.analyze_global(&snapshot);
-            if !insights.is_empty() {
-                println!("├{}┤", "─".repeat(width).bright_cyan());
-                let insight_header = format!("{}", "INSIGHTS".bright_yellow().bold());
-                println!("│ {:<width$} │", insight_header, width = width - 2);
+            use crate::tui::report::data::ReportData;
 
-                for insight in insights.iter().take(8) {
-                    let icon = match insight.severity {
-                        crate::analysis::Severity::Critical => "✗".bright_red(),
-                        crate::analysis::Severity::Warning => "⚠".bright_yellow(),
-                        crate::analysis::Severity::Info => "ℹ".bright_cyan(),
-                    };
-                    let msg = &insight.message;
-                    let pad = width.saturating_sub(msg.len() + 5);
-                    println!("│  {} {}{:>pad$} │", icon, msg, "", pad = pad);
-                    let sug = format!("  → {}", insight.suggestion);
-                    let sug_pad = width.saturating_sub(sug.len() + 4);
-                    println!("│  {}{:>sug_pad$} │", sug.bright_black(), "", sug_pad = sug_pad);
-                }
+            let report_data = ReportData {
+                name: self.name.clone(),
+                duration,
+                snapshot,
+                bottlenecks,
+                contentions,
+                insights,
+                attributed_fns,
+                #[cfg(feature = "profiling")]
+                region_tree: Some(crate::RegionRegistry::global().merged_tree()),
+            };
+
+            if let Err(e) = crate::tui::report::run(report_data) {
+                eprintln!("[deep-inspector] TUI report viewer failed: {}", e);
             }
         }
 
-        // Region profiling results (if any regions were instrumented)
-        #[cfg(feature = "profiling")]
+        #[cfg(not(feature = "tui"))]
         {
-            crate::RegionRegistry::global().print_report();
-        }
+            let _ = (&bottlenecks, &contentions, &attributed_fns);
+            // Compact ~30-line summary when ratatui is not available
+            println!("\n═══ {} ═══ {} ═══", self.name, format_duration(duration));
 
-        // Footer
-        println!("╰{}╯", "─".repeat(width).bright_cyan());
-        println!();
+            if let Some(ps) = snapshot.process_snapshot.as_ref() {
+                let ipc_str = ps.process_ipc.map_or("--".to_string(), |v| format!("{:.2}", v));
+                let bmr_str = ps.branch_miss_rate.map_or("--".to_string(), |v| format!("{:.2}%", v * 100.0));
+                println!("Cores: {:.2} / {}  IPC: {}  Branch miss: {}",
+                    ps.cores_utilized, num_cpus::get(), ipc_str, bmr_str);
+            }
+
+            if let Some(cache) = snapshot.cache_metrics.as_ref() {
+                println!("L1D miss: {:.1}%  L3 miss: {:.1}%  DTLB miss: {:.2}%",
+                    cache.l1d_miss_rate, cache.l3_miss_rate, cache.dtlb_miss_rate);
+            }
+
+            if let Some(mem) = snapshot.memory_metrics.as_ref() {
+                println!("RSS: {}  Page faults: {}/s", format_bytes(mem.rss_bytes), mem.page_faults_per_sec);
+            }
+
+            if let Some(threads) = snapshot.thread_metrics.as_ref() {
+                println!("Threads: {}/{} active", threads.active_threads, threads.total_threads);
+            }
+
+            for insight in insights.iter().take(5) {
+                println!("  {} {}", match insight.severity {
+                    crate::analysis::Severity::Critical => "✗",
+                    crate::analysis::Severity::Warning => "⚠",
+                    crate::analysis::Severity::Info => "ℹ",
+                }, insight.message);
+            }
+
+            #[cfg(feature = "profiling")]
+            {
+                let tree = crate::RegionRegistry::global().merged_tree();
+                if !tree.children.is_empty() {
+                    println!("Regions: {} instrumented (use --features tui for interactive report)",
+                        tree.children.len());
+                }
+            }
+
+            println!();
+        }
     }
 
     /// Export profiling data as JSON to a file.

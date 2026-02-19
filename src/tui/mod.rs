@@ -10,6 +10,9 @@
 pub mod views;
 
 #[cfg(feature = "tui")]
+pub mod report;
+
+#[cfg(feature = "tui")]
 use crossterm::{
     event::{self, Event, KeyCode, KeyModifiers},
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},

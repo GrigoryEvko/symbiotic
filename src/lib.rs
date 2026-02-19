@@ -116,7 +116,7 @@ macro_rules! region {
 ///         do_stuff();
 ///     });
 ///
-///     deep_inspector::RegionRegistry::global().print_report();
+///     // Report is shown automatically via BenchProfiler::report()
 /// }
 /// ```
 pub fn init() {
