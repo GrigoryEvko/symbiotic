@@ -197,9 +197,17 @@ pub struct ProfilerConfig {
 
 impl Default for ProfilerConfig {
     fn default() -> Self {
-        // Check env vars for server config
+        // Check env vars for server config.
+        // When `dashboard` feature is enabled, default to port 9882 so the
+        // web UI is available without requiring SYMBIOT_PORT to be set.
         let server_port = std::env::var("SYMBIOT_PORT").ok()
-            .and_then(|s| s.parse::<u16>().ok());
+            .and_then(|s| s.parse::<u16>().ok())
+            .or({
+                #[cfg(feature = "dashboard")]
+                { Some(9882) }
+                #[cfg(not(feature = "dashboard"))]
+                { None }
+            });
         let server_socket = std::env::var("SYMBIOT_SOCK").ok()
             .map(std::path::PathBuf::from);
         let server_grpc_port = std::env::var("SYMBIOT_GRPC_PORT").ok()

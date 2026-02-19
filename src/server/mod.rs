@@ -98,6 +98,11 @@ async fn server_main(
                     format!("http://0.0.0.0:{}", port).bright_green(),
                     name,
                 );
+                #[cfg(feature = "dashboard")]
+                eprintln!("{} Dashboard:    {}",
+                    "║".bright_cyan(),
+                    format!("http://localhost:{}/ui", port).bright_green(),
+                );
                 let router = http::router(state.clone());
                 handles.push(tokio::spawn(async move {
                     axum::serve(listener, router).await.ok();

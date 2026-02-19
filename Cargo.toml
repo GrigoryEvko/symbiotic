@@ -105,6 +105,12 @@ optional = true
 version = "0.29"
 optional = true
 
+# Optional: CORS middleware for dashboard browser access
+[dependencies.tower-http]
+version = "0.6"
+optional = true
+features = ["cors"]
+
 # Optional: Dashboard (SSR HTML report + live web UI)
 [dependencies.dioxus]
 version = "0.7"
@@ -131,7 +137,7 @@ line-profiler = ["pmu", "dep:blazesym", "dep:zstd"]
 server = ["dep:axum", "tokio/net", "tokio/rt-multi-thread"]
 server-grpc = ["server", "dep:tonic", "dep:tonic-prost", "dep:prost", "dep:tokio-stream", "dep:futures-core", "dep:tonic-build", "dep:tonic-prost-build"]
 server-uds = ["server"]
-dashboard = ["dep:dioxus", "dep:dioxus-ssr"]
+dashboard = ["dep:dioxus", "dep:dioxus-ssr", "dep:tower-http", "server"]
 full = ["profiling", "jemalloc", "alloc-track", "tui", "flamegraph", "html-report", "ebpf", "line-profiler", "server", "server-uds", "dashboard"]
 
 [build-dependencies]

@@ -414,7 +414,15 @@ impl BenchProfiler {
             #[cfg(feature = "dashboard")]
             {
                 let dashboard_data = crate::dashboard::DashboardData::from_report(&report_data);
-                let html_path = std::path::PathBuf::from(format!("{}.html", self.name));
+                let reports_dir = std::path::PathBuf::from("reports");
+                if !reports_dir.exists() {
+                    let _ = std::fs::create_dir_all(&reports_dir);
+                }
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let html_path = reports_dir.join(format!("{}-{}.html", self.name, timestamp));
                 match crate::dashboard::write_html(&dashboard_data, &html_path) {
                     Ok(()) => {
                         let size = std::fs::metadata(&html_path).map(|m| m.len()).unwrap_or(0);

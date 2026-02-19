@@ -45,6 +45,15 @@ pub fn build_page(
     html.push_str("<meta charset=\"utf-8\">\n");
     html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n");
     html.push_str(&format!("<title>{}</title>\n", escape_html(title)));
+    html.push_str(&format!("<meta name=\"description\" content=\"{}\">\n", escape_html(title)));
+    html.push_str(&format!("<meta property=\"og:title\" content=\"{}\">\n", escape_html(title)));
+    html.push_str("<meta property=\"og:type\" content=\"website\">\n");
+    html.push_str("<meta name=\"generator\" content=\"Symbiot\">\n");
+    // Inline SVG favicon (flame icon in Monokai pink)
+    html.push_str("<link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,");
+    html.push_str("%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E");
+    html.push_str("%3Cpath d='M16 2C14 8 8 12 8 18a8 8 0 0016 0c0-4-2-7-4-9-1 3-3 5-4 5s-2-3 0-12z' fill='%23ff6188'/%3E");
+    html.push_str("%3C/svg%3E\">\n");
     html.push_str("<style>\n");
     html.push_str(CSS);
     html.push_str("\n</style>\n");
@@ -84,6 +93,7 @@ pub fn build_page(
     html.push_str("    <div class=\"editor-welcome\">\n");
     html.push_str("      <h2>Symbiot Profiling Dashboard</h2>\n");
     html.push_str("      <p>Click a file in the sidebar to inspect per-line performance</p>\n");
+    html.push_str("      <p style=\"margin-top:8px;font-size:12px\">Profiling data is available in the panel tabs below</p>\n");
     html.push_str("    </div>\n");
     html.push_str("  </div>\n");
 
@@ -120,9 +130,13 @@ pub fn build_page(
     html.push_str("</div>\n"); // #editor-area
     html.push_str("</div>\n"); // #app
 
-    // Embedded data (source files + line metrics)
+    // Embedded data (source files + line metrics).
+    // Source code may contain "</script>" which would prematurely close the tag.
+    // Replace "</" with "<\/" — JSON parsers treat "\/" as an escaped "/" (RFC 8259),
+    // so the parsed values remain correct while the HTML parser stays safe.
+    let safe_json = data_json.replace("</", "<\\/");
     html.push_str("<script type=\"application/json\" id=\"profiling-data\">\n");
-    html.push_str(data_json);
+    html.push_str(&safe_json);
     html.push_str("\n</script>\n");
 
     // JavaScript

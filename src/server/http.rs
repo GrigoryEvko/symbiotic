@@ -12,6 +12,8 @@ use axum::{
     response::IntoResponse,
     http::{header, StatusCode},
 };
+#[cfg(feature = "dashboard")]
+use axum::http::Method;
 use super::state::ServerState;
 use super::queries;
 
@@ -34,6 +36,16 @@ pub fn router(state: ServerState) -> Router {
     let r = r
         .route("/ui", get(dashboard_page))
         .route("/ui/tab/{tab}", get(dashboard_tab));
+
+    // When the dashboard is enabled, add permissive CORS so the browser-served
+    // UI can fetch JSON from the same server without being blocked.
+    #[cfg(feature = "dashboard")]
+    let r = r.layer(
+        tower_http::cors::CorsLayer::new()
+            .allow_origin(tower_http::cors::Any)
+            .allow_methods([Method::GET])
+            .allow_headers(tower_http::cors::Any),
+    );
 
     r.with_state(state)
 }
