@@ -148,23 +148,28 @@ mod tests {
     fn deduplication() {
         let p = unique_prefix();
         let name = format!("{p}process");
-        let before = count();
-        register_source(&name, "src/lib.rs", 5, "fn process<T>() {}");
-        register_source(&name, "src/lib.rs", 5, "fn process<T>() {}");
-        register_source(&name, "src/lib.rs", 5, "fn process<T>() {}");
-        let after = count();
-        assert_eq!(after - before, 1, "duplicate registrations should be deduplicated");
+        register_source(&name, &format!("{p}src/lib.rs"), 5, "fn process<T>() {}");
+        register_source(&name, &format!("{p}src/lib.rs"), 5, "fn process<T>() {}");
+        register_source(&name, &format!("{p}src/lib.rs"), 5, "fn process<T>() {}");
+        let matching: Vec<_> = all_sources()
+            .into_iter()
+            .filter(|e| e.function_name == name)
+            .collect();
+        assert_eq!(matching.len(), 1, "duplicate registrations should be deduplicated");
     }
 
     #[test]
     fn same_name_different_file_not_deduplicated() {
         let p = unique_prefix();
         let name = format!("{p}init");
-        let before = count();
-        register_source(&name, "src/a_unique.rs", 1, "fn init() {}");
-        register_source(&name, "src/b_unique.rs", 1, "fn init() {}");
-        let after = count();
-        assert_eq!(after - before, 2, "same name in different files are distinct");
+        register_source(&name, &format!("{p}src/a_unique.rs"), 1, "fn init() {}");
+        register_source(&name, &format!("{p}src/b_unique.rs"), 1, "fn init() {}");
+        // Same function name but different files should produce 2 entries
+        let matching: Vec<_> = all_sources()
+            .into_iter()
+            .filter(|e| e.function_name == name)
+            .collect();
+        assert_eq!(matching.len(), 2, "same name in different files are distinct");
     }
 
     #[test]
