@@ -720,7 +720,7 @@ fn drain_bpf_pmu_samples(
         return (histograms, timestamped);
     }
 
-    let mut per_event_counts = [0u64; 5]; // indexed by event_type
+    let mut per_event_counts = [0u64; 5]; // indexed by event_type (0..=4)
 
     for sample in &samples {
         let kind = match EventKind::from_bpf_type(sample.event_type) {
@@ -740,7 +740,10 @@ fn drain_bpf_pmu_samples(
             kind,
         });
 
-        per_event_counts[sample.event_type as usize] += 1;
+        // Bounds-checked: event_type is a u8 from BPF, could be anything 0..=255
+        if let Some(slot) = per_event_counts.get_mut(sample.event_type as usize) {
+            *slot += 1;
+        }
     }
 
     eprintln!(

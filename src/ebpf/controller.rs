@@ -44,7 +44,7 @@ impl LoadedPrograms {
     fn load_sched(pid: u32) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sched_switch.bpf.o"));
         let mut bpf = match EbpfLoader::new()
-            .set_global("target_tgid", &pid, true)
+            .override_global("target_tgid", &pid, true)
             .load(bytes)
         {
             Ok(b) => b,
@@ -71,7 +71,7 @@ impl LoadedPrograms {
     fn load_syscall(pid: u32) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/syscall_latency.bpf.o"));
         let mut bpf = match EbpfLoader::new()
-            .set_global("target_tgid", &pid, true)
+            .override_global("target_tgid", &pid, true)
             .load(bytes)
         {
             Ok(b) => b,
@@ -98,7 +98,7 @@ impl LoadedPrograms {
     fn load_lock(pid: u32) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/lock_contention.bpf.o"));
         let mut bpf = match EbpfLoader::new()
-            .set_global("target_tgid", &pid, true)
+            .override_global("target_tgid", &pid, true)
             .load(bytes)
         {
             Ok(b) => b,
@@ -140,7 +140,7 @@ impl LoadedPrograms {
     fn load_pmu(pid: u32) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/pmu_sample.bpf.o"));
         let mut bpf = match EbpfLoader::new()
-            .set_global("target_tgid", &pid, true)
+            .override_global("target_tgid", &pid, true)
             .load(bytes)
         {
             Ok(b) => b,

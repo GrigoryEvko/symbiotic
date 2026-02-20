@@ -188,7 +188,7 @@ impl ZeroCopySenses {
         // Load BPF object with PID filter
         let bpf_bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sense_hub.bpf.o"));
         let mut bpf = EbpfLoader::new()
-            .set_global("target_tgid", &pid, true)
+            .override_global("target_tgid", &pid, true)
             .load(bpf_bytes)
             .map_err(|e| format!("sense_hub load: {e}"))?;
 

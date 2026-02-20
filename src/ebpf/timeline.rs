@@ -135,12 +135,25 @@ impl TimelineReader {
 
     // ─── Sub-nanosecond volatile reads ─────────────────────────────
 
+    /// Acquire fence after reading a write cursor from shared BPF memory.
+    ///
+    /// On x86_64 TSO this is a no-op (all loads are acquire). On aarch64/ARM,
+    /// this ensures that event field reads issued after the cursor load see
+    /// all stores the BPF side made before incrementing `write_idx`.
+    #[inline(always)]
+    fn acquire_fence() {
+        #[cfg(not(target_arch = "x86_64"))]
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    }
+
     /// Read the sched timeline write cursor. Single volatile load (~1cy).
     #[inline(always)]
     pub fn sched_write_idx(&self) -> u64 {
         match &self.sched {
             Some(m) => unsafe {
-                std::ptr::read_volatile(&(*(m.ptr as *const SchedTimeline)).hdr.write_idx)
+                let idx = std::ptr::read_volatile(&(*(m.ptr as *const SchedTimeline)).hdr.write_idx);
+                Self::acquire_fence();
+                idx
             },
             None => 0,
         }
@@ -163,7 +176,9 @@ impl TimelineReader {
     pub fn syscall_write_idx(&self) -> u64 {
         match &self.syscall {
             Some(m) => unsafe {
-                std::ptr::read_volatile(&(*(m.ptr as *const SyscallTimeline)).hdr.write_idx)
+                let idx = std::ptr::read_volatile(&(*(m.ptr as *const SyscallTimeline)).hdr.write_idx);
+                Self::acquire_fence();
+                idx
             },
             None => 0,
         }
@@ -186,7 +201,9 @@ impl TimelineReader {
     pub fn lock_write_idx(&self) -> u64 {
         match &self.lock {
             Some(m) => unsafe {
-                std::ptr::read_volatile(&(*(m.ptr as *const LockTimeline)).hdr.write_idx)
+                let idx = std::ptr::read_volatile(&(*(m.ptr as *const LockTimeline)).hdr.write_idx);
+                Self::acquire_fence();
+                idx
             },
             None => 0,
         }
@@ -211,7 +228,9 @@ impl TimelineReader {
     pub fn pmu_write_idx(&self) -> u64 {
         match &self.pmu {
             Some(m) => unsafe {
-                std::ptr::read_volatile(&(*(m.ptr as *const PmuSampleTimeline)).hdr.write_idx)
+                let idx = std::ptr::read_volatile(&(*(m.ptr as *const PmuSampleTimeline)).hdr.write_idx);
+                Self::acquire_fence();
+                idx
             },
             None => 0,
         }
