@@ -27,3 +27,21 @@ pub struct ReportData {
     #[cfg(feature = "line-profiler")]
     pub line_trace: Option<crate::line_profiler::SymbiotTrace>,
 }
+
+impl Default for ReportData {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            duration: Duration::ZERO,
+            snapshot: BenchSnapshot::default(),
+            bottlenecks: Vec::new(),
+            contentions: Vec::new(),
+            insights: Vec::new(),
+            attributed_fns: Vec::new(),
+            #[cfg(feature = "profiling")]
+            region_tree: None,
+            #[cfg(feature = "line-profiler")]
+            line_trace: None,
+        }
+    }
+}

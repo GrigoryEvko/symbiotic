@@ -18,7 +18,7 @@ use crate::analysis::bottleneck::BottleneckAnalyzer;
 use crate::display::{format_bytes, format_duration};
 
 /// Simplified snapshot for benchmark profiling
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct BenchSnapshot {
     pub cpu_metrics: Option<CpuMetrics>,
     pub memory_metrics: Option<MemoryMetrics>,
@@ -66,7 +66,8 @@ pub struct BenchProfiler {
     /// Start time
     start_time: Instant,
 
-    /// Configuration
+    /// Configuration (retained for export methods and future use)
+    #[allow(dead_code)]
     config: ProfilerConfig,
 
     /// Flag to track if we've already reported
@@ -116,7 +117,11 @@ impl BenchProfiler {
         println!("{}", "╠══════════════════════════════════════════════════════════════════╣".bright_cyan());
         println!("{} Sampling Rate: {} Hz",
             "║".bright_cyan(),
-            format!("{}", 1000 / config.sample_interval_ms).bright_yellow()
+            format!("{}", if config.sample_interval_ms > 0 {
+                1000 / config.sample_interval_ms
+            } else {
+                0
+            }).bright_yellow()
         );
         println!("{} Hardware PMU: {}",
             "║".bright_cyan(),

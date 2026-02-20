@@ -99,7 +99,7 @@ pub struct Recommendation {
     pub suggestion: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Severity {
     Info,
     Warning,

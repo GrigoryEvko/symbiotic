@@ -91,8 +91,11 @@ fn value_color(value: f64, max: f64) -> &'static str {
 }
 
 fn truncate_label(s: &str, max_len: usize) -> String {
-    if s.len() > max_len {
-        format!("{}...", &s[..max_len - 3])
+    // Use char count for UTF-8 safety (byte-level slicing panics on multi-byte chars)
+    let char_count = s.chars().count();
+    if char_count > max_len {
+        let truncated: String = s.chars().take(max_len.saturating_sub(3)).collect();
+        format!("{truncated}...")
     } else {
         s.to_string()
     }
