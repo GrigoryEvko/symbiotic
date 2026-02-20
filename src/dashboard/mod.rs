@@ -255,15 +255,24 @@ impl DashboardData {
             if tree.children.is_empty() { None } else { Some(tree) }
         };
 
+        // Compute attributed functions from pprof hot functions + PMU counters
+        let attributed_fns = cache.snapshot.hot_functions.as_ref()
+            .map(|fns| crate::correlation::attribution::attribute(
+                fns,
+                cache.snapshot.pipeline_metrics.as_ref(),
+                cache.snapshot.cache_metrics.as_ref(),
+            ))
+            .unwrap_or_default();
+
         let panel_tabs = components::render_all_panels(
             &cache.snapshot,
             &cache.analysis.bottlenecks,
             &cache.analysis.insights,
-            &[], // No attributed functions in live mode
+            &attributed_fns,
             #[cfg(feature = "profiling")]
             region_tree.as_ref(),
             #[cfg(feature = "line-profiler")]
-            &[], // No hot lines in live mode
+            &[], // No hot lines in live mode (requires post-mortem SymbiotTrace)
         );
 
         DashboardData {
