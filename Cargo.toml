@@ -79,8 +79,8 @@ optional = true
 # Optional: Hardware PMU counters (Linux only)
 [target.'cfg(target_os = "linux")'.dependencies]
 perf-event2 = { version = "0.7", optional = true }
-aya = { version = "0.13", optional = true }
-aya-log = { version = "0.2", optional = true }
+aya = { git = "https://github.com/aya-rs/aya", optional = true }
+aya-log = { git = "https://github.com/aya-rs/aya", optional = true }
 blazesym = { version = "0.2", optional = true, features = ["apk", "dwarf", "gsym", "zlib", "zstd", "xz"] }
 zstd = { version = "0.13", optional = true }
 

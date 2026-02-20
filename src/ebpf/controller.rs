@@ -163,10 +163,13 @@ impl LoadedPrograms {
         // Attach each PMU program to its hardware event on all CPUs.
         // Try AMD raw events first (generic events fail on Zen),
         // then fall back to generic PERF_TYPE_HARDWARE/HW_CACHE.
-        let pmu_configs: &[(&str, &[PmuEventConfig])] = &[
-            ("pmu_llc", &LLC_MISS_CONFIGS),
-            ("pmu_branch", &BRANCH_MISS_CONFIGS),
-            ("pmu_dtlb", &DTLB_MISS_CONFIGS),
+        let llc = llc_miss_configs();
+        let branch = branch_miss_configs();
+        let dtlb = dtlb_miss_configs();
+        let pmu_configs: &[(&str, &[PerfEventConfig])] = &[
+            ("pmu_llc", &llc),
+            ("pmu_branch", &branch),
+            ("pmu_dtlb", &dtlb),
         ];
 
         for &(prog_name, configs) in pmu_configs {
@@ -217,34 +220,14 @@ impl LoadedPrograms {
 }
 
 // ─── PMU event configuration ────────────────────────────────────────────
-
-/// Configuration for a single PMU event fallback entry.
-#[cfg(feature = "ebpf")]
-struct PmuEventConfig {
-    perf_type: PmuPerfType,
-    config: u64,
-}
-
-/// Perf type discriminator (mirrors PerfTypeId but is Copy for const configs).
-#[cfg(feature = "ebpf")]
-#[derive(Clone, Copy)]
-enum PmuPerfType {
-    Hardware,
-    HwCache,
-    Raw,
-}
+//
+// aya trunk provides typed PerfEventConfig — no more raw u64 configs or
+// PerfTypeId transmutes. Each config variant is self-describing.
 
 #[cfg(feature = "ebpf")]
-impl PmuPerfType {
-    fn to_aya(self) -> aya::programs::perf_event::PerfTypeId {
-        use aya::programs::perf_event::PerfTypeId;
-        match self {
-            PmuPerfType::Hardware => PerfTypeId::Hardware,
-            PmuPerfType::HwCache => PerfTypeId::HwCache,
-            PmuPerfType::Raw => PerfTypeId::Raw,
-        }
-    }
-}
+use aya::programs::perf_event::{
+    PerfEventConfig, HardwareEvent, HwCacheEvent, HwCacheOp, HwCacheResult,
+};
 
 // ─── x86_64 PMU event configs ───────────────────────────────────────────
 //
@@ -253,24 +236,34 @@ impl PmuPerfType {
 
 /// LLC miss: AMD raw (L2 miss from DC) → generic HW_CACHE LL|READ|MISS.
 #[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
-const LLC_MISS_CONFIGS: [PmuEventConfig; 2] = [
-    PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0x0164 },                          // AMD Zen: L2 miss
-    PmuEventConfig { perf_type: PmuPerfType::HwCache, config: hw_cache_config(2, 0, 1) },     // LL READ MISS
-];
+fn llc_miss_configs() -> [PerfEventConfig; 2] {
+    [
+        PerfEventConfig::Raw { event_id: 0x0164 },                          // AMD Zen: L2 miss
+        PerfEventConfig::HwCache {                                           // LL READ MISS
+            event: HwCacheEvent::Ll, operation: HwCacheOp::Read, result: HwCacheResult::Miss,
+        },
+    ]
+}
 
 /// Branch miss: AMD raw → generic PERF_COUNT_HW_BRANCH_MISSES.
 #[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
-const BRANCH_MISS_CONFIGS: [PmuEventConfig; 2] = [
-    PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0x00C3 },        // AMD: BR_MISP_RETIRED
-    PmuEventConfig { perf_type: PmuPerfType::Hardware, config: 5 },         // PERF_COUNT_HW_BRANCH_MISSES
-];
+fn branch_miss_configs() -> [PerfEventConfig; 2] {
+    [
+        PerfEventConfig::Raw { event_id: 0x00C3 },                          // AMD: BR_MISP_RETIRED
+        PerfEventConfig::Hardware(HardwareEvent::BranchMisses),
+    ]
+}
 
 /// DTLB miss: AMD raw → generic HW_CACHE DTLB|READ|MISS.
 #[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
-const DTLB_MISS_CONFIGS: [PmuEventConfig; 2] = [
-    PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0xFF45 },                          // AMD: DTLB miss
-    PmuEventConfig { perf_type: PmuPerfType::HwCache, config: hw_cache_config(3, 0, 1) },     // DTLB READ MISS
-];
+fn dtlb_miss_configs() -> [PerfEventConfig; 2] {
+    [
+        PerfEventConfig::Raw { event_id: 0xFF45 },                          // AMD: DTLB miss
+        PerfEventConfig::HwCache {                                           // DTLB READ MISS
+            event: HwCacheEvent::Dtlb, operation: HwCacheOp::Read, result: HwCacheResult::Miss,
+        },
+    ]
+}
 
 // ─── aarch64 PMU event configs ──────────────────────────────────────────
 //
@@ -288,29 +281,33 @@ const DTLB_MISS_CONFIGS: [PmuEventConfig; 2] = [
 
 /// LLC miss: generic HW_CACHE LL|READ|MISS → ARM raw L2D_CACHE_REFILL.
 #[cfg(all(feature = "ebpf", target_arch = "aarch64"))]
-const LLC_MISS_CONFIGS: [PmuEventConfig; 2] = [
-    PmuEventConfig { perf_type: PmuPerfType::HwCache, config: hw_cache_config(2, 0, 1) },     // LL READ MISS
-    PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0x0017 },                            // L2D_CACHE_REFILL
-];
+fn llc_miss_configs() -> [PerfEventConfig; 2] {
+    [
+        PerfEventConfig::HwCache {                                           // LL READ MISS
+            event: HwCacheEvent::Ll, operation: HwCacheOp::Read, result: HwCacheResult::Miss,
+        },
+        PerfEventConfig::Raw { event_id: 0x0017 },                          // L2D_CACHE_REFILL
+    ]
+}
 
 /// Branch miss: generic PERF_COUNT_HW_BRANCH_MISSES → ARM raw BR_MIS_PRED.
 #[cfg(all(feature = "ebpf", target_arch = "aarch64"))]
-const BRANCH_MISS_CONFIGS: [PmuEventConfig; 2] = [
-    PmuEventConfig { perf_type: PmuPerfType::Hardware, config: 5 },                            // PERF_COUNT_HW_BRANCH_MISSES
-    PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0x0010 },                            // BR_MIS_PRED
-];
+fn branch_miss_configs() -> [PerfEventConfig; 2] {
+    [
+        PerfEventConfig::Hardware(HardwareEvent::BranchMisses),
+        PerfEventConfig::Raw { event_id: 0x0010 },                          // BR_MIS_PRED
+    ]
+}
 
 /// DTLB miss: generic HW_CACHE DTLB|READ|MISS → ARM raw L1D_TLB_REFILL.
 #[cfg(all(feature = "ebpf", target_arch = "aarch64"))]
-const DTLB_MISS_CONFIGS: [PmuEventConfig; 2] = [
-    PmuEventConfig { perf_type: PmuPerfType::HwCache, config: hw_cache_config(3, 0, 1) },     // DTLB READ MISS
-    PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0x0005 },                            // L1D_TLB_REFILL
-];
-
-/// Encode PERF_COUNT_HW_CACHE_* config: (cache_id) | (op << 8) | (result << 16).
-#[cfg(feature = "ebpf")]
-const fn hw_cache_config(cache_id: u64, op: u64, result: u64) -> u64 {
-    cache_id | (op << 8) | (result << 16)
+fn dtlb_miss_configs() -> [PerfEventConfig; 2] {
+    [
+        PerfEventConfig::HwCache {                                           // DTLB READ MISS
+            event: HwCacheEvent::Dtlb, operation: HwCacheOp::Read, result: HwCacheResult::Miss,
+        },
+        PerfEventConfig::Raw { event_id: 0x0005 },                          // L1D_TLB_REFILL
+    ]
 }
 
 // ─── Attach helpers ─────────────────────────────────────────────────────
@@ -323,7 +320,7 @@ const fn hw_cache_config(cache_id: u64, op: u64, result: u64) -> u64 {
 fn attach_perf_event(
     bpf: &mut Ebpf,
     prog_name: &str,
-    configs: &[PmuEventConfig],
+    configs: &[PerfEventConfig],
     online_cpus: &[u32],
 ) -> Result<usize, String> {
     use aya::programs::perf_event::{PerfEvent, PerfEventScope, SamplePolicy};
@@ -338,23 +335,22 @@ fn attach_perf_event(
 
     // Find working config by testing on the first CPU
     let first_cpu = online_cpus.first().copied().unwrap_or(0);
-    let mut working_config = None;
+    let mut working_idx = None;
 
-    for cfg in configs {
+    for (i, cfg) in configs.iter().enumerate() {
         let result = prog.attach(
-            cfg.perf_type.to_aya(),
-            cfg.config,
+            *cfg,
             PerfEventScope::AllProcessesOneCpu { cpu: first_cpu },
             SamplePolicy::Period(1),
             false,
         );
         if result.is_ok() {
-            working_config = Some(cfg);
+            working_idx = Some(i);
             break;
         }
     }
 
-    let cfg = working_config.ok_or_else(|| {
+    let idx = working_idx.ok_or_else(|| {
         format!("{prog_name}: no PMU event config worked on this CPU")
     })?;
 
@@ -362,8 +358,7 @@ fn attach_perf_event(
     let mut attached = 1; // first CPU already attached above
     for &cpu in &online_cpus[1..] {
         if prog.attach(
-            cfg.perf_type.to_aya(),
-            cfg.config,
+            configs[idx],
             PerfEventScope::AllProcessesOneCpu { cpu },
             SamplePolicy::Period(1),
             false,
