@@ -123,12 +123,24 @@ pub struct DashboardData {
 struct EmbeddedData<'a> {
     files: &'a [SourceFile],
     sample_config: &'a SampleConfig,
+    #[cfg(feature = "profiling")]
     #[serde(skip_serializing_if = "Option::is_none")]
     timeline: Option<&'a crate::timeline::Timeline>,
+    #[cfg(not(feature = "profiling"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeline: Option<()>,
+    #[cfg(feature = "disasm")]
     #[serde(skip_serializing_if = "Option::is_none")]
     assembly: Option<&'a [crate::line_profiler::disasm::FunctionAsm]>,
+    #[cfg(not(feature = "disasm"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assembly: Option<()>,
+    #[cfg(feature = "disasm")]
     #[serde(skip_serializing_if = "Option::is_none")]
     multi_level: Option<&'a crate::line_profiler::multi_level::MultiLevelBundle>,
+    #[cfg(not(feature = "disasm"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multi_level: Option<()>,
 }
 
 impl DashboardData {
@@ -154,14 +166,12 @@ impl DashboardData {
                 };
 
                 for ft in &trace.files {
-                    // Only read source for files that have profiling samples.
-                    // Skipping zero-sample files keeps the embedded JSON small.
-                    let has_samples = ft.totals.cycles > 0 || !ft.lines.is_empty();
-                    let content = if has_samples {
-                        std::fs::read_to_string(&ft.path).ok()
-                    } else {
-                        None
-                    };
+                    // Skip files with zero samples — no useful data to display.
+                    let has_samples = !ft.totals.is_zero() || !ft.lines.is_empty();
+                    if !has_samples {
+                        continue;
+                    }
+                    let content = std::fs::read_to_string(&ft.path).ok();
                     let lines: BTreeMap<u32, LineMetrics> = ft.lines.iter()
                         .map(|(&line, ec)| (line, LineMetrics {
                             cycles: ec.cycles,
@@ -296,7 +306,24 @@ pub fn render_html(data: &DashboardData) -> String {
         #[cfg(not(feature = "disasm"))]
         multi_level: None,
     };
-    let data_json = serde_json::to_string(&embedded).unwrap_or_else(|_| "{}".to_string());
+    let data_json = match serde_json::to_string(&embedded) {
+        Ok(json) => {
+            let size_mb = json.len() as f64 / (1024.0 * 1024.0);
+            if size_mb > 50.0 {
+                eprintln!(
+                    "[dashboard] WARNING: embedded JSON is {:.1}MB — HTML file will be large \
+                     and may load slowly in browsers. Consider reducing timeline events \
+                     or profiled source files.",
+                    size_mb,
+                );
+            }
+            json
+        }
+        Err(e) => {
+            eprintln!("[dashboard] ERROR: JSON serialization failed: {}", e);
+            "{}".to_string()
+        }
+    };
 
     shell::build_page(&title, &sidebar_html, &data.panel_tabs, &data_json, data.is_live)
 }
@@ -439,4 +466,276 @@ fn heat_level(cycles: u64, max: u64) -> u8 {
     else if ratio > 0.10 { 3 }
     else if ratio > 0.03 { 2 }
     else { 1 }
+}
+
+// ─── Tests ──────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heat_level_zero_max() {
+        assert_eq!(heat_level(100, 0), 0);
+    }
+
+    #[test]
+    fn heat_level_zero_cycles() {
+        assert_eq!(heat_level(0, 1000), 0);
+    }
+
+    #[test]
+    fn heat_level_both_zero() {
+        assert_eq!(heat_level(0, 0), 0);
+    }
+
+    #[test]
+    fn heat_level_full() {
+        assert_eq!(heat_level(1000, 1000), 5);
+    }
+
+    #[test]
+    fn heat_level_thresholds() {
+        // >50% -> 5
+        assert_eq!(heat_level(51, 100), 5);
+        // 25%-50% -> 4
+        assert_eq!(heat_level(30, 100), 4);
+        // 10%-25% -> 3
+        assert_eq!(heat_level(15, 100), 3);
+        // 3%-10% -> 2
+        assert_eq!(heat_level(5, 100), 2);
+        // 0%-3% -> 1
+        assert_eq!(heat_level(1, 100), 1);
+    }
+
+    #[test]
+    fn heat_level_boundary_exact() {
+        // Exactly at boundaries (not strictly greater)
+        assert_eq!(heat_level(50, 100), 4); // == 0.50, not > 0.50
+        assert_eq!(heat_level(25, 100), 3); // == 0.25, not > 0.25
+        assert_eq!(heat_level(10, 100), 2); // == 0.10, not > 0.10
+        assert_eq!(heat_level(3, 100), 1);  // == 0.03, not > 0.03
+    }
+
+    #[test]
+    fn line_metrics_serialization_skips_zeros() {
+        let m = LineMetrics {
+            cycles: 100,
+            l1d_misses: 0,
+            llc_misses: 5,
+            branch_misses: 0,
+            dtlb_misses: 0,
+            ibs_op: 0,
+            ibs_fetch: 0,
+            page_fault_maj: 0,
+            cpu_migration: 0,
+            alignment_fault: 0,
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        // Zero optional fields should be skipped
+        assert!(!json.contains("ibs_op"));
+        assert!(!json.contains("page_fault_maj"));
+        assert!(!json.contains("cpu_migration"));
+        assert!(!json.contains("alignment_fault"));
+        // Non-zero required fields always present
+        assert!(json.contains("\"cycles\":100"));
+        assert!(json.contains("\"llc_misses\":5"));
+        // Zero required fields still present (no skip_serializing_if on them)
+        assert!(json.contains("\"l1d_misses\":0"));
+    }
+
+    #[test]
+    fn line_metrics_nonzero_ibs_serialized() {
+        let m = LineMetrics {
+            cycles: 0,
+            l1d_misses: 0,
+            llc_misses: 0,
+            branch_misses: 0,
+            dtlb_misses: 0,
+            ibs_op: 42,
+            ibs_fetch: 0,
+            page_fault_maj: 7,
+            cpu_migration: 0,
+            alignment_fault: 0,
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("\"ibs_op\":42"));
+        assert!(json.contains("\"page_fault_maj\":7"));
+        assert!(!json.contains("ibs_fetch"));
+    }
+
+    #[test]
+    fn sample_config_default_values() {
+        let cfg = SampleConfig::default();
+        assert_eq!(cfg.cycles, 1_000_000);
+        assert_eq!(cfg.l1d_miss, 10_000);
+        assert_eq!(cfg.llc_miss, 1_000);
+        assert_eq!(cfg.branch_miss, 100_000);
+        assert_eq!(cfg.dtlb_miss, 10_000);
+        assert_eq!(cfg.ibs_op, 100_000);
+        assert_eq!(cfg.ibs_fetch, 100_000);
+    }
+
+    #[test]
+    fn sample_config_serialization() {
+        let cfg = SampleConfig::default();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["cycles"], 1_000_000);
+        assert_eq!(parsed["l1d_miss"], 10_000);
+        assert_eq!(parsed["llc_miss"], 1_000);
+    }
+
+    #[test]
+    fn build_sidebar_empty() {
+        let html = build_sidebar(&[]);
+        assert!(html.contains("No profiled source files"));
+        assert!(html.contains("line-profiler"));
+    }
+
+    #[test]
+    fn build_sidebar_single_file() {
+        let files = vec![SourceFile {
+            path: "/home/user/project/src/main.rs".to_string(),
+            content: Some("fn main() {}".to_string()),
+            lines: BTreeMap::new(),
+            total_cycles: 1000,
+            functions: vec![],
+        }];
+        let html = build_sidebar(&files);
+        assert!(html.contains("main.rs"));
+        assert!(html.contains("data-file=\"0\""));
+        assert!(html.contains("100%")); // only file -> 100% of total
+    }
+
+    #[test]
+    fn build_sidebar_strips_common_prefix() {
+        let files = vec![
+            SourceFile {
+                path: "/home/user/project/src/lib.rs".to_string(),
+                content: None,
+                lines: BTreeMap::new(),
+                total_cycles: 500,
+                functions: vec![],
+            },
+            SourceFile {
+                path: "/home/user/project/src/util.rs".to_string(),
+                content: None,
+                lines: BTreeMap::new(),
+                total_cycles: 300,
+                functions: vec![],
+            },
+        ];
+        let html = build_sidebar(&files);
+        // Should not contain the full absolute path prefix
+        assert!(!html.contains("/home/user/project/src"));
+        assert!(html.contains("lib.rs"));
+        assert!(html.contains("util.rs"));
+    }
+
+    #[test]
+    fn build_sidebar_html_escapes_names() {
+        let files = vec![SourceFile {
+            path: "/src/<special>&file.rs".to_string(),
+            content: None,
+            lines: BTreeMap::new(),
+            total_cycles: 100,
+            functions: vec![],
+        }];
+        let html = build_sidebar(&files);
+        // HTML entities should be escaped
+        assert!(html.contains("&lt;special&gt;&amp;file.rs"));
+        assert!(!html.contains("<special>"));
+    }
+
+    #[test]
+    fn build_sidebar_heat_badges() {
+        let files = vec![
+            SourceFile {
+                path: "/src/hot.rs".to_string(),
+                content: None,
+                lines: BTreeMap::new(),
+                total_cycles: 1000,
+                functions: vec![],
+            },
+            SourceFile {
+                path: "/src/cold.rs".to_string(),
+                content: None,
+                lines: BTreeMap::new(),
+                total_cycles: 0,
+                functions: vec![],
+            },
+        ];
+        let html = build_sidebar(&files);
+        // Hot file should have heat badge
+        assert!(html.contains("heat-badge"));
+    }
+
+    #[test]
+    fn source_file_serialization() {
+        let mut lines = BTreeMap::new();
+        lines.insert(10, LineMetrics {
+            cycles: 500,
+            ..LineMetrics::default()
+        });
+        let sf = SourceFile {
+            path: "/src/test.rs".to_string(),
+            content: Some("let x = 1;".to_string()),
+            lines,
+            total_cycles: 500,
+            functions: vec![FunctionSummary {
+                name: "test_fn".to_string(),
+                start_line: 1,
+                cycles: 500,
+            }],
+        };
+        let json = serde_json::to_string(&sf).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["path"], "/src/test.rs");
+        assert_eq!(parsed["content"], "let x = 1;");
+        assert_eq!(parsed["total_cycles"], 500);
+        assert_eq!(parsed["functions"][0]["name"], "test_fn");
+        assert_eq!(parsed["lines"]["10"]["cycles"], 500);
+    }
+
+    #[test]
+    fn embedded_data_without_optional_fields() {
+        // Verify EmbeddedData serializes correctly with minimal fields
+        let files: Vec<SourceFile> = vec![];
+        let cfg = SampleConfig::default();
+        let embedded = EmbeddedData {
+            files: &files,
+            sample_config: &cfg,
+            timeline: None,
+            assembly: None,
+            multi_level: None,
+        };
+        let json = serde_json::to_string(&embedded).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed["files"].as_array().unwrap().is_empty());
+        // timeline/assembly/multi_level should be absent (skip_serializing_if)
+        assert!(parsed.get("timeline").is_none());
+        assert!(parsed.get("assembly").is_none());
+        assert!(parsed.get("multi_level").is_none());
+    }
+
+    #[test]
+    fn function_summary_serialization() {
+        let fs = FunctionSummary {
+            name: "compute_hash".to_string(),
+            start_line: 42,
+            cycles: 12345,
+        };
+        let json = serde_json::to_string(&fs).unwrap();
+        assert!(json.contains("\"compute_hash\""));
+        assert!(json.contains("42"));
+        assert!(json.contains("12345"));
+    }
+
+    #[test]
+    fn is_zero_predicate() {
+        assert!(is_zero(&0));
+        assert!(!is_zero(&1));
+        assert!(!is_zero(&u64::MAX));
+    }
 }
