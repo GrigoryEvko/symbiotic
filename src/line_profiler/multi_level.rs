@@ -379,21 +379,51 @@ fn build_asm_level(
     asm_s: Option<&AsmFunction>,
     runtime: Option<&super::disasm::FunctionAsm>,
 ) -> Option<AsmLevel> {
-    // Prefer runtime disassembly (has actual addresses + PMU samples)
+    // Prefer runtime disassembly (has actual addresses + PMU samples).
+    // When .s data is also available, enrich runtime instructions with column
+    // info from the .s parser (DWARF .loc annotations carry column data that
+    // the runtime disassembler's DWARF line-program may not expose).
     if let Some(rt) = runtime {
+        // Build a lookup from (mnemonic, source_line) -> source_col from .s data.
+        // Multiple .s instructions can share the same key, so we use the first match.
+        let s_col_lookup: HashMap<(&str, u32), u32> = asm_s
+            .map(|s| {
+                s.instructions
+                    .iter()
+                    .filter(|i| {
+                        i.kind == AsmLineKind::Instruction
+                            || i.kind == AsmLineKind::LabelledInstruction
+                    })
+                    .filter_map(|i| {
+                        let line = i.source_line?;
+                        let col = i.source_col?;
+                        Some((i.mnemonic.as_str(), line, col))
+                    })
+                    .map(|(m, l, c)| ((m, l), c))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let instructions = rt
             .instructions
             .iter()
-            .map(|insn| AsmAnnotatedInsn {
-                addr: Some(insn.addr),
-                bytes: insn.bytes.clone(),
-                mnemonic: insn.mnemonic.clone(),
-                operands: insn.operands.clone(),
-                source_line: insn.source_line,
-                source_col: None,
-                inline_stack: Vec::new(),
-                samples: insn.samples.clone(),
-                ir_indices: Vec::new(),
+            .map(|insn| {
+                // Try to find matching column info from .s data
+                let source_col = insn.source_line.and_then(|line| {
+                    s_col_lookup.get(&(insn.mnemonic.as_str(), line)).copied()
+                });
+
+                AsmAnnotatedInsn {
+                    addr: Some(insn.addr),
+                    bytes: insn.bytes.clone(),
+                    mnemonic: insn.mnemonic.clone(),
+                    operands: insn.operands.clone(),
+                    source_line: insn.source_line,
+                    source_col,
+                    inline_stack: Vec::new(),
+                    samples: insn.samples.clone(),
+                    ir_indices: Vec::new(),
+                }
             })
             .collect();
 
@@ -660,41 +690,58 @@ fn build_links(
 /// Check if an IR instruction's location falls within a MIR statement's source span.
 ///
 /// Uses the MIR's full source span (start_line:start_col .. end_line:end_col)
-/// when available. Falls back to start-column-only proximity when end info
-/// is missing.
+/// when available. Falls back to line-only containment when column info is
+/// missing on either side.
+///
+/// Returns `false` when the IR instruction has no location info at all --
+/// we can't verify containment without coordinates.
 fn mir_range_contains_ir(mir: &MirAnnotatedStmt, ir: &IrAnnotatedInsn) -> bool {
     let Some(ir_line) = ir.source_line else {
-        return true; // No line info on IR → accept
-    };
-    let Some(ir_col) = ir.source_col else {
-        return true; // No column info on IR → accept (line match is sufficient)
-    };
-    let Some(mir_start_col) = mir.source_col else {
-        return true; // No column info on MIR → accept
+        return false; // No line info on IR -> can't verify containment
     };
     let mir_start_line = mir.source_line.unwrap_or(0);
+    let mir_end_line = mir.source_end_line.unwrap_or(mir_start_line);
+
+    // If IR line is completely outside the MIR line range, reject immediately
+    if ir_line < mir_start_line || ir_line > mir_end_line {
+        return false;
+    }
+
+    // If either side lacks column info, line containment is sufficient
+    let Some(ir_col) = ir.source_col else {
+        return true; // IR has line but no column -> line match is enough
+    };
+    let Some(mir_start_col) = mir.source_col else {
+        return true; // MIR has no column -> line match is enough
+    };
 
     // Use full span when MIR end position is available
-    if let (Some(mir_end_line), Some(mir_end_col)) = (mir.source_end_line, mir.source_end_col) {
-        // Multi-line span check: (start_line:start_col) <= (ir_line:ir_col) <= (end_line:end_col)
+    if let (Some(end_line), Some(end_col)) = (mir.source_end_line, mir.source_end_col) {
+        // Multi-line span: (start_line:start_col) <= (ir_line:ir_col) <= (end_line:end_col)
         let after_start = ir_line > mir_start_line
             || (ir_line == mir_start_line && ir_col >= mir_start_col);
-        let before_end = ir_line < mir_end_line
-            || (ir_line == mir_end_line && ir_col <= mir_end_col);
+        let before_end = ir_line < end_line
+            || (ir_line == end_line && ir_col <= end_col);
         return after_start && before_end;
     }
 
-    // Fallback: single-line proximity heuristic (start column + 40 chars max)
-    ir_col >= mir_start_col && ir_col <= mir_start_col + 40
+    // Single-line, both have columns: IR col must be >= MIR start col.
+    // Use a generous window since MIR spans can cover complex expressions.
+    // Without end column, we accept any column on or after the MIR start.
+    ir_col >= mir_start_col
 }
 
 // ─── Inline-aware sample attribution (D3) ─────────────────────────────────────
 
 /// Attribute PMU samples from ASM instructions to source lines.
 ///
-/// Walks inline chains to find the first user-code frame. This ensures
-/// that when `core::slice::iter::next` is inlined into the user's loop,
-/// the samples get attributed to the user's call site, not the stdlib.
+/// Walks inline chains from innermost to outermost, looking for the deepest
+/// frame that belongs to user code. This ensures that when stdlib code like
+/// `core::slice::iter::next` is inlined into the user's loop, the samples
+/// get attributed to the user's call site, not the stdlib implementation.
+///
+/// Falls back to the instruction's direct `source_line` when no inline
+/// chain is present or no user-code frame is found.
 fn attribute_samples(
     asm: Option<&AsmLevel>,
     user_file: Option<&str>,
@@ -710,10 +757,9 @@ fn attribute_samples(
             continue;
         }
 
-        // Try inline chain first: find outermost user-code frame.
-        // Use path-suffix matching to avoid false positives: "lib.rs" matching
-        // "stdlib.rs". We check if the frame file ends with "/<user_file>" or
-        // equals it exactly.
+        // Walk inline chain from innermost to outermost. Break on the first
+        // frame that matches the user's source file -- this is the deepest
+        // call site in user code, which is the most precise attribution target.
         let mut attributed = false;
         if let Some(user_file) = user_file {
             for frame in insn.inline_stack.iter().rev() {
@@ -748,40 +794,86 @@ fn add_samples(
 /// Check if `candidate` path matches `target` using path-suffix semantics.
 ///
 /// Returns true if `candidate` ends with `target` at a path boundary (preceded
-/// by `/` or at the start). This prevents "lib.rs" from matching "stdlib.rs".
+/// by `/` or `\` or at the start). Handles Windows backslash separators and
+/// normalizes `..` / `.` components away before comparison.
+///
+/// This prevents "lib.rs" from matching "stdlib.rs" by requiring a path
+/// separator boundary.
 fn file_path_matches(candidate: &str, target: &str) -> bool {
     if candidate == target {
         return true;
     }
-    // Check if candidate ends with /target
-    if let Some(prefix_end) = candidate.len().checked_sub(target.len()) {
-        if candidate[prefix_end..] == *target {
-            // Must be at a path boundary
+
+    // Normalize: replace Windows backslashes with forward slashes
+    let c = candidate.replace('\\', "/");
+    let t = target.replace('\\', "/");
+
+    if c == t {
+        return true;
+    }
+
+    // Strip trailing slashes for consistency
+    let c = c.trim_end_matches('/');
+    let t = t.trim_end_matches('/');
+
+    if c == t {
+        return true;
+    }
+
+    // Check if candidate ends with /target at a path boundary
+    if let Some(prefix_end) = c.len().checked_sub(t.len()) {
+        if c[prefix_end..] == *t {
             return prefix_end == 0
-                || candidate.as_bytes().get(prefix_end - 1) == Some(&b'/');
+                || c.as_bytes().get(prefix_end - 1) == Some(&b'/');
         }
     }
+
+    // Try filename-only match as last resort: if target is just a filename
+    // (no path separators), match against the last component of candidate.
+    if !t.contains('/') {
+        if let Some(last) = c.rsplit('/').next() {
+            return last == t;
+        }
+    }
+
     false
 }
 
 // ─── Monomorphization deduplication (X3) ──────────────────────────────────────
 
-/// Strip the Rust hash suffix from a demangled name to get the base generic name.
+/// Strip mangling artifacts from a demangled name to get the base generic name
+/// for monomorphization deduplication.
 ///
-/// `core::slice::<impl [T]>::iter::h1234abcd` → `core::slice::<impl [T]>::iter`
-///
-/// The hash suffix is exactly 16 lowercase hex characters preceded by `::h`.
-/// We require the suffix to be exactly at the end of the name and be
-/// 16 chars long to avoid stripping legitimate `::hash_*` methods.
+/// Handles three patterns:
+/// 1. Legacy hash suffix: `foo::h1234567890abcdef` -> `foo`
+///    (exactly 16 lowercase hex digits after `::h`)
+/// 2. `.llvm.` suffix: `foo::bar.llvm.1234` -> `foo::bar`
+///    (LLVM appends disambiguation suffixes to internal symbols)
+/// 3. Concrete type parameters in angle brackets for monomorphization grouping
+///    are NOT stripped here (that's handled in `dedup_monomorphizations` via
+///    the grouped names).
 fn base_name(name: &str) -> &str {
-    if let Some(pos) = name.rfind("::h") {
-        let suffix = &name[pos + 3..];
-        // Rust's codegen hash is exactly 16 lowercase hex digits at the end
-        if suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return &name[..pos];
+    let mut s = name;
+
+    // Strip `.llvm.XXXX` suffix first (can appear alongside hash suffix)
+    if let Some(pos) = s.find(".llvm.") {
+        s = &s[..pos];
+    }
+
+    // Strip legacy Rust codegen hash `::hXXXXXXXXXXXXXXXX`
+    // The hash is exactly 16 lowercase hex digits (0-9, a-f only, no uppercase)
+    if let Some(pos) = s.rfind("::h") {
+        let suffix = &s[pos + 3..];
+        if suffix.len() == 16
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b >= b'a' && b <= b'f'))
+        {
+            s = &s[..pos];
         }
     }
-    name
+
+    s
 }
 
 /// Group monomorphized variants by base demangled name.
@@ -839,7 +931,7 @@ fn dedup_monomorphizations(functions: Vec<MultiLevelFunction>) -> Vec<MultiLevel
         }
 
         // Annotate name with variant count
-        if variants.len() > 0 {
+        if !variants.is_empty() {
             merged.name = format!("{} [{}x mono]", merged.name, variants.len() + 1);
         }
 
@@ -1068,4 +1160,804 @@ pub fn load_or_build(
         bundle.functions.len(),
     );
     Some(bundle)
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── Helpers ───────────────────────────────────────────────────────────
+
+    fn ev(cycles: u64) -> EventCounts {
+        EventCounts { cycles, ..Default::default() }
+    }
+
+    fn make_ir_insn(line: Option<u32>, col: Option<u32>, opcode: &str) -> IrAnnotatedInsn {
+        IrAnnotatedInsn {
+            text: format!("{} ...", opcode),
+            opcode: opcode.to_string(),
+            source_line: line,
+            source_col: col,
+            inline_stack: Vec::new(),
+            asm_indices: Vec::new(),
+            attributed_samples: EventCounts::default(),
+        }
+    }
+
+    fn make_asm_insn(
+        line: Option<u32>,
+        col: Option<u32>,
+        mnemonic: &str,
+        samples: EventCounts,
+    ) -> AsmAnnotatedInsn {
+        AsmAnnotatedInsn {
+            addr: Some(0x1000),
+            bytes: Vec::new(),
+            mnemonic: mnemonic.to_string(),
+            operands: String::new(),
+            source_line: line,
+            source_col: col,
+            inline_stack: Vec::new(),
+            samples,
+            ir_indices: Vec::new(),
+        }
+    }
+
+    fn make_mir_stmt(
+        text: &str,
+        line: Option<u32>,
+        col: Option<u32>,
+        end_line: Option<u32>,
+        end_col: Option<u32>,
+    ) -> MirAnnotatedStmt {
+        MirAnnotatedStmt {
+            text: text.to_string(),
+            source_line: line,
+            source_col: col,
+            source_end_line: end_line,
+            source_end_col: end_col,
+            ir_indices: Vec::new(),
+        }
+    }
+
+    // ── file_path_matches ─────────────────────────────────────────────────
+
+    #[test]
+    fn path_exact_match() {
+        assert!(file_path_matches("src/main.rs", "src/main.rs"));
+    }
+
+    #[test]
+    fn path_suffix_match() {
+        assert!(file_path_matches("/home/user/project/src/main.rs", "src/main.rs"));
+    }
+
+    #[test]
+    fn path_filename_only() {
+        assert!(file_path_matches("/home/user/project/src/main.rs", "main.rs"));
+    }
+
+    #[test]
+    fn path_prevents_partial_match() {
+        assert!(!file_path_matches("stdlib.rs", "lib.rs"));
+        assert!(!file_path_matches("/usr/src/stdlib.rs", "lib.rs"));
+    }
+
+    #[test]
+    fn path_boundary_check() {
+        assert!(file_path_matches("/foo/lib.rs", "lib.rs"));
+        assert!(!file_path_matches("/foolib.rs", "lib.rs"));
+    }
+
+    #[test]
+    fn path_windows_backslash() {
+        assert!(file_path_matches("C:\\Users\\dev\\src\\main.rs", "src/main.rs"));
+        assert!(file_path_matches("C:\\Users\\dev\\src\\main.rs", "main.rs"));
+    }
+
+    #[test]
+    fn path_windows_both_backslash() {
+        assert!(file_path_matches("C:\\src\\main.rs", "src\\main.rs"));
+    }
+
+    #[test]
+    fn path_empty_inputs() {
+        assert!(!file_path_matches("", "main.rs"));
+        assert!(!file_path_matches("main.rs", ""));
+    }
+
+    #[test]
+    fn path_identical_filename() {
+        assert!(file_path_matches("main.rs", "main.rs"));
+    }
+
+    // ── base_name ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn base_name_hash_suffix() {
+        assert_eq!(
+            base_name("core::slice::iter::h1234567890abcdef"),
+            "core::slice::iter"
+        );
+    }
+
+    #[test]
+    fn base_name_no_hash() {
+        assert_eq!(base_name("my_crate::process"), "my_crate::process");
+    }
+
+    #[test]
+    fn base_name_short_hash_not_stripped() {
+        assert_eq!(base_name("foo::h12345678"), "foo::h12345678");
+    }
+
+    #[test]
+    fn base_name_uppercase_hex_not_stripped() {
+        assert_eq!(
+            base_name("foo::hAAAABBBBCCCCDDDD"),
+            "foo::hAAAABBBBCCCCDDDD"
+        );
+    }
+
+    #[test]
+    fn base_name_llvm_suffix() {
+        assert_eq!(
+            base_name("my_crate::process.llvm.12345"),
+            "my_crate::process"
+        );
+    }
+
+    #[test]
+    fn base_name_both_llvm_and_hash() {
+        assert_eq!(
+            base_name("foo::bar::h1234567890abcdef.llvm.999"),
+            "foo::bar"
+        );
+    }
+
+    #[test]
+    fn base_name_hash_method_preserved() {
+        assert_eq!(
+            base_name("my_crate::MyType::hash_bytes"),
+            "my_crate::MyType::hash_bytes"
+        );
+    }
+
+    // ── mir_range_contains_ir ─────────────────────────────────────────────
+
+    #[test]
+    fn mir_range_full_span_contains() {
+        let mir = make_mir_stmt("_1 = x", Some(10), Some(5), Some(12), Some(20));
+        let ir = make_ir_insn(Some(11), Some(10), "load");
+        assert!(mir_range_contains_ir(&mir, &ir));
+    }
+
+    #[test]
+    fn mir_range_excludes_before_start() {
+        let mir = make_mir_stmt("_1 = x", Some(10), Some(5), Some(12), Some(20));
+        let ir = make_ir_insn(Some(10), Some(3), "load");
+        assert!(!mir_range_contains_ir(&mir, &ir));
+    }
+
+    #[test]
+    fn mir_range_excludes_after_end() {
+        let mir = make_mir_stmt("_1 = x", Some(10), Some(5), Some(12), Some(20));
+        let ir = make_ir_insn(Some(12), Some(25), "load");
+        assert!(!mir_range_contains_ir(&mir, &ir));
+    }
+
+    #[test]
+    fn mir_range_single_line_span() {
+        let mir = make_mir_stmt("_1 = x", Some(10), Some(5), Some(10), Some(30));
+        assert!(mir_range_contains_ir(&mir, &make_ir_insn(Some(10), Some(15), "load")));
+        assert!(!mir_range_contains_ir(&mir, &make_ir_insn(Some(10), Some(3), "store")));
+    }
+
+    #[test]
+    fn mir_range_ir_no_location_rejects() {
+        let mir = make_mir_stmt("_1 = x", Some(10), Some(5), Some(12), Some(20));
+        assert!(!mir_range_contains_ir(&mir, &make_ir_insn(None, None, "load")));
+    }
+
+    #[test]
+    fn mir_range_no_column_line_match() {
+        let mir = make_mir_stmt("_1 = x", Some(10), None, Some(12), None);
+        assert!(mir_range_contains_ir(&mir, &make_ir_insn(Some(11), Some(5), "load")));
+    }
+
+    #[test]
+    fn mir_range_no_column_line_outside() {
+        let mir = make_mir_stmt("_1 = x", Some(10), None, Some(12), None);
+        assert!(!mir_range_contains_ir(&mir, &make_ir_insn(Some(13), Some(5), "load")));
+    }
+
+    #[test]
+    fn mir_range_ir_no_col_line_in_range() {
+        let mir = make_mir_stmt("_1 = x", Some(10), Some(5), Some(12), Some(20));
+        assert!(mir_range_contains_ir(&mir, &make_ir_insn(Some(11), None, "load")));
+    }
+
+    #[test]
+    fn mir_range_start_boundary_inclusive() {
+        let mir = make_mir_stmt("_1 = x", Some(10), Some(5), Some(12), Some(20));
+        assert!(mir_range_contains_ir(&mir, &make_ir_insn(Some(10), Some(5), "load")));
+    }
+
+    #[test]
+    fn mir_range_end_boundary_inclusive() {
+        let mir = make_mir_stmt("_1 = x", Some(10), Some(5), Some(12), Some(20));
+        assert!(mir_range_contains_ir(&mir, &make_ir_insn(Some(12), Some(20), "load")));
+    }
+
+    #[test]
+    fn mir_range_fallback_no_end_info() {
+        let mir = make_mir_stmt("_1 = x", Some(10), Some(5), None, None);
+        assert!(mir_range_contains_ir(&mir, &make_ir_insn(Some(10), Some(10), "load")));
+        assert!(!mir_range_contains_ir(&mir, &make_ir_insn(Some(10), Some(3), "store")));
+    }
+
+    #[test]
+    fn mir_range_line_before_start_rejected() {
+        let mir = make_mir_stmt("_1 = x", Some(10), Some(5), Some(12), Some(20));
+        assert!(!mir_range_contains_ir(&mir, &make_ir_insn(Some(9), Some(50), "load")));
+    }
+
+    // ── build_links ──────────────────────────────────────────────────────
+
+    #[test]
+    fn links_ir_asm_line_match() {
+        let ir = IrLevel {
+            raw: String::new(),
+            instructions: vec![
+                make_ir_insn(Some(10), None, "load"),
+                make_ir_insn(Some(11), None, "store"),
+            ],
+        };
+        let asm = AsmLevel {
+            instructions: vec![
+                make_asm_insn(Some(10), None, "mov", ev(0)),
+                make_asm_insn(Some(10), None, "add", ev(0)),
+                make_asm_insn(Some(11), None, "mov", ev(0)),
+            ],
+        };
+
+        let links = build_links(Some(&ir), Some(&asm), None);
+        assert_eq!(links.ir_to_asm[&0], vec![0, 1]);
+        assert_eq!(links.ir_to_asm[&1], vec![2]);
+        assert_eq!(links.asm_to_ir[&0], vec![0]);
+        assert_eq!(links.source_to_ir[&10], vec![0]);
+        assert_eq!(links.source_to_ir[&11], vec![1]);
+    }
+
+    #[test]
+    fn links_column_disambiguation() {
+        let ir = IrLevel {
+            raw: String::new(),
+            instructions: vec![
+                make_ir_insn(Some(10), Some(5), "load"),
+                make_ir_insn(Some(10), Some(20), "store"),
+            ],
+        };
+        let asm = AsmLevel {
+            instructions: vec![
+                make_asm_insn(Some(10), Some(5), "mov", ev(0)),
+                make_asm_insn(Some(10), Some(20), "add", ev(0)),
+            ],
+        };
+
+        let links = build_links(Some(&ir), Some(&asm), None);
+        assert_eq!(links.ir_to_asm[&0], vec![0]);
+        assert_eq!(links.ir_to_asm[&1], vec![1]);
+    }
+
+    #[test]
+    fn links_column_fallback_to_line() {
+        let ir = IrLevel {
+            raw: String::new(),
+            instructions: vec![make_ir_insn(Some(10), Some(5), "load")],
+        };
+        let asm = AsmLevel {
+            instructions: vec![make_asm_insn(Some(10), None, "mov", ev(0))],
+        };
+
+        let links = build_links(Some(&ir), Some(&asm), None);
+        assert_eq!(links.ir_to_asm[&0], vec![0]);
+    }
+
+    #[test]
+    fn links_mir_ir_range_match() {
+        let ir = IrLevel {
+            raw: String::new(),
+            instructions: vec![
+                make_ir_insn(Some(10), Some(5), "load"),
+                make_ir_insn(Some(11), Some(3), "store"),
+                make_ir_insn(Some(15), Some(1), "call"),
+            ],
+        };
+        let mir = MirLevel {
+            raw: String::new(),
+            statements: vec![
+                make_mir_stmt("_1 = x", Some(10), Some(3), Some(12), Some(10)),
+            ],
+        };
+
+        let links = build_links(Some(&ir), None, Some(&mir));
+        let mir_ir = &links.mir_to_ir[&0];
+        assert!(mir_ir.contains(&0));
+        assert!(mir_ir.contains(&1));
+        assert!(!mir_ir.contains(&2));
+    }
+
+    #[test]
+    fn links_source_to_mir() {
+        let mir = MirLevel {
+            raw: String::new(),
+            statements: vec![
+                make_mir_stmt("_1 = x", Some(10), Some(5), None, None),
+                make_mir_stmt("_2 = y", Some(10), Some(20), None, None),
+                make_mir_stmt("_3 = z", Some(11), None, None, None),
+            ],
+        };
+
+        let links = build_links(None, None, Some(&mir));
+        assert_eq!(links.source_to_mir[&10], vec![0, 1]);
+        assert_eq!(links.source_to_mir[&11], vec![2]);
+    }
+
+    #[test]
+    fn links_empty_inputs() {
+        let links = build_links(None, None, None);
+        assert!(links.source_to_ir.is_empty());
+        assert!(links.source_to_asm.is_empty());
+        assert!(links.ir_to_asm.is_empty());
+        assert!(links.asm_to_ir.is_empty());
+        assert!(links.mir_to_ir.is_empty());
+        assert!(links.source_to_mir.is_empty());
+    }
+
+    // ── attribute_samples ─────────────────────────────────────────────────
+
+    #[test]
+    fn attrib_direct_source_line() {
+        let asm = AsmLevel {
+            instructions: vec![
+                make_asm_insn(Some(10), None, "mov", ev(100)),
+                make_asm_insn(Some(10), None, "add", ev(50)),
+                make_asm_insn(Some(11), None, "ret", ev(30)),
+            ],
+        };
+
+        let result = attribute_samples(Some(&asm), Some("main.rs"));
+        assert_eq!(result[&10].cycles, 150);
+        assert_eq!(result[&11].cycles, 30);
+    }
+
+    #[test]
+    fn attrib_inline_chain_to_user_code() {
+        let mut insn = make_asm_insn(Some(100), None, "mov", ev(200));
+        insn.inline_stack = vec![
+            InlineFrame {
+                function: "user_func".to_string(),
+                file: "/home/user/src/main.rs".to_string(),
+                line: 42,
+                col: 5,
+            },
+            InlineFrame {
+                function: "core::iter::next".to_string(),
+                file: "/rustc/hash/core/iter.rs".to_string(),
+                line: 999,
+                col: 1,
+            },
+        ];
+
+        let asm = AsmLevel { instructions: vec![insn] };
+        let result = attribute_samples(Some(&asm), Some("main.rs"));
+        assert_eq!(result[&42].cycles, 200);
+        assert!(!result.contains_key(&100));
+        assert!(!result.contains_key(&999));
+    }
+
+    #[test]
+    fn attrib_no_user_file_match_falls_back() {
+        let mut insn = make_asm_insn(Some(100), None, "mov", ev(200));
+        insn.inline_stack = vec![InlineFrame {
+            function: "std::vec::push".to_string(),
+            file: "/rustc/hash/alloc/vec.rs".to_string(),
+            line: 500,
+            col: 1,
+        }];
+
+        let asm = AsmLevel { instructions: vec![insn] };
+        let result = attribute_samples(Some(&asm), Some("main.rs"));
+        assert_eq!(result[&100].cycles, 200);
+    }
+
+    #[test]
+    fn attrib_zero_samples_skipped() {
+        let asm = AsmLevel {
+            instructions: vec![
+                make_asm_insn(Some(10), None, "nop", ev(0)),
+                make_asm_insn(Some(11), None, "mov", ev(50)),
+            ],
+        };
+
+        let result = attribute_samples(Some(&asm), None);
+        assert!(!result.contains_key(&10));
+        assert_eq!(result[&11].cycles, 50);
+    }
+
+    #[test]
+    fn attrib_none_asm() {
+        let result = attribute_samples(None, Some("main.rs"));
+        assert!(result.is_empty());
+    }
+
+    // ── dedup_monomorphizations ──────────────────────────────────────────
+
+    #[test]
+    fn dedup_merges_variants() {
+        let f1 = MultiLevelFunction {
+            name: "Vec::push::h1111111111111111".to_string(),
+            mangled_name: "m1".to_string(),
+            source: None,
+            mir: None,
+            ir: None,
+            asm: None,
+            line_samples: BTreeMap::from([(10, ev(100))]),
+            links: MultiLevelLinks::default(),
+        };
+        let f2 = MultiLevelFunction {
+            name: "Vec::push::h2222222222222222".to_string(),
+            mangled_name: "m2".to_string(),
+            source: None,
+            mir: None,
+            ir: None,
+            asm: None,
+            line_samples: BTreeMap::from([(10, ev(50)), (11, ev(30))]),
+            links: MultiLevelLinks::default(),
+        };
+
+        let result = dedup_monomorphizations(vec![f1, f2]);
+        assert_eq!(result.len(), 1);
+        assert!(result[0].name.contains("[2x mono]"));
+        assert_eq!(result[0].line_samples[&10].cycles, 150);
+        assert_eq!(result[0].line_samples[&11].cycles, 30);
+    }
+
+    #[test]
+    fn dedup_keeps_unique_functions() {
+        let f1 = MultiLevelFunction {
+            name: "foo::bar".to_string(),
+            mangled_name: "m1".to_string(),
+            source: None, mir: None, ir: None, asm: None,
+            line_samples: BTreeMap::new(),
+            links: MultiLevelLinks::default(),
+        };
+        let f2 = MultiLevelFunction {
+            name: "baz::qux".to_string(),
+            mangled_name: "m2".to_string(),
+            source: None, mir: None, ir: None, asm: None,
+            line_samples: BTreeMap::new(),
+            links: MultiLevelLinks::default(),
+        };
+
+        let result = dedup_monomorphizations(vec![f1, f2]);
+        assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn dedup_keeps_hottest_variant() {
+        let f1 = MultiLevelFunction {
+            name: "Vec::push::h1111111111111111".to_string(),
+            mangled_name: "cold".to_string(),
+            source: None, mir: None,
+            ir: Some(IrLevel {
+                raw: "cold IR".to_string(),
+                instructions: vec![make_ir_insn(Some(1), None, "nop")],
+            }),
+            asm: None,
+            line_samples: BTreeMap::from([(10, ev(10))]),
+            links: MultiLevelLinks::default(),
+        };
+        let f2 = MultiLevelFunction {
+            name: "Vec::push::h2222222222222222".to_string(),
+            mangled_name: "hot".to_string(),
+            source: None, mir: None,
+            ir: Some(IrLevel {
+                raw: "hot IR".to_string(),
+                instructions: vec![make_ir_insn(Some(1), None, "call")],
+            }),
+            asm: None,
+            line_samples: BTreeMap::from([(10, ev(1000))]),
+            links: MultiLevelLinks::default(),
+        };
+
+        let result = dedup_monomorphizations(vec![f1, f2]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].ir.as_ref().unwrap().raw, "hot IR");
+    }
+
+    #[test]
+    fn dedup_llvm_suffix_variants() {
+        let f1 = MultiLevelFunction {
+            name: "foo::bar.llvm.1234".to_string(),
+            mangled_name: "m1".to_string(),
+            source: None, mir: None, ir: None, asm: None,
+            line_samples: BTreeMap::from([(1, ev(100))]),
+            links: MultiLevelLinks::default(),
+        };
+        let f2 = MultiLevelFunction {
+            name: "foo::bar.llvm.5678".to_string(),
+            mangled_name: "m2".to_string(),
+            source: None, mir: None, ir: None, asm: None,
+            line_samples: BTreeMap::from([(1, ev(200))]),
+            links: MultiLevelLinks::default(),
+        };
+
+        let result = dedup_monomorphizations(vec![f1, f2]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].line_samples[&1].cycles, 300);
+    }
+
+    // ── build_asm_level ──────────────────────────────────────────────────
+
+    #[test]
+    fn asm_level_runtime_preferred() {
+        let rt = super::super::disasm::FunctionAsm {
+            name: "test".to_string(),
+            start_addr: 0x1000,
+            end_addr: 0x1100,
+            source_file: None,
+            start_line: None,
+            total_samples: EventCounts::default(),
+            instructions: vec![super::super::disasm::AsmInstruction {
+                addr: 0x1000,
+                bytes: vec![0x55],
+                mnemonic: "push".to_string(),
+                operands: "rbp".to_string(),
+                source_file: None,
+                source_line: Some(10),
+                samples: ev(100),
+            }],
+        };
+
+        let result = build_asm_level(None, Some(&rt));
+        let level = result.unwrap();
+        assert_eq!(level.instructions[0].addr, Some(0x1000));
+        assert_eq!(level.instructions[0].samples.cycles, 100);
+    }
+
+    #[test]
+    fn asm_level_s_fallback() {
+        let s_func = AsmFunction {
+            mangled_name: "test".to_string(),
+            demangled_name: "test".to_string(),
+            raw_asm: String::new(),
+            instructions: vec![asm_parser::AsmSourceInsn {
+                text: "pushq %rbp".to_string(),
+                mnemonic: "pushq".to_string(),
+                operands: "%rbp".to_string(),
+                source_file: Some("main.rs".to_string()),
+                source_line: Some(10),
+                source_col: Some(5),
+                is_stmt: true,
+                prologue_end: false,
+                epilogue_begin: false,
+                discriminator: None,
+                kind: AsmLineKind::Instruction,
+                label: None,
+            }],
+        };
+
+        let result = build_asm_level(Some(&s_func), None);
+        let level = result.unwrap();
+        assert!(level.instructions[0].addr.is_none());
+        assert_eq!(level.instructions[0].source_col, Some(5));
+    }
+
+    #[test]
+    fn asm_level_runtime_enriched_with_s_columns() {
+        let s_func = AsmFunction {
+            mangled_name: "test".to_string(),
+            demangled_name: "test".to_string(),
+            raw_asm: String::new(),
+            instructions: vec![asm_parser::AsmSourceInsn {
+                text: "movq (%rdi), %rax".to_string(),
+                mnemonic: "movq".to_string(),
+                operands: "(%rdi), %rax".to_string(),
+                source_file: Some("main.rs".to_string()),
+                source_line: Some(10),
+                source_col: Some(5),
+                is_stmt: true,
+                prologue_end: false,
+                epilogue_begin: false,
+                discriminator: None,
+                kind: AsmLineKind::Instruction,
+                label: None,
+            }],
+        };
+
+        let rt = super::super::disasm::FunctionAsm {
+            name: "test".to_string(),
+            start_addr: 0x1000,
+            end_addr: 0x1100,
+            source_file: None,
+            start_line: None,
+            total_samples: EventCounts::default(),
+            instructions: vec![super::super::disasm::AsmInstruction {
+                addr: 0x1000,
+                bytes: vec![0x48, 0x8b, 0x07],
+                mnemonic: "movq".to_string(),
+                operands: "(%rdi), %rax".to_string(),
+                source_file: None,
+                source_line: Some(10),
+                samples: ev(500),
+            }],
+        };
+
+        let result = build_asm_level(Some(&s_func), Some(&rt));
+        let level = result.unwrap();
+        // Runtime data preserved
+        assert_eq!(level.instructions[0].addr, Some(0x1000));
+        assert_eq!(level.instructions[0].samples.cycles, 500);
+        // Column info enriched from .s
+        assert_eq!(level.instructions[0].source_col, Some(5));
+    }
+
+    #[test]
+    fn asm_level_none_both() {
+        assert!(build_asm_level(None, None).is_none());
+    }
+
+    // ── Bundle build integration ─────────────────────────────────────────
+
+    #[test]
+    fn bundle_metadata_counts() {
+        let ir_funcs = vec![IrFunction {
+            mangled_name: "_ZN4test3fooE".to_string(),
+            demangled_name: "test::foo".to_string(),
+            source_file: Some("test.rs".to_string()),
+            start_line: Some(1),
+            raw_ir: String::new(),
+            instructions: vec![
+                ir_parser::IrInstruction {
+                    ir_line_num: 1,
+                    text: "%1 = load i32, ptr %x".to_string(),
+                    opcode: "load".to_string(),
+                    source_file: Some("test.rs".to_string()),
+                    source_line: Some(10),
+                    source_col: Some(5),
+                    inline_stack: Vec::new(),
+                },
+                ir_parser::IrInstruction {
+                    ir_line_num: 2,
+                    text: "store i32 %1, ptr %y".to_string(),
+                    opcode: "store".to_string(),
+                    source_file: Some("test.rs".to_string()),
+                    source_line: Some(11),
+                    source_col: None,
+                    inline_stack: Vec::new(),
+                },
+            ],
+        }];
+
+        let bundle = MultiLevelBundle::build(&ir_funcs, &[], &[], &[], &[]);
+        assert_eq!(bundle.metadata.total_functions, 1);
+        assert_eq!(bundle.metadata.total_ir_insns, 2);
+        assert_eq!(bundle.metadata.total_asm_insns, 0);
+        assert!(bundle.metadata.has_ir);
+        assert!(!bundle.metadata.has_mir);
+        assert!(!bundle.metadata.has_asm);
+    }
+
+    #[test]
+    fn bundle_cross_refs_populated() {
+        let ir_funcs = vec![IrFunction {
+            mangled_name: "test_fn".to_string(),
+            demangled_name: "test_fn".to_string(),
+            source_file: Some("test.rs".to_string()),
+            start_line: Some(10),
+            raw_ir: String::new(),
+            instructions: vec![ir_parser::IrInstruction {
+                ir_line_num: 1,
+                text: "%1 = load i32, ptr %x".to_string(),
+                opcode: "load".to_string(),
+                source_file: Some("test.rs".to_string()),
+                source_line: Some(10),
+                source_col: None,
+                inline_stack: Vec::new(),
+            }],
+        }];
+
+        let rt_asm = vec![super::super::disasm::FunctionAsm {
+            name: "test_fn".to_string(),
+            start_addr: 0x1000,
+            end_addr: 0x1010,
+            source_file: None,
+            start_line: None,
+            total_samples: ev(100),
+            instructions: vec![super::super::disasm::AsmInstruction {
+                addr: 0x1000,
+                bytes: vec![0x48, 0x8b],
+                mnemonic: "mov".to_string(),
+                operands: "rax, [rbx]".to_string(),
+                source_file: None,
+                source_line: Some(10),
+                samples: ev(100),
+            }],
+        }];
+
+        let bundle = MultiLevelBundle::build(&ir_funcs, &[], &[], &rt_asm, &[]);
+        let func = &bundle.functions[0];
+
+        let ir = func.ir.as_ref().unwrap();
+        assert_eq!(ir.instructions[0].asm_indices, vec![0]);
+        assert_eq!(ir.instructions[0].attributed_samples.cycles, 100);
+
+        let asm = func.asm.as_ref().unwrap();
+        assert_eq!(asm.instructions[0].ir_indices, vec![0]);
+
+        assert_eq!(func.links.ir_to_asm[&0], vec![0]);
+        assert_eq!(func.links.asm_to_ir[&0], vec![0]);
+    }
+
+    #[test]
+    fn bundle_heat_map_computed() {
+        let ir_funcs = vec![IrFunction {
+            mangled_name: "fn1".to_string(),
+            demangled_name: "fn1".to_string(),
+            source_file: Some("test.rs".to_string()),
+            start_line: Some(1),
+            raw_ir: String::new(),
+            instructions: vec![
+                ir_parser::IrInstruction {
+                    ir_line_num: 1,
+                    text: "load".to_string(),
+                    opcode: "load".to_string(),
+                    source_file: Some("test.rs".to_string()),
+                    source_line: Some(10),
+                    source_col: None,
+                    inline_stack: Vec::new(),
+                },
+            ],
+        }];
+
+        let rt_asm = vec![super::super::disasm::FunctionAsm {
+            name: "fn1".to_string(),
+            start_addr: 0,
+            end_addr: 0,
+            source_file: Some("test.rs".to_string()),
+            start_line: Some(1),
+            total_samples: ev(1000),
+            instructions: vec![
+                super::super::disasm::AsmInstruction {
+                    addr: 0x100,
+                    bytes: Vec::new(),
+                    mnemonic: "mov".to_string(),
+                    operands: String::new(),
+                    source_file: None,
+                    source_line: Some(10),
+                    samples: ev(1000),
+                },
+                super::super::disasm::AsmInstruction {
+                    addr: 0x104,
+                    bytes: Vec::new(),
+                    mnemonic: "add".to_string(),
+                    operands: String::new(),
+                    source_file: None,
+                    source_line: Some(11),
+                    samples: ev(500),
+                },
+            ],
+        }];
+
+        let bundle = MultiLevelBundle::build(&ir_funcs, &[], &[], &rt_asm, &[]);
+        let func = &bundle.functions[0];
+
+        // line_samples should have both lines attributed
+        assert_eq!(func.line_samples[&10].cycles, 1000);
+        assert_eq!(func.line_samples[&11].cycles, 500);
+    }
 }
