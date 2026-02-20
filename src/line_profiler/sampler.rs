@@ -514,6 +514,7 @@ impl EventSamplers {
     }
 
     /// Which events are being sampled via the perf_event path.
+    #[allow(dead_code)]
     pub fn active_events(&self) -> Vec<EventKind> {
         self.groups.iter().map(|g| g.kind).collect()
     }

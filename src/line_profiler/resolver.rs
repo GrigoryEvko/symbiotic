@@ -20,6 +20,7 @@ use hashbrown::HashMap;
 pub struct ResolvedIp {
     pub file: Option<String>,
     pub line: Option<u32>,
+    #[allow(dead_code)]
     pub column: Option<u16>,
     /// Function name (demangled). For inlined code this is the innermost
     /// inlined function name, not the outer caller.

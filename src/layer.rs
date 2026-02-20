@@ -81,7 +81,7 @@ impl ProfilingLayer {
 
                 // Collect from all collectors
                 {
-                    let mut manager = bg_collector.write();
+                    let manager = bg_collector.write();
                     for (name, data) in manager.collect_all() {
                         snapshot.collectors.insert(name, data);
                     }

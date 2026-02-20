@@ -10,7 +10,7 @@
 //! Feature-gated behind `disasm` (implies `line-profiler` + `iced-x86`).
 
 use hashbrown::HashMap;
-use object::read::elf::{ElfFile64, FileHeader as _};
+use object::read::elf::ElfFile64;
 use object::{Object, ObjectSymbol, SymbolKind};
 use serde::{Deserialize, Serialize};
 
