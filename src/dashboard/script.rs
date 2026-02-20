@@ -1531,11 +1531,16 @@ pub const JS_TIMELINE: &str = r#"
 
 /// Multi-level code view — 4-pane Source|MIR|IR|ASM viewer.
 ///
-/// Reads `window.__symbiotData.assembly` (runtime disasm `FunctionAsm[]`)
-/// and renders interactive panes with:
-/// - Source code with heat bars (from aggregated per-instruction samples)
-/// - Assembly instructions with per-address PMU sample counts
-/// - Bidirectional click-to-highlight between source and ASM
+/// Consumes two data sources from `window.__symbiotData`:
+/// - `multi_level`: Full `MultiLevelBundle` with cross-level links (preferred)
+/// - `assembly`: Runtime disasm `FunctionAsm[]` (fallback when no build artifacts)
+///
+/// Features:
+/// - 4-pane synchronized view: Source, MIR, LLVM IR, x86 ASM
+/// - Per-instruction PMU sample heatmap across all levels
+/// - Bidirectional click-to-highlight using cross-level link maps
+/// - IR opcode syntax coloring and inline stack tooltips
+/// - MIR scope annotation display with source line references
 /// - Function dropdown sorted by cycle count
 /// - Pane toggle buttons
 pub const JS_ASSEMBLY: &str = r#"
@@ -1544,6 +1549,7 @@ pub const JS_ASSEMBLY: &str = r#"
   var data = window.__symbiotData;
   if (!data) return;
 
+  var ml = data.multi_level;
   var asm = data.assembly;
   var funcSel = document.getElementById('ml-func-select');
   var emptyEl = document.getElementById('ml-empty');
@@ -1551,7 +1557,18 @@ pub const JS_ASSEMBLY: &str = r#"
 
   if (!funcSel) return;
 
-  if (!asm || asm.length === 0) {
+  // Determine data source: prefer multi_level bundle, fall back to raw assembly
+  var funcs = null;
+  var useBundle = false;
+
+  if (ml && ml.functions && ml.functions.length > 0) {
+    funcs = ml.functions;
+    useBundle = true;
+  } else if (asm && asm.length > 0) {
+    funcs = asm;
+  }
+
+  if (!funcs || funcs.length === 0) {
     if (panes) panes.style.display = 'none';
     if (emptyEl) emptyEl.style.display = 'flex';
     funcSel.innerHTML = '<option value="">No data</option>';
@@ -1576,48 +1593,517 @@ pub const JS_ASSEMBLY: &str = r#"
     var a = 0.12 + heat * 0.38;
     return 'rgba(' + r + ',' + g + ',' + b + ',' + a.toFixed(2) + ')';
   }
+  function getCycles(s) { return s ? (s.cycles || 0) : 0; }
+  function sumCycles(obj) {
+    if (!obj) return 0;
+    var t = 0;
+    for (var k in obj) { t += getCycles(obj[k]); }
+    return t;
+  }
 
   // ── Populate function dropdown ───────────────────────────
   funcSel.innerHTML = '';
-  asm.forEach(function(fn, i) {
+  funcs.forEach(function(fn, i) {
     var opt = document.createElement('option');
     opt.value = i;
-    var cyc = fn.total_samples ? fn.total_samples.cycles || 0 : 0;
-    opt.textContent = fn.name + (cyc > 0 ? ' (' + fmtK(cyc) + ' cy)' : '');
+    var name = fn.name || '';
+    var cyc = 0;
+    if (useBundle) {
+      cyc = sumCycles(fn.line_samples);
+    } else {
+      cyc = getCycles(fn.total_samples);
+    }
+    opt.textContent = name + (cyc > 0 ? ' (' + fmtK(cyc) + ' cy)' : '');
     funcSel.appendChild(opt);
   });
 
   // ── State ────────────────────────────────────────────────
   var curFn = -1;
+  var curLinks = null;
 
   function loadFunction(idx) {
-    if (idx < 0 || idx >= asm.length) return;
+    if (idx < 0 || idx >= funcs.length) return;
     curFn = idx;
-    var fn = asm[idx];
-    renderSrc(fn);
-    renderAsm(fn);
-    renderIr(fn);
-    renderMir(fn);
+    var fn = funcs[idx];
+    curLinks = useBundle ? (fn.links || null) : null;
+
+    if (useBundle) {
+      renderSrcBundle(fn);
+      renderAsmBundle(fn);
+      renderIrBundle(fn);
+      renderMirBundle(fn);
+    } else {
+      renderSrcLegacy(fn);
+      renderAsmLegacy(fn);
+      renderIrPlaceholder();
+      renderMirPlaceholder();
+    }
   }
 
-  // ── Source pane ──────────────────────────────────────────
-  function renderSrc(fn) {
+  // ═══════════════════════════════════════════════════════════
+  // BUNDLE MODE: full multi-level rendering
+  // ═══════════════════════════════════════════════════════════
+
+  // ── Source pane (bundle) ────────────────────────────────
+  function renderSrcBundle(fn) {
     var body = document.getElementById('ml-body-src');
     if (!body) return;
 
-    // Aggregate PMU samples per source line from ASM instructions
+    var srcLvl = fn.source;
+    var lineSamples = fn.line_samples || {};
+
+    // Compute max cycles for heat
+    var maxCy = 0;
+    for (var k in lineSamples) {
+      var c = getCycles(lineSamples[k]);
+      if (c > maxCy) maxCy = c;
+    }
+
+    // Find source content from dashboard files or bundle
+    var src = null;
+    var srcFile = srcLvl ? srcLvl.file : '';
+    if (srcLvl && srcLvl.lines) {
+      // Source is in the bundle itself
+      src = srcLvl;
+    }
+    if (!src) {
+      // Fall back to dashboard files
+      var dashFiles = data.files || [];
+      var srcName = srcFile.split('/').pop();
+      for (var i = 0; i < dashFiles.length; i++) {
+        if (dashFiles[i].content && dashFiles[i].path &&
+            dashFiles[i].path.endsWith(srcName)) {
+          src = { _content: dashFiles[i].content };
+          break;
+        }
+      }
+    }
+
+    if (!src && Object.keys(lineSamples).length === 0) {
+      body.innerHTML = '<div style="padding:16px;color:var(--comment)">No source mapping available</div>';
+      return;
+    }
+
+    var html = '<table style="border-collapse:collapse;width:100%">';
+
+    if (src && src.lines) {
+      // Bundle source: lines are a BTreeMap<u32, String>
+      var lineKeys = Object.keys(src.lines).map(Number).sort(function(a,b){return a-b;});
+      lineKeys.forEach(function(ln) {
+        var txt = src.lines[ln] || '';
+        var cy = getCycles(lineSamples[ln]);
+        var heat = maxCy > 0 ? cy / maxCy : 0;
+        html += '<tr class="ml-src-line" data-line="' + ln + '" style="background:' + heatBg(heat) + '">';
+        html += '<td style="width:42px;text-align:right;padding:0 6px 0 2px;color:#5b595c;user-select:none;font-size:11px">' + ln + '</td>';
+        html += '<td style="width:52px;text-align:right;padding:0 6px;font-size:10px;color:' + (cy > 0 ? '#ff6188' : 'transparent') + '">' + (cy > 0 ? fmtK(cy) : '') + '</td>';
+        html += '<td style="padding:0 4px;white-space:pre">' + esc(txt) + '</td></tr>';
+      });
+    } else if (src && src._content) {
+      // Dashboard file content
+      var lines = src._content.split('\n');
+      var startLine = (srcLvl && srcLvl.start_line) || 1;
+      var endLine = (srcLvl && srcLvl.end_line) || lines.length;
+      var minL = Math.max(1, startLine - 3);
+      var maxL = Math.min(lines.length, endLine + 10);
+
+      for (var ln = minL; ln <= maxL; ln++) {
+        var txt = lines[ln - 1] || '';
+        var cy = getCycles(lineSamples[ln]);
+        var heat = maxCy > 0 ? cy / maxCy : 0;
+        html += '<tr class="ml-src-line" data-line="' + ln + '" style="background:' + heatBg(heat) + '">';
+        html += '<td style="width:42px;text-align:right;padding:0 6px 0 2px;color:#5b595c;user-select:none;font-size:11px">' + ln + '</td>';
+        html += '<td style="width:52px;text-align:right;padding:0 6px;font-size:10px;color:' + (cy > 0 ? '#ff6188' : 'transparent') + '">' + (cy > 0 ? fmtK(cy) : '') + '</td>';
+        html += '<td style="padding:0 4px;white-space:pre">' + esc(txt) + '</td></tr>';
+      }
+    } else {
+      // No source content, show line numbers with samples
+      var sampleKeys = Object.keys(lineSamples).map(Number).sort(function(a,b){return a-b;});
+      sampleKeys.forEach(function(ln) {
+        var cy = getCycles(lineSamples[ln]);
+        var heat = maxCy > 0 ? cy / maxCy : 0;
+        html += '<tr class="ml-src-line" data-line="' + ln + '" style="background:' + heatBg(heat) + '">';
+        html += '<td style="width:42px;text-align:right;padding:0 6px;color:#5b595c;font-size:11px">' + ln + '</td>';
+        html += '<td style="width:52px;text-align:right;padding:0 6px;font-size:10px;color:#ff6188">' + fmtK(cy) + '</td>';
+        html += '<td style="padding:0 4px;color:var(--comment)">line ' + ln + '</td></tr>';
+      });
+    }
+
+    html += '</table>';
+    body.innerHTML = html;
+
+    // Click handler for cross-pane highlighting
+    body.querySelectorAll('.ml-src-line').forEach(function(row) {
+      row.style.cursor = 'pointer';
+      row.addEventListener('click', function() {
+        var ln = parseInt(this.getAttribute('data-line'));
+        highlightFromSource(ln);
+      });
+    });
+  }
+
+  // ── ASM pane (bundle) ──────────────────────────────────
+  function renderAsmBundle(fn) {
+    var body = document.getElementById('ml-body-asm');
+    if (!body) return;
+
+    var asmLvl = fn.asm;
+    if (!asmLvl || !asmLvl.instructions || asmLvl.instructions.length === 0) {
+      body.innerHTML = '<div style="padding:16px;color:var(--comment)">No disassembly available</div>';
+      return;
+    }
+
+    var insns = asmLvl.instructions;
+    var maxCy = 0;
+    insns.forEach(function(insn) {
+      var c = getCycles(insn.samples);
+      if (c > maxCy) maxCy = c;
+    });
+
+    var html = '<table style="border-collapse:collapse;width:100%">';
+    insns.forEach(function(insn, idx) {
+      var cy = getCycles(insn.samples);
+      var heat = maxCy > 0 ? cy / maxCy : 0;
+      var srcLn = insn.source_line || 0;
+
+      html += '<tr class="ml-asm-insn" data-idx="' + idx + '" data-srcline="' + srcLn + '" style="background:' + heatBg(heat) + '">';
+
+      // Address
+      var addr = insn.addr;
+      var addrStr = addr ? addr.toString(16) : '';
+      if (addrStr.length > 4) addrStr = '\u2026' + addrStr.slice(-4);
+      html += '<td style="width:42px;text-align:right;padding:0 4px;color:#5b595c;font-size:10px">' + addrStr + '</td>';
+
+      // Samples
+      html += '<td style="width:44px;text-align:right;padding:0 4px;font-size:10px;color:' + (cy > 0 ? '#ff6188' : 'transparent') + '">' + (cy > 0 ? fmtK(cy) : '') + '</td>';
+
+      // Instruction
+      html += '<td style="padding:0 4px;white-space:pre">';
+      html += '<span style="color:#ff6188">' + esc(insn.mnemonic || '') + '</span>';
+      if (insn.operands) html += ' <span style="color:#fcfcfa">' + esc(insn.operands) + '</span>';
+      html += '</td></tr>';
+    });
+    html += '</table>';
+    body.innerHTML = html;
+
+    // Click handler
+    body.querySelectorAll('.ml-asm-insn').forEach(function(row) {
+      row.style.cursor = 'pointer';
+      row.addEventListener('click', function() {
+        var idx = parseInt(this.getAttribute('data-idx'));
+        highlightFromAsm(idx);
+      });
+    });
+  }
+
+  // ── IR pane (bundle) ───────────────────────────────────
+  function renderIrBundle(fn) {
+    var body = document.getElementById('ml-body-ir');
+    if (!body) return;
+
+    var irLvl = fn.ir;
+    if (!irLvl || !irLvl.instructions || irLvl.instructions.length === 0) {
+      body.innerHTML = '<div style="padding:16px;color:var(--comment)">No LLVM IR available.<br>Build with <code>RUSTFLAGS="--emit=llvm-ir"</code></div>';
+      return;
+    }
+
+    var insns = irLvl.instructions;
+    var maxCy = 0;
+    insns.forEach(function(insn) {
+      var c = getCycles(insn.attributed_samples);
+      if (c > maxCy) maxCy = c;
+    });
+
+    // LLVM IR opcode color classes
+    var termOps = ['ret','br','switch','invoke','resume','unreachable','indirectbr','callbr'];
+    var memOps = ['load','store','alloca','getelementptr','fence','cmpxchg','atomicrmw'];
+    var callOps = ['call','invoke'];
+
+    function opcodeColor(op) {
+      if (termOps.indexOf(op) >= 0) return '#ff6188';      // pink - terminators
+      if (callOps.indexOf(op) >= 0) return '#a9dc76';      // green - calls
+      if (memOps.indexOf(op) >= 0) return '#78dce8';       // cyan - memory
+      if (op === 'phi') return '#ffd866';                   // yellow - phi
+      return '#ab9df2';                                      // purple - arithmetic/other
+    }
+
+    var html = '<table style="border-collapse:collapse;width:100%">';
+    insns.forEach(function(insn, idx) {
+      var cy = getCycles(insn.attributed_samples);
+      var heat = maxCy > 0 ? cy / maxCy : 0;
+      var srcLn = insn.source_line || 0;
+
+      html += '<tr class="ml-ir-insn" data-idx="' + idx + '" data-srcline="' + srcLn + '" style="background:' + heatBg(heat) + '">';
+
+      // Source line ref
+      var lnStr = srcLn > 0 ? '' + srcLn : '';
+      html += '<td style="width:32px;text-align:right;padding:0 4px;color:#5b595c;font-size:10px">' + lnStr + '</td>';
+
+      // Samples
+      html += '<td style="width:44px;text-align:right;padding:0 4px;font-size:10px;color:' + (cy > 0 ? '#ff6188' : 'transparent') + '">' + (cy > 0 ? fmtK(cy) : '') + '</td>';
+
+      // IR text with opcode coloring
+      var text = insn.text || '';
+      var op = insn.opcode || '';
+      var colored = esc(text);
+      if (op) {
+        // Color the opcode within the instruction text
+        var opEsc = esc(op);
+        var opIdx = colored.indexOf(opEsc);
+        if (opIdx >= 0) {
+          colored = colored.substring(0, opIdx) +
+            '<span style="color:' + opcodeColor(op) + ';font-weight:bold">' + opEsc + '</span>' +
+            colored.substring(opIdx + opEsc.length);
+        }
+      }
+
+      // Inline stack indicator
+      var inlineTag = '';
+      if (insn.inline_stack && insn.inline_stack.length > 0) {
+        var depth = insn.inline_stack.length;
+        var tip = insn.inline_stack.map(function(f) {
+          return f.function + ' at ' + f.file + ':' + f.line;
+        }).join(' \\u2190 ');
+        inlineTag = ' <span style="color:#ffd866;font-size:9px" title="' + esc(tip) + '">[inline x' + depth + ']</span>';
+      }
+
+      html += '<td style="padding:0 4px;white-space:pre;overflow:hidden;text-overflow:ellipsis">' + colored + inlineTag + '</td></tr>';
+    });
+    html += '</table>';
+    body.innerHTML = html;
+
+    // Click handler
+    body.querySelectorAll('.ml-ir-insn').forEach(function(row) {
+      row.style.cursor = 'pointer';
+      row.addEventListener('click', function() {
+        var idx = parseInt(this.getAttribute('data-idx'));
+        highlightFromIr(idx);
+      });
+    });
+  }
+
+  // ── MIR pane (bundle) ──────────────────────────────────
+  function renderMirBundle(fn) {
+    var body = document.getElementById('ml-body-mir');
+    if (!body) return;
+
+    var mirLvl = fn.mir;
+    if (!mirLvl || !mirLvl.statements || mirLvl.statements.length === 0) {
+      body.innerHTML = '<div style="padding:16px;color:var(--comment)">No MIR available.<br>Build with nightly <code>-Z dump-mir=all</code></div>';
+      return;
+    }
+
+    var stmts = mirLvl.statements;
+
+    // MIR syntax coloring: terminators in pink, StorageLive/Dead in gray
+    var termKw = ['return','goto','switchInt','drop','call','assert','unreachable','resume','abort','unwind'];
+
+    function mirColor(text) {
+      for (var i = 0; i < termKw.length; i++) {
+        if (text.indexOf(termKw[i]) === 0 || text.indexOf(' = ' + termKw[i]) >= 0) {
+          return '#ff6188';  // pink for terminators
+        }
+      }
+      if (text.indexOf('StorageLive') >= 0 || text.indexOf('StorageDead') >= 0) return '#5b595c';
+      if (text.indexOf(' = ') >= 0) return '#ab9df2';  // purple for assignments
+      return '#fcfcfa';
+    }
+
+    var html = '<table style="border-collapse:collapse;width:100%">';
+    stmts.forEach(function(stmt, idx) {
+      var srcLn = stmt.source_line || 0;
+      var srcCol = stmt.source_col || 0;
+
+      html += '<tr class="ml-mir-stmt" data-idx="' + idx + '" data-srcline="' + srcLn + '">';
+
+      // Source line ref
+      var lnStr = srcLn > 0 ? '' + srcLn : '';
+      if (srcCol > 0 && srcLn > 0) lnStr += ':' + srcCol;
+      html += '<td style="width:42px;text-align:right;padding:0 4px;color:#5b595c;font-size:10px">' + lnStr + '</td>';
+
+      // MIR text with coloring
+      var text = stmt.text || '';
+      var col = mirColor(text);
+      html += '<td style="padding:0 4px;white-space:pre;color:' + col + '">' + esc(text) + '</td></tr>';
+    });
+    html += '</table>';
+    body.innerHTML = html;
+
+    // Click handler
+    body.querySelectorAll('.ml-mir-stmt').forEach(function(row) {
+      row.style.cursor = 'pointer';
+      row.addEventListener('click', function() {
+        var idx = parseInt(this.getAttribute('data-idx'));
+        highlightFromMir(idx);
+      });
+    });
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // CROSS-PANE HIGHLIGHTING (bundle mode)
+  // Uses the `links` structure from MultiLevelFunction
+  // ═══════════════════════════════════════════════════════════
+
+  function clearAllHighlights() {
+    ['ml-src-line','ml-asm-insn','ml-ir-insn','ml-mir-stmt'].forEach(function(cls) {
+      document.querySelectorAll('.' + cls).forEach(function(r) {
+        r.classList.remove('ml-highlight');
+      });
+    });
+  }
+
+  // Highlight a set of elements by class and data attribute, scroll to first match
+  function hlSet(bodyId, cls, attr, values) {
+    var body = document.getElementById(bodyId);
+    if (!body) return;
+    var first = null;
+    body.querySelectorAll('.' + cls).forEach(function(r) {
+      r.classList.remove('ml-highlight');
+      var val = parseInt(r.getAttribute(attr));
+      if (values.indexOf(val) >= 0) {
+        r.classList.add('ml-highlight');
+        if (!first) first = r;
+      }
+    });
+    if (first) first.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+
+  // Source line click: highlight linked MIR, IR, ASM via links
+  function highlightFromSource(ln) {
+    clearAllHighlights();
+
+    // Highlight the clicked source line
+    hlSet('ml-body-src', 'ml-src-line', 'data-line', [ln]);
+
+    if (!curLinks) {
+      // Fallback: just highlight ASM by source_line
+      hlSet('ml-body-asm', 'ml-asm-insn', 'data-srcline', [ln]);
+      return;
+    }
+
+    // MIR: source_to_mir
+    var mirIdxs = (curLinks.source_to_mir && curLinks.source_to_mir[ln]) || [];
+    hlSet('ml-body-mir', 'ml-mir-stmt', 'data-idx', mirIdxs);
+
+    // IR: source_to_ir
+    var irIdxs = (curLinks.source_to_ir && curLinks.source_to_ir[ln]) || [];
+    hlSet('ml-body-ir', 'ml-ir-insn', 'data-idx', irIdxs);
+
+    // ASM: source_to_asm
+    var asmIdxs = (curLinks.source_to_asm && curLinks.source_to_asm[ln]) || [];
+    hlSet('ml-body-asm', 'ml-asm-insn', 'data-idx', asmIdxs);
+  }
+
+  // ASM instruction click: highlight linked source, IR via links
+  function highlightFromAsm(asmIdx) {
+    clearAllHighlights();
+
+    // Highlight clicked ASM instruction
+    hlSet('ml-body-asm', 'ml-asm-insn', 'data-idx', [asmIdx]);
+
+    // Get source line from the ASM instruction
+    var asmRow = document.querySelector('.ml-asm-insn[data-idx="' + asmIdx + '"]');
+    var srcLn = asmRow ? parseInt(asmRow.getAttribute('data-srcline')) : 0;
+    if (srcLn > 0) {
+      hlSet('ml-body-src', 'ml-src-line', 'data-line', [srcLn]);
+    }
+
+    if (!curLinks) return;
+
+    // IR: asm_to_ir
+    var irIdxs = (curLinks.asm_to_ir && curLinks.asm_to_ir[asmIdx]) || [];
+    hlSet('ml-body-ir', 'ml-ir-insn', 'data-idx', irIdxs);
+
+    // MIR: find MIR stmts that map to the same source line
+    if (srcLn > 0) {
+      var mirIdxs = (curLinks.source_to_mir && curLinks.source_to_mir[srcLn]) || [];
+      hlSet('ml-body-mir', 'ml-mir-stmt', 'data-idx', mirIdxs);
+    }
+  }
+
+  // IR instruction click: highlight linked source, ASM, MIR
+  function highlightFromIr(irIdx) {
+    clearAllHighlights();
+
+    // Highlight clicked IR instruction
+    hlSet('ml-body-ir', 'ml-ir-insn', 'data-idx', [irIdx]);
+
+    // Get source line from the IR instruction
+    var irRow = document.querySelector('.ml-ir-insn[data-idx="' + irIdx + '"]');
+    var srcLn = irRow ? parseInt(irRow.getAttribute('data-srcline')) : 0;
+    if (srcLn > 0) {
+      hlSet('ml-body-src', 'ml-src-line', 'data-line', [srcLn]);
+    }
+
+    if (!curLinks) return;
+
+    // ASM: ir_to_asm
+    var asmIdxs = (curLinks.ir_to_asm && curLinks.ir_to_asm[irIdx]) || [];
+    hlSet('ml-body-asm', 'ml-asm-insn', 'data-idx', asmIdxs);
+
+    // MIR: find via source line
+    if (srcLn > 0) {
+      var mirIdxs = (curLinks.source_to_mir && curLinks.source_to_mir[srcLn]) || [];
+      hlSet('ml-body-mir', 'ml-mir-stmt', 'data-idx', mirIdxs);
+    }
+  }
+
+  // MIR statement click: highlight linked source, IR, ASM
+  function highlightFromMir(mirIdx) {
+    clearAllHighlights();
+
+    // Highlight clicked MIR statement
+    hlSet('ml-body-mir', 'ml-mir-stmt', 'data-idx', [mirIdx]);
+
+    // Get source line from the MIR statement
+    var mirRow = document.querySelector('.ml-mir-stmt[data-idx="' + mirIdx + '"]');
+    var srcLn = mirRow ? parseInt(mirRow.getAttribute('data-srcline')) : 0;
+    if (srcLn > 0) {
+      hlSet('ml-body-src', 'ml-src-line', 'data-line', [srcLn]);
+    }
+
+    if (!curLinks) return;
+
+    // IR: mir_to_ir
+    var irIdxs = (curLinks.mir_to_ir && curLinks.mir_to_ir[mirIdx]) || [];
+    hlSet('ml-body-ir', 'ml-ir-insn', 'data-idx', irIdxs);
+
+    // ASM: follow IR -> ASM links
+    var asmIdxs = [];
+    irIdxs.forEach(function(iIdx) {
+      var linked = (curLinks.ir_to_asm && curLinks.ir_to_asm[iIdx]) || [];
+      linked.forEach(function(a) {
+        if (asmIdxs.indexOf(a) < 0) asmIdxs.push(a);
+      });
+    });
+    // Also add ASM via source line
+    if (srcLn > 0) {
+      var srcAsm = (curLinks.source_to_asm && curLinks.source_to_asm[srcLn]) || [];
+      srcAsm.forEach(function(a) {
+        if (asmIdxs.indexOf(a) < 0) asmIdxs.push(a);
+      });
+    }
+    hlSet('ml-body-asm', 'ml-asm-insn', 'data-idx', asmIdxs);
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // LEGACY MODE: FunctionAsm-only rendering (no bundle)
+  // ═══════════════════════════════════════════════════════════
+
+  function renderSrcLegacy(fn) {
+    var body = document.getElementById('ml-body-src');
+    if (!body) return;
+
     var lineMap = {};
     var maxCy = 0;
     (fn.instructions || []).forEach(function(insn) {
       var ln = insn.source_line;
       if (!ln) return;
-      var cy = insn.samples ? insn.samples.cycles || 0 : 0;
+      var cy = getCycles(insn.samples);
       if (!lineMap[ln]) lineMap[ln] = 0;
       lineMap[ln] += cy;
       if (lineMap[ln] > maxCy) maxCy = lineMap[ln];
     });
 
-    // Find matching source content from dashboard files
     var src = null;
     var srcFile = fn.source_file || '';
     var dashFiles = data.files || [];
@@ -1671,19 +2157,18 @@ pub const JS_ASSEMBLY: &str = r#"
     html += '</table>';
     body.innerHTML = html;
 
-    // Click → highlight linked ASM
     body.querySelectorAll('.ml-src-line').forEach(function(row) {
       row.style.cursor = 'pointer';
       row.addEventListener('click', function() {
         var ln = parseInt(this.getAttribute('data-line'));
-        hlSrc(ln);
-        hlAsmForLine(ln);
+        clearAllHighlights();
+        hlSet('ml-body-src', 'ml-src-line', 'data-line', [ln]);
+        hlSet('ml-body-asm', 'ml-asm-insn', 'data-srcline', [ln]);
       });
     });
   }
 
-  // ── ASM pane ─────────────────────────────────────────────
-  function renderAsm(fn) {
+  function renderAsmLegacy(fn) {
     var body = document.getElementById('ml-body-asm');
     if (!body) return;
 
@@ -1695,29 +2180,23 @@ pub const JS_ASSEMBLY: &str = r#"
 
     var maxCy = 0;
     insns.forEach(function(insn) {
-      var c = insn.samples ? insn.samples.cycles || 0 : 0;
+      var c = getCycles(insn.samples);
       if (c > maxCy) maxCy = c;
     });
 
     var html = '<table style="border-collapse:collapse;width:100%">';
     insns.forEach(function(insn, idx) {
-      var cy = insn.samples ? insn.samples.cycles || 0 : 0;
+      var cy = getCycles(insn.samples);
       var heat = maxCy > 0 ? cy / maxCy : 0;
       var srcLn = insn.source_line || 0;
 
       html += '<tr class="ml-asm-insn" data-idx="' + idx + '" data-srcline="' + srcLn + '" style="background:' + heatBg(heat) + '">';
 
-      // Address
       var addr = insn.addr;
       var addrStr = addr ? addr.toString(16) : '';
-      // Truncate to last 4 hex digits for compactness
       if (addrStr.length > 4) addrStr = '\u2026' + addrStr.slice(-4);
       html += '<td style="width:42px;text-align:right;padding:0 4px;color:#5b595c;font-size:10px">' + addrStr + '</td>';
-
-      // Samples
       html += '<td style="width:44px;text-align:right;padding:0 4px;font-size:10px;color:' + (cy > 0 ? '#ff6188' : 'transparent') + '">' + (cy > 0 ? fmtK(cy) : '') + '</td>';
-
-      // Instruction
       html += '<td style="padding:0 4px;white-space:pre">';
       html += '<span style="color:#ff6188">' + esc(insn.mnemonic || '') + '</span>';
       if (insn.operands) html += ' <span style="color:#fcfcfa">' + esc(insn.operands) + '</span>';
@@ -1726,63 +2205,39 @@ pub const JS_ASSEMBLY: &str = r#"
     html += '</table>';
     body.innerHTML = html;
 
-    // Click → highlight source line
     body.querySelectorAll('.ml-asm-insn').forEach(function(row) {
       row.style.cursor = 'pointer';
       row.addEventListener('click', function() {
         var srcLn = parseInt(this.getAttribute('data-srcline'));
         if (srcLn > 0) {
-          hlSrc(srcLn);
-          hlAsmForLine(srcLn);
+          clearAllHighlights();
+          hlSet('ml-body-src', 'ml-src-line', 'data-line', [srcLn]);
+          hlSet('ml-body-asm', 'ml-asm-insn', 'data-srcline', [srcLn]);
         }
       });
     });
   }
 
-  // ── IR + MIR panes (placeholder until multi-level bundle) ──
-  function renderIr(fn) {
+  function renderIrPlaceholder() {
     var body = document.getElementById('ml-body-ir');
     if (!body) return;
     body.innerHTML = '<div style="padding:16px;color:var(--comment)">Build with <code>RUSTFLAGS="--emit=llvm-ir"</code><br>for LLVM IR view with !dbg mappings</div>';
   }
-  function renderMir(fn) {
+
+  function renderMirPlaceholder() {
     var body = document.getElementById('ml-body-mir');
     if (!body) return;
     body.innerHTML = '<div style="padding:16px;color:var(--comment)">Build with nightly <code>-Z dump-mir=all</code><br>for MIR view with scope annotations</div>';
   }
 
-  // ── Cross-pane highlighting ──────────────────────────────
-  function hlSrc(ln) {
-    var body = document.getElementById('ml-body-src');
-    if (!body) return;
-    body.querySelectorAll('.ml-src-line').forEach(function(r) { r.classList.remove('ml-highlight'); });
-    var target = body.querySelector('.ml-src-line[data-line="' + ln + '"]');
-    if (target) {
-      target.classList.add('ml-highlight');
-      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    }
-  }
+  // ═══════════════════════════════════════════════════════════
+  // SHARED: Function selector + pane toggles + init
+  // ═══════════════════════════════════════════════════════════
 
-  function hlAsmForLine(ln) {
-    var body = document.getElementById('ml-body-asm');
-    if (!body) return;
-    var first = null;
-    body.querySelectorAll('.ml-asm-insn').forEach(function(r) {
-      r.classList.remove('ml-highlight');
-      if (parseInt(r.getAttribute('data-srcline')) === ln) {
-        r.classList.add('ml-highlight');
-        if (!first) first = r;
-      }
-    });
-    if (first) first.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  }
-
-  // ── Function selector ────────────────────────────────────
   funcSel.addEventListener('change', function() {
     loadFunction(parseInt(this.value));
   });
 
-  // ── Pane toggles ─────────────────────────────────────────
   document.querySelectorAll('.ml-toggle').forEach(function(btn) {
     btn.addEventListener('click', function() {
       var pane = this.getAttribute('data-pane');
@@ -1797,7 +2252,7 @@ pub const JS_ASSEMBLY: &str = r#"
     });
   });
 
-  // ── Tab visibility → first render ────────────────────────
+  // Tab visibility -> first render (deferred until Assembly tab is active)
   var loaded = false;
   function tryLoad() {
     if (loaded) return;

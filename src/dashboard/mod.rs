@@ -113,6 +113,9 @@ pub struct DashboardData {
     /// Disassembled hot functions (multi-level code view).
     #[cfg(feature = "disasm")]
     pub assembly: Vec<crate::line_profiler::disasm::FunctionAsm>,
+    /// Multi-level bundle with cross-level links (Source ↔ MIR ↔ IR ↔ ASM).
+    #[cfg(feature = "disasm")]
+    pub multi_level: Option<crate::line_profiler::multi_level::MultiLevelBundle>,
 }
 
 /// Embedded data JSON structure (source files + sample config + timeline + assembly).
@@ -124,6 +127,8 @@ struct EmbeddedData<'a> {
     timeline: Option<&'a crate::timeline::Timeline>,
     #[serde(skip_serializing_if = "Option::is_none")]
     assembly: Option<&'a [crate::line_profiler::disasm::FunctionAsm]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multi_level: Option<&'a crate::line_profiler::multi_level::MultiLevelBundle>,
 }
 
 impl DashboardData {
@@ -222,6 +227,8 @@ impl DashboardData {
             timeline: None, // Caller sets this if timeline was captured
             #[cfg(feature = "disasm")]
             assembly: Vec::new(), // Caller sets this after disassembly
+            #[cfg(feature = "disasm")]
+            multi_level: None, // Caller sets this after bundle build
         }
     }
 
@@ -259,6 +266,8 @@ impl DashboardData {
             timeline: None,
             #[cfg(feature = "disasm")]
             assembly: Vec::new(),
+            #[cfg(feature = "disasm")]
+            multi_level: None,
         }
     }
 }
@@ -282,6 +291,10 @@ pub fn render_html(data: &DashboardData) -> String {
         assembly: if data.assembly.is_empty() { None } else { Some(&data.assembly) },
         #[cfg(not(feature = "disasm"))]
         assembly: None,
+        #[cfg(feature = "disasm")]
+        multi_level: data.multi_level.as_ref(),
+        #[cfg(not(feature = "disasm"))]
+        multi_level: None,
     };
     let data_json = serde_json::to_string(&embedded).unwrap_or_else(|_| "{}".to_string());
 

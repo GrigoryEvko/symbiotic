@@ -501,6 +501,28 @@ impl BenchProfiler {
                                 hot_fns.len(),
                                 hot_fns.iter().map(|f| f.instructions.len()).sum::<usize>(),
                             );
+
+                            // Try to build multi-level bundle (IR + MIR + ASM cross-linked)
+                            match crate::line_profiler::multi_level::load_or_build(&hot_fns) {
+                                Some(bundle) => {
+                                    eprintln!(
+                                        "[multi-level] {} functions (IR:{}, ASM:{}, MIR:{})",
+                                        bundle.metadata.total_functions,
+                                        bundle.metadata.total_ir_insns,
+                                        bundle.metadata.total_asm_insns,
+                                        if bundle.metadata.has_mir { "yes" } else { "no" },
+                                    );
+                                    dashboard_data.multi_level = Some(bundle);
+                                }
+                                None => {
+                                    eprintln!(
+                                        "[multi-level] No build artifacts found; \
+                                         build with RUSTFLAGS=\"--emit=llvm-ir --emit=asm\" \
+                                         for full multi-level view"
+                                    );
+                                }
+                            }
+
                             dashboard_data.assembly = hot_fns;
                         }
                     }
