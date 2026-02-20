@@ -72,7 +72,7 @@ fn format_ns(ns: u64) -> String {
     } else if ns >= 1_000_000 {
         format!("{:.1}ms", ns as f64 / 1e6)
     } else if ns >= 1_000 {
-        format!("{:.0}us", ns as f64 / 1e3)
+        format!("{:.0}\u{00B5}s", ns as f64 / 1e3)
     } else {
         format!("{}ns", ns)
     }
@@ -248,6 +248,13 @@ fn tab_overview(snap: &BenchSnapshot) -> String {
             if let Some(b) = ps.total_branches {
                 h.push_str(&metric_card("Branches", &format_number(b), ""));
             }
+            if let Some(bm) = ps.total_branch_misses {
+                h.push_str(&metric_card("Branch Misses", &format_number(bm), ""));
+            }
+            if let Some(bmr) = ps.branch_miss_rate {
+                let cls = if bmr > 0.05 { "bad" } else if bmr > 0.02 { "warn" } else { "good" };
+                h.push_str(&metric_card("Branch Miss Rate", &format!("{:.3}%", bmr * 100.0), cls));
+            }
             h.push_str("</div>");
         }
     }
@@ -321,7 +328,7 @@ fn tab_cpu(
         h.push_str(&section("Hot Functions (attributed)"));
         h.push_str("<table class=\"data-tbl\"><thead><tr>");
         h.push_str("<th>Function</th><th class=\"r\">CPU%</th><th class=\"r\">Cycles</th>");
-        h.push_str("<th class=\"r\">IPC</th><th class=\"r\">L1D Miss</th><th class=\"r\">L3 Miss</th><th class=\"r\">Pressure</th>");
+        h.push_str("<th class=\"r\">IPC</th><th class=\"r\">BrMiss%</th><th class=\"r\">L1D Miss</th><th class=\"r\">L3 Miss</th><th class=\"r\">Pressure</th>");
         h.push_str("</tr></thead><tbody>");
         for f in attributed_fns {
             let name = truncate_safe(&f.name, 40);
@@ -330,10 +337,12 @@ fn tab_cpu(
                 crate::correlation::attribution::CachePressure::Moderate => "<span class=\"mc-value warn\">!!</span>",
                 crate::correlation::attribution::CachePressure::High => "<span class=\"mc-value bad\">XXX</span>",
             };
+            let bmr_cls = if f.est_branch_miss_rate > 0.05 { "bad" } else if f.est_branch_miss_rate > 0.02 { "warn" } else { "" };
             h.push_str(&format!(
-                "<tr><td class=\"mono\">{}</td><td class=\"r\">{:.1}%</td><td class=\"r\">{}</td><td class=\"r\">{:.2}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
+                "<tr><td class=\"mono\">{}</td><td class=\"r\">{:.1}%</td><td class=\"r\">{}</td><td class=\"r\">{:.2}</td><td class=\"r mc-value {}\">{:.2}%</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
                 escape_html(&name), f.cpu_percent, format_number(f.est_cycles),
-                f.est_ipc, format_number(f.est_l1d_misses), format_number(f.est_l3_misses), press
+                f.est_ipc, bmr_cls, f.est_branch_miss_rate * 100.0,
+                format_number(f.est_l1d_misses), format_number(f.est_l3_misses), press
             ));
         }
         h.push_str("</tbody></table>");
@@ -343,17 +352,18 @@ fn tab_cpu(
     #[cfg(feature = "line-profiler")]
     if !hot_lines.is_empty() {
         let top_n = 10;
-        // Determine which extra event columns have data
-        let has_dtlb = hot_lines.iter().any(|hl| hl.metrics.dtlb_misses > 0);
-        let has_ibs = hot_lines.iter().any(|hl| hl.metrics.ibs_op + hl.metrics.ibs_fetch > 0);
-        let has_pgf = hot_lines.iter().any(|hl| hl.metrics.page_fault_maj > 0);
-        let has_mig = hot_lines.iter().any(|hl| hl.metrics.cpu_migration > 0);
-        let has_aln = hot_lines.iter().any(|hl| hl.metrics.alignment_fault > 0);
+        let displayed = &hot_lines[..hot_lines.len().min(top_n)];
+        // Determine which extra event columns have data (only for displayed rows)
+        let has_dtlb = displayed.iter().any(|hl| hl.metrics.dtlb_misses > 0);
+        let has_ibs = displayed.iter().any(|hl| hl.metrics.ibs_op + hl.metrics.ibs_fetch > 0);
+        let has_pgf = displayed.iter().any(|hl| hl.metrics.page_fault_maj > 0);
+        let has_mig = displayed.iter().any(|hl| hl.metrics.cpu_migration > 0);
+        let has_aln = displayed.iter().any(|hl| hl.metrics.alignment_fault > 0);
 
         h.push_str(&section("Hot Lines (line profiler)"));
         h.push_str("<table class=\"data-tbl\"><thead><tr>");
         h.push_str("<th>File:Line</th><th>Function</th><th class=\"r\">Cycles%</th>");
-        h.push_str("<th class=\"r\">Cycles</th><th class=\"r\">L1D</th><th class=\"r\">LLC</th><th class=\"r\">Br</th>");
+        h.push_str("<th class=\"r\">Cycles</th><th class=\"r\">L1D</th><th class=\"r\">LLC</th><th class=\"r\">BrMiss</th>");
         if has_dtlb { h.push_str("<th class=\"r\">DTLB</th>"); }
         if has_ibs  { h.push_str("<th class=\"r\">IBS</th>"); }
         if has_pgf  { h.push_str("<th class=\"r\">PgF</th>"); }
@@ -666,7 +676,7 @@ fn tab_senses(snap: &BenchSnapshot) -> String {
         for fd in files.open_fds.iter().take(30) {
             h.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td class=\"mono\">{}</td></tr>",
-                fd.fd, fd.fd_type, escape_html(&fd.path)
+                fd.fd, escape_html(&fd.fd_type.to_string()), escape_html(&fd.path)
             ));
         }
         if files.open_fds.len() > 30 {
@@ -792,21 +802,56 @@ fn render_region_node(h: &mut String, node: &crate::regions::RegionNode, total_c
     ));
     h.push_str("</div>");
 
-    // Details
+    // Details — each metric is a separate <span> for correct flex wrapping
     h.push_str("<div class=\"region-detail\">");
-    h.push_str(&format!("Wall: {:.1}ms", node.counters.wall_time_ns as f64 / 1e6));
-    h.push_str(&format!(" &bull; Instr: {}", format_number(node.counters.instructions)));
-    if node.counters.l1d_misses > 0 {
-        h.push_str(&format!(" &bull; L1D miss: {}", format_number(node.counters.l1d_misses)));
-    }
-    if node.counters.llc_misses > 0 {
-        h.push_str(&format!(" &bull; LLC miss: {}", format_number(node.counters.llc_misses)));
+    h.push_str(&format!("<span>Wall: {}</span>", format_ns(node.counters.wall_time_ns)));
+    h.push_str(&format!("<span>Instr: {}</span>", format_number(node.counters.instructions)));
+    if node.counters.branches > 0 {
+        h.push_str(&format!("<span>Br: {}</span>", format_number(node.counters.branches)));
     }
     if node.counters.branch_misses > 0 {
-        h.push_str(&format!(" &bull; Br miss: {}", format_number(node.counters.branch_misses)));
+        let miss_rate = node.counters.branch_miss_rate();
+        h.push_str(&format!("<span>BrMiss: {} ({:.2}%)</span>", format_number(node.counters.branch_misses), miss_rate * 100.0));
+    }
+    if node.counters.l1d_misses > 0 {
+        h.push_str(&format!("<span>L1D miss: {}</span>", format_number(node.counters.l1d_misses)));
+    }
+    if node.counters.llc_misses > 0 {
+        h.push_str(&format!("<span>LLC miss: {}</span>", format_number(node.counters.llc_misses)));
     }
     if node.counters.alloc_count > 0 {
-        h.push_str(&format!(" &bull; Allocs: {} ({})", format_number(node.counters.alloc_count), format_bytes(node.counters.alloc_bytes)));
+        h.push_str(&format!("<span>Allocs: {} ({})</span>", format_number(node.counters.alloc_count), format_bytes(node.counters.alloc_bytes)));
+    }
+    if node.counters.dealloc_count > 0 && node.counters.dealloc_count != node.counters.alloc_count {
+        h.push_str(&format!("<span>Deallocs: {}</span>", format_number(node.counters.dealloc_count)));
+    }
+    // Kernel-side SenseDelta (page faults, context switches, futex, IO)
+    let sd = &node.counters.senses;
+    if !sd.is_empty() {
+        if sd.page_faults_major > 0 {
+            h.push_str(&format!("<span>MajPF: {}</span>", format_number(sd.page_faults_major)));
+        }
+        if sd.page_faults_minor > 0 {
+            h.push_str(&format!("<span>MinPF: {}</span>", format_number(sd.page_faults_minor)));
+        }
+        if sd.ctx_voluntary > 0 {
+            h.push_str(&format!("<span>VolCS: {}</span>", format_number(sd.ctx_voluntary)));
+        }
+        if sd.ctx_involuntary > 0 {
+            h.push_str(&format!("<span>InvCS: {}</span>", format_number(sd.ctx_involuntary)));
+        }
+        if sd.futex_wait_ns > 0 {
+            h.push_str(&format!("<span>Futex: {}</span>", format_ns(sd.futex_wait_ns)));
+        }
+        if sd.io_read_bytes > 0 {
+            h.push_str(&format!("<span>IOrd: {}</span>", format_bytes(sd.io_read_bytes)));
+        }
+        if sd.io_write_bytes > 0 {
+            h.push_str(&format!("<span>IOwr: {}</span>", format_bytes(sd.io_write_bytes)));
+        }
+        if sd.disk_io_latency_ns > 0 {
+            h.push_str(&format!("<span>Disk IO: {}</span>", format_ns(sd.disk_io_latency_ns)));
+        }
     }
     h.push_str("</div>");
 
