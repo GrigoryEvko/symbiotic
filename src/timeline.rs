@@ -57,7 +57,7 @@ pub struct PmuSampleEvent {
     pub ts_ns: u64,
     pub ip: u64,
     pub tid: u32,
-    /// 0=cycles, 1=L1D-miss, 2=LLC-miss, 3=branch-miss, 4=DTLB-miss
+    /// 0=cycles, 1=L1D-miss, 2=LLC-miss, 3=branch-miss, 4=DTLB-miss, 5=IBS-Op, 6=IBS-Fetch
     pub event_type: u8,
 }
 

@@ -190,6 +190,8 @@ impl LineProfiler {
                         EventKind::LlcMiss => entry.llc_misses += count,
                         EventKind::BranchMiss => entry.branch_misses += count,
                         EventKind::DtlbMiss => entry.dtlb_misses += count,
+                        EventKind::IbsOp => entry.ibs_op += count,
+                        EventKind::IbsFetch => entry.ibs_fetch += count,
                     }
                 }
             }
@@ -203,6 +205,8 @@ impl LineProfiler {
             llc_miss: 1,
             branch_miss: 1,
             dtlb_miss: 1,
+            ibs_op: 100_000,    // IBS-Op sample period (dispatched micro-ops)
+            ibs_fetch: 100_000, // IBS-Fetch sample period (instruction fetches)
         };
 
         let trace = symbiot::build_trace(

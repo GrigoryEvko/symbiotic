@@ -50,16 +50,22 @@ pub enum EventKind {
     LlcMiss,
     BranchMiss,
     DtlbMiss,
+    /// AMD IBS-Op: precise micro-op sample (zero skid, exact instruction).
+    IbsOp,
+    /// AMD IBS-Fetch: instruction fetch sample (I-cache, I-TLB).
+    IbsFetch,
 }
 
 impl EventKind {
-    /// All 5 event types (used for IP histogram merging).
-    pub const ALL: [EventKind; 5] = [
+    /// All 7 event types (used for IP histogram merging).
+    pub const ALL: [EventKind; 7] = [
         EventKind::Cycles,
         EventKind::L1dMiss,
         EventKind::LlcMiss,
         EventKind::BranchMiss,
         EventKind::DtlbMiss,
+        EventKind::IbsOp,
+        EventKind::IbsFetch,
     ];
 
     /// Events handled by the perf_event ring buffer path.
@@ -75,6 +81,8 @@ impl EventKind {
             EventKind::LlcMiss => "LLC-miss",
             EventKind::BranchMiss => "branch-miss",
             EventKind::DtlbMiss => "DTLB-miss",
+            EventKind::IbsOp => "IBS-Op",
+            EventKind::IbsFetch => "IBS-Fetch",
         }
     }
 
@@ -86,6 +94,8 @@ impl EventKind {
             2 => Some(EventKind::LlcMiss),
             3 => Some(EventKind::BranchMiss),
             4 => Some(EventKind::DtlbMiss),
+            5 => Some(EventKind::IbsOp),
+            6 => Some(EventKind::IbsFetch),
             _ => None,
         }
     }
@@ -98,6 +108,8 @@ impl EventKind {
             EventKind::LlcMiss => 2,
             EventKind::BranchMiss => 3,
             EventKind::DtlbMiss => 4,
+            EventKind::IbsOp => 5,
+            EventKind::IbsFetch => 6,
         }
     }
 }
@@ -189,8 +201,10 @@ impl SamplerConfig {
         match kind {
             EventKind::Cycles => self.cycles_period,
             EventKind::L1dMiss => self.l1d_period,
-            // BPF path events — not handled by this config
+            // BPF path events (period=1, every single event)
             EventKind::LlcMiss | EventKind::BranchMiss | EventKind::DtlbMiss => 1,
+            // AMD IBS (BPF path, period=100K dispatched ops/fetches)
+            EventKind::IbsOp | EventKind::IbsFetch => 100_000,
         }
     }
 }

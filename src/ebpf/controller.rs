@@ -234,6 +234,48 @@ impl LoadedPrograms {
             }
         }
 
+        // ── AMD IBS: precise instruction-based sampling ────────────────
+        // IBS provides zero-skid IPs (exact instruction, not statistical).
+        // Detected at runtime from sysfs — graceful no-op on Intel/ARM.
+        #[cfg(target_arch = "x86_64")]
+        {
+            // IBS-Op: samples completed micro-ops (config=0 = dispatched ops mode)
+            // Period=100_000: sample every 100K dispatched ops (~10-50K samples/sec)
+            if let Some(ibs_op_type) = detect_ibs_op_type() {
+                let ibs_op_cfg = [PerfEventConfig::Pmu { pmu_type: ibs_op_type, config: 0 }];
+                match attach_perf_event_with_period(&mut bpf, "pmu_ibs_op", &ibs_op_cfg, &online_cpus, 100_000) {
+                    Ok(n) => {
+                        total_attached += n;
+                        eprintln!(
+                            "[symbiot] pmu_sample: IBS-Op attached to {} CPUs (type={}, period=100000, precise IP)",
+                            n, ibs_op_type
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[symbiot] pmu_sample: IBS-Op attach failed: {e}");
+                    }
+                }
+            }
+
+            // IBS-Fetch: samples instruction fetches (I-cache, I-TLB analysis)
+            // Period=100_000: same rate as IBS-Op
+            if let Some(ibs_fetch_type) = detect_ibs_fetch_type() {
+                let ibs_fetch_cfg = [PerfEventConfig::Pmu { pmu_type: ibs_fetch_type, config: 0 }];
+                match attach_perf_event_with_period(&mut bpf, "pmu_ibs_fetch", &ibs_fetch_cfg, &online_cpus, 100_000) {
+                    Ok(n) => {
+                        total_attached += n;
+                        eprintln!(
+                            "[symbiot] pmu_sample: IBS-Fetch attached to {} CPUs (type={}, period=100000, precise IP)",
+                            n, ibs_fetch_type
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[symbiot] pmu_sample: IBS-Fetch attach failed: {e}");
+                    }
+                }
+            }
+        }
+
         if total_attached == 0 {
             eprintln!("[symbiot] pmu_sample: no events attached — PMU BPF path disabled");
             return None;
@@ -275,6 +317,28 @@ impl LoadedPrograms {
 use aya::programs::perf_event::{
     PerfEventConfig, HardwareEvent, HwCacheEvent, HwCacheOp, HwCacheResult,
 };
+
+// ─── AMD IBS (Instruction-Based Sampling) detection ─────────────────────
+//
+// IBS is an AMD-specific feature providing *precise* instruction sampling:
+// zero skid (exact IP), data addresses, cache level, load latency, TLB info.
+// The PMU type is dynamically assigned by the kernel — read from sysfs.
+
+/// Detect AMD IBS-Op PMU type from sysfs. Returns None on non-AMD or if unavailable.
+#[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
+fn detect_ibs_op_type() -> Option<u32> {
+    std::fs::read_to_string("/sys/bus/event_source/devices/ibs_op/type")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// Detect AMD IBS-Fetch PMU type from sysfs.
+#[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
+fn detect_ibs_fetch_type() -> Option<u32> {
+    std::fs::read_to_string("/sys/bus/event_source/devices/ibs_fetch/type")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
 
 // ─── x86_64 PMU event configs ───────────────────────────────────────────
 //
@@ -362,13 +426,29 @@ fn dtlb_miss_configs() -> [PerfEventConfig; 2] {
 /// Attach a BPF perf_event program to hardware PMU counters on all CPUs.
 ///
 /// Tries each config in the fallback chain. First one that succeeds on CPU 0
-/// is used for all CPUs. Returns the number of successful attachments.
+/// is used for all CPUs. `period` controls sampling frequency:
+/// - Period(1) for rare events (LLC miss, branch miss) — capture every single event
+/// - Period(100_000) for IBS — sample every 100K dispatched micro-ops
+///
+/// Returns the number of successful attachments.
 #[cfg(feature = "ebpf")]
 fn attach_perf_event(
     bpf: &mut Ebpf,
     prog_name: &str,
     configs: &[PerfEventConfig],
     online_cpus: &[u32],
+) -> Result<usize, String> {
+    attach_perf_event_with_period(bpf, prog_name, configs, online_cpus, 1)
+}
+
+/// Like `attach_perf_event` but with explicit sampling period.
+#[cfg(feature = "ebpf")]
+fn attach_perf_event_with_period(
+    bpf: &mut Ebpf,
+    prog_name: &str,
+    configs: &[PerfEventConfig],
+    online_cpus: &[u32],
+    period: u64,
 ) -> Result<usize, String> {
     use aya::programs::perf_event::{PerfEvent, PerfEventScope, SamplePolicy};
 
@@ -388,7 +468,7 @@ fn attach_perf_event(
         let result = prog.attach(
             *cfg,
             PerfEventScope::AllProcessesOneCpu { cpu: first_cpu },
-            SamplePolicy::Period(1),
+            SamplePolicy::Period(period),
             false,
         );
         if result.is_ok() {
@@ -407,7 +487,7 @@ fn attach_perf_event(
         if prog.attach(
             configs[idx],
             PerfEventScope::AllProcessesOneCpu { cpu },
-            SamplePolicy::Period(1),
+            SamplePolicy::Period(period),
             false,
         ).is_ok() {
             attached += 1;

@@ -56,9 +56,13 @@ pub struct SamplePeriods {
     pub llc_miss: u64,
     pub branch_miss: u64,
     pub dtlb_miss: u64,
+    #[serde(default)]
+    pub ibs_op: u64,
+    #[serde(default)]
+    pub ibs_fetch: u64,
 }
 
-/// Sample counts for all 5 hardware events.
+/// Sample counts for all 7 hardware events (5 generic + 2 AMD IBS).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EventCounts {
     pub cycles: u64,
@@ -66,11 +70,21 @@ pub struct EventCounts {
     pub llc_misses: u64,
     pub branch_misses: u64,
     pub dtlb_misses: u64,
+    /// AMD IBS-Op: precise micro-op samples (zero skid).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ibs_op: u64,
+    /// AMD IBS-Fetch: instruction fetch samples.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ibs_fetch: u64,
 }
+
+fn is_zero_u64(v: &u64) -> bool { *v == 0 }
 
 impl EventCounts {
     pub fn total(&self) -> u64 {
-        self.cycles + self.l1d_misses + self.llc_misses + self.branch_misses + self.dtlb_misses
+        self.cycles + self.l1d_misses + self.llc_misses
+            + self.branch_misses + self.dtlb_misses
+            + self.ibs_op + self.ibs_fetch
     }
 
     pub fn is_zero(&self) -> bool {
@@ -79,6 +93,8 @@ impl EventCounts {
             && self.llc_misses == 0
             && self.branch_misses == 0
             && self.dtlb_misses == 0
+            && self.ibs_op == 0
+            && self.ibs_fetch == 0
     }
 }
 

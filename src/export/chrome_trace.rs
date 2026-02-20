@@ -141,6 +141,8 @@ pub fn generate_chrome_trace_from_timeline(
                     2 => "LLC-miss",
                     3 => "branch-miss",
                     4 => "DTLB-miss",
+                    5 => "IBS-Op",
+                    6 => "IBS-Fetch",
                     _ => "pmu",
                 };
                 let mut args = TraceArgs::default();

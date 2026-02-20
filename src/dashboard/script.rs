@@ -390,6 +390,8 @@ pub const JS_BASE: &str = r#"
     if (m.llc_misses) html += ttRow('LLC misses (est)', fmtNum(m.llc_misses * sc.llc_miss));
     if (m.branch_misses) html += ttRow('Branch misses (est)', fmtNum(m.branch_misses * sc.branch_miss));
     if (m.dtlb_misses) html += ttRow('DTLB misses (est)', fmtNum(m.dtlb_misses * sc.dtlb_miss));
+    if (m.ibs_op) html += ttRow('IBS-Op samples', fmtNum(m.ibs_op) + ' (precise)');
+    if (m.ibs_fetch) html += ttRow('IBS-Fetch samples', fmtNum(m.ibs_fetch) + ' (precise)');
     var total = f.total_cycles || 1;
     html += ttRow('File share', fmtPct(m.cycles / total * 100));
     return html;

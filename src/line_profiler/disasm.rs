@@ -345,6 +345,8 @@ fn count_samples_at(addr: u64, histograms: &HashMap<EventKind, HashMap<u64, u64>
             EventKind::LlcMiss => counts.llc_misses = n,
             EventKind::BranchMiss => counts.branch_misses = n,
             EventKind::DtlbMiss => counts.dtlb_misses = n,
+            EventKind::IbsOp => counts.ibs_op = n,
+            EventKind::IbsFetch => counts.ibs_fetch = n,
         }
     }
     counts

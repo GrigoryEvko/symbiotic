@@ -45,7 +45,13 @@ pub struct LineMetrics {
     pub llc_misses: u64,
     pub branch_misses: u64,
     pub dtlb_misses: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ibs_op: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ibs_fetch: u64,
 }
+
+fn is_zero(v: &u64) -> bool { *v == 0 }
 
 /// Function summary within a source file.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -63,6 +69,8 @@ pub struct SampleConfig {
     pub llc_miss: u64,
     pub branch_miss: u64,
     pub dtlb_miss: u64,
+    pub ibs_op: u64,
+    pub ibs_fetch: u64,
 }
 
 impl Default for SampleConfig {
@@ -73,6 +81,8 @@ impl Default for SampleConfig {
             llc_miss: 1_000,
             branch_miss: 100_000,
             dtlb_miss: 10_000,
+            ibs_op: 100_000,
+            ibs_fetch: 100_000,
         }
     }
 }
@@ -128,6 +138,8 @@ impl DashboardData {
                     llc_miss: trace.sample_config.llc_miss,
                     branch_miss: trace.sample_config.branch_miss,
                     dtlb_miss: trace.sample_config.dtlb_miss,
+                    ibs_op: trace.sample_config.ibs_op,
+                    ibs_fetch: trace.sample_config.ibs_fetch,
                 };
 
                 for ft in &trace.files {
@@ -146,6 +158,8 @@ impl DashboardData {
                             llc_misses: ec.llc_misses,
                             branch_misses: ec.branch_misses,
                             dtlb_misses: ec.dtlb_misses,
+                            ibs_op: ec.ibs_op,
+                            ibs_fetch: ec.ibs_fetch,
                         }))
                         .collect();
                     let functions = ft.functions.iter()

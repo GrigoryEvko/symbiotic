@@ -128,4 +128,37 @@ int pmu_dtlb(struct bpf_perf_event_data *ctx)
     return emit_pmu_sample(ctx, 4);  /* DTLB miss */
 }
 
+/*
+ * AMD IBS (Instruction-Based Sampling) entry points.
+ *
+ * IBS provides PRECISE instruction pointers — zero skid, unlike generic PMU
+ * counters where the captured IP can drift several instructions past the actual
+ * event. The kernel's IBS handler reads IBS_OP_RIP MSR and places it in
+ * pt_regs.ip, so our existing SAMPLE_IP(ctx) macro works unchanged.
+ *
+ * IBS-Op samples completed micro-ops. Each sample carries the exact instruction
+ * that was executing when the counter overflowed. The hardware also captures
+ * data address, cache level, load latency, and TLB info in MSRs — but those
+ * aren't exposed through bpf_perf_event_data, so we capture IP only here.
+ * Full IBS data (data_src, latency) can be added via perf_event ring path later.
+ *
+ * IBS-Fetch samples instruction fetches. Provides I-cache and I-TLB info.
+ * Less useful for our use case (memory/compute profiling) but included for
+ * completeness and front-end stall analysis.
+ *
+ * Detection is runtime — the controller reads /sys/bus/event_source/devices/
+ * ibs_op/type to get the dynamic PMU type ID. Non-AMD systems simply skip.
+ */
+SEC("perf_event")
+int pmu_ibs_op(struct bpf_perf_event_data *ctx)
+{
+    return emit_pmu_sample(ctx, 5);  /* IBS-Op: precise micro-op sample */
+}
+
+SEC("perf_event")
+int pmu_ibs_fetch(struct bpf_perf_event_data *ctx)
+{
+    return emit_pmu_sample(ctx, 6);  /* IBS-Fetch: instruction fetch sample */
+}
+
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
