@@ -210,7 +210,11 @@ fn extract_quoted_strings(s: &str) -> Vec<&str> {
 
 /// Unescape assembler string escapes (backslash sequences).
 ///
-/// Handles `\\` -> `\`, `\"` -> `"`, and octal escapes `\NNN`.
+/// Handles standard GAS string escapes:
+/// - `\\` -> `\`, `\"` -> `"`, `\n` -> newline, `\t` -> tab
+/// - Octal: `\NNN` (1-3 octal digits)
+/// - Hex: `\xNN` (1-2 hex digits)
+///
 /// Returns the input unchanged if no escapes are present (zero-alloc fast path).
 fn unescape_asm_string(s: &str) -> String {
     if !s.contains('\\') {
@@ -240,6 +244,10 @@ fn unescape_asm_string(s: &str) -> String {
                     result.push('\t');
                     i += 2;
                 }
+                b'r' => {
+                    result.push('\r');
+                    i += 2;
+                }
                 // Octal escape: \NNN (1-3 octal digits)
                 d if (b'0'..=b'7').contains(&d) => {
                     let start = i + 1;
@@ -251,6 +259,21 @@ fn unescape_asm_string(s: &str) -> String {
                         end += 1;
                     }
                     if let Ok(val) = u8::from_str_radix(&s[start..end], 8) {
+                        result.push(val as char);
+                    }
+                    i = end;
+                }
+                // Hex escape: \xNN (1-2 hex digits)
+                b'x' if i + 2 < bytes.len() && bytes[i + 2].is_ascii_hexdigit() => {
+                    let start = i + 2;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && end < start + 2
+                        && bytes[end].is_ascii_hexdigit()
+                    {
+                        end += 1;
+                    }
+                    if let Ok(val) = u8::from_str_radix(&s[start..end], 16) {
                         result.push(val as char);
                     }
                     i = end;
@@ -320,8 +343,8 @@ fn extract_functions(lines: &[&str], file_table: &HashMap<u32, String>) -> Vec<A
             continue;
         }
 
-        // Detect function end: `.Lfunc_end` or `.cfi_endproc`
-        if trimmed.starts_with(".Lfunc_end") || trimmed.starts_with(".cfi_endproc") {
+        // Detect function end: `.Lfunc_endN` (digit after prefix) or `.cfi_endproc`
+        if is_lfunc_end(trimmed) || trimmed.starts_with(".cfi_endproc") {
             if let Some((name, insns, raw)) = current_func.take() {
                 emit_function(&mut functions, name, insns, raw);
             }
@@ -363,10 +386,16 @@ fn extract_functions(lines: &[&str], file_table: &HashMap<u32, String>) -> Vec<A
                     })
                     .unwrap_or((None, None, None, true, false, false, None));
 
-            // Clear one-shot flags after consumption by the first instruction
-            if let Some(ref mut loc) = current_loc {
-                loc.prologue_end = false;
-                loc.epilogue_begin = false;
+            // Clear one-shot flags only when consumed by an executable instruction.
+            // Labels are position markers, not instructions — the flag should carry
+            // through to the next actual instruction after the label.
+            if classified == AsmLineKind::Instruction
+                || classified == AsmLineKind::LabelledInstruction
+            {
+                if let Some(ref mut loc) = current_loc {
+                    loc.prologue_end = false;
+                    loc.epilogue_begin = false;
+                }
             }
 
             // Extract mnemonic and operands separately
@@ -410,7 +439,12 @@ fn emit_function(
     instructions: Vec<AsmSourceInsn>,
     raw_lines: Vec<&str>,
 ) {
-    if instructions.is_empty() {
+    // A function with no executable instructions (only labels/directives) is empty.
+    // Check for at least one Instruction or LabelledInstruction.
+    let has_executable = instructions.iter().any(|i| {
+        matches!(i.kind, AsmLineKind::Instruction | AsmLineKind::LabelledInstruction)
+    });
+    if !has_executable {
         return;
     }
 
@@ -423,6 +457,19 @@ fn emit_function(
         instructions,
         raw_asm,
     });
+}
+
+/// Check if a line is an `.Lfunc_endN` label (LLVM function boundary marker).
+///
+/// LLVM emits `.Lfunc_end0:`, `.Lfunc_end1:`, etc. We require a digit after
+/// the prefix to avoid false matches on hypothetical labels like `.Lfunc_end_helper`.
+fn is_lfunc_end(trimmed: &str) -> bool {
+    if !trimmed.starts_with(".Lfunc_end") {
+        return false;
+    }
+    let after = &trimmed[".Lfunc_end".len()..];
+    // The character after `.Lfunc_end` must be a digit (the function index)
+    after.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// Check if a line is a `.loc` directive (not `.local`, `.loc_list`, etc.)
@@ -622,8 +669,10 @@ fn strip_trailing_comment(s: &str) -> &str {
 
 /// Extract the mnemonic and operands from an instruction line.
 ///
-/// Handles x86 prefix instructions (`lock addq`, `rep stosb`, `repne scasb`)
-/// by combining prefix + opcode into the mnemonic.
+/// Handles x86 prefix instructions (`lock addq`, `rep stosb`, `repne scasb`,
+/// `bnd jmpq`, `data16 data16 nopw ...`) by combining all prefixes + opcode
+/// into the mnemonic. Supports multiple consecutive prefixes (e.g., NOP padding
+/// often uses `data16 data16 data16 nopw`).
 ///
 /// Returns `(mnemonic, operands)` where operands is the text after the mnemonic,
 /// matching the format from runtime disassembly in `disasm.rs`.
@@ -633,38 +682,72 @@ fn extract_mnemonic_and_operands(line: &str) -> (String, String) {
         return (String::new(), String::new());
     }
 
-    let first_space = stripped.find(|c: char| c.is_ascii_whitespace());
-    let first_word = match first_space {
-        Some(pos) => &stripped[..pos],
-        None => return (stripped.to_string(), String::new()),
-    };
+    // Collect all prefix words, then the opcode
+    let mut parts: Vec<&str> = Vec::new();
+    let mut remaining = stripped;
 
-    // Check for x86 prefix instructions
-    if is_x86_prefix(first_word) {
-        let rest_after_prefix = stripped[first_word.len()..].trim_start();
-        // The actual opcode follows the prefix
-        if let Some(space2) = rest_after_prefix.find(|c: char| c.is_ascii_whitespace()) {
-            let opcode = &rest_after_prefix[..space2];
-            let operands = rest_after_prefix[space2..].trim_start();
-            return (format!("{} {}", first_word, opcode), operands.to_string());
+    loop {
+        let space_pos = remaining.find(|c: char| c.is_ascii_whitespace());
+        let word = match space_pos {
+            Some(pos) => &remaining[..pos],
+            None => {
+                // Last word with no operands
+                parts.push(remaining);
+                remaining = "";
+                break;
+            }
+        };
+
+        parts.push(word);
+
+        if !is_x86_prefix(word) {
+            // This word is the opcode — everything after it is operands
+            remaining = remaining[word.len()..].trim_start();
+            break;
         }
-        // Prefix + opcode with no operands (e.g., `rep ret`)
-        return (
-            format!("{} {}", first_word, rest_after_prefix),
-            String::new(),
-        );
+
+        // Skip past this prefix and continue looking for more prefixes / the opcode
+        remaining = remaining[word.len()..].trim_start();
     }
 
-    // Standard instruction: first word is mnemonic, rest is operands
-    let operands = stripped[first_word.len()..].trim_start();
-    (first_word.to_string(), operands.to_string())
+    let mnemonic = parts.join(" ");
+    (mnemonic, remaining.to_string())
 }
 
 /// Check if a word is an x86 instruction prefix.
+///
+/// Covers all standard x86-64 prefixes that GAS / LLVM may emit before an opcode:
+/// - `lock` — atomic bus lock (used with add, xchg, cmpxchg, etc.)
+/// - `rep`/`repe`/`repz`/`repne`/`repnz` — string operation repeat prefixes
+/// - `data16`/`data32` — operand-size override (used in NOP padding, PLT stubs)
+/// - `addr16`/`addr32` — address-size override
+/// - `rex64` — REX.W prefix forcing 64-bit operand size
+/// - `rex` — bare REX prefix (rare, used by some assemblers)
+/// - `xacquire`/`xrelease` — TSX Hardware Lock Elision hints
+/// - `bnd` — MPX bound prefix (appears in PLT stubs even without MPX)
+/// - `notrack` — CET prefix suppressing indirect-branch tracking
+/// - `wait`/`fwait` — x87 FPU wait prefix
 fn is_x86_prefix(word: &str) -> bool {
     matches!(
         word,
-        "lock" | "rep" | "repe" | "repz" | "repne" | "repnz" | "data16" | "addr32" | "rex64"
+        "lock"
+            | "rep"
+            | "repe"
+            | "repz"
+            | "repne"
+            | "repnz"
+            | "data16"
+            | "data32"
+            | "addr16"
+            | "addr32"
+            | "rex64"
+            | "rex"
+            | "xacquire"
+            | "xrelease"
+            | "bnd"
+            | "notrack"
+            | "wait"
+            | "fwait"
     )
 }
 
@@ -1156,5 +1239,453 @@ _ZN3foo17h1111111111111111E:
             .filter(|i| i.text.starts_with(".cfi_"))
             .count();
         assert_eq!(cfi_count, 0, ".cfi_ directives should be filtered out");
+    }
+
+    // ─── Multi-prefix instruction tests ─────────────────────────────────
+
+    #[test]
+    fn test_extract_mnemonic_multi_prefix() {
+        // NOP padding often uses multiple data16 prefixes
+        let (m, o) = extract_mnemonic_and_operands("data16 data16 nopw %cs:0x0(%rax,%rax,1)");
+        assert_eq!(m, "data16 data16 nopw");
+        assert_eq!(o, "%cs:0x0(%rax,%rax,1)");
+    }
+
+    #[test]
+    fn test_extract_mnemonic_bnd_prefix() {
+        // PLT stubs use bnd prefix
+        let (m, o) = extract_mnemonic_and_operands("bnd jmpq *0x1234(%rip)");
+        assert_eq!(m, "bnd jmpq");
+        assert_eq!(o, "*0x1234(%rip)");
+    }
+
+    #[test]
+    fn test_extract_mnemonic_xacquire_prefix() {
+        let (m, o) = extract_mnemonic_and_operands("xacquire lock cmpxchgq %rsi, (%rdi)");
+        assert_eq!(m, "xacquire lock cmpxchgq");
+        assert_eq!(o, "%rsi, (%rdi)");
+    }
+
+    #[test]
+    fn test_extract_mnemonic_repne_prefix() {
+        let (m, o) = extract_mnemonic_and_operands("repne scasb %es:(%rdi), %al");
+        assert_eq!(m, "repne scasb");
+        assert_eq!(o, "%es:(%rdi), %al");
+    }
+
+    #[test]
+    fn test_extract_mnemonic_notrack_prefix() {
+        let (m, o) = extract_mnemonic_and_operands("notrack jmpq *%rax");
+        assert_eq!(m, "notrack jmpq");
+        assert_eq!(o, "*%rax");
+    }
+
+    #[test]
+    fn test_extract_mnemonic_rep_ret() {
+        // AMD optimization: rep ret
+        let (m, o) = extract_mnemonic_and_operands("rep retq");
+        assert_eq!(m, "rep retq");
+        assert_eq!(o, "");
+    }
+
+    // ─── Hex escape tests ───────────────────────────────────────────────
+
+    #[test]
+    fn test_unescape_hex_escape() {
+        assert_eq!(unescape_asm_string("\\x41"), "A"); // 0x41 = 65 = 'A'
+    }
+
+    #[test]
+    fn test_unescape_hex_escape_lowercase() {
+        assert_eq!(unescape_asm_string("\\x61"), "a"); // 0x61 = 97 = 'a'
+    }
+
+    #[test]
+    fn test_unescape_hex_escape_single_digit() {
+        assert_eq!(unescape_asm_string("\\x9"), "\x09"); // single hex digit
+    }
+
+    #[test]
+    fn test_unescape_mixed_escapes() {
+        // Mix of hex, octal, and standard escapes
+        assert_eq!(unescape_asm_string("a\\x42c\\101e"), "aBcAe");
+    }
+
+    #[test]
+    fn test_unescape_carriage_return() {
+        assert_eq!(unescape_asm_string("line\\r\\n"), "line\r\n");
+    }
+
+    #[test]
+    fn test_unescape_null_byte() {
+        assert_eq!(unescape_asm_string("\\0"), "\0");
+    }
+
+    // ─── Numeric label tests ────────────────────────────────────────────
+
+    #[test]
+    fn test_classify_numeric_label() {
+        let (kind, label, _) = classify_and_split("1:");
+        assert_eq!(kind, AsmLineKind::Label);
+        assert_eq!(label, Some("1"));
+    }
+
+    #[test]
+    fn test_classify_numeric_label_with_instruction() {
+        let (kind, label, insn) = classify_and_split("2: movq %rax, %rbx");
+        assert_eq!(kind, AsmLineKind::LabelledInstruction);
+        assert_eq!(label, Some("2"));
+        assert_eq!(insn, Some("movq %rax, %rbx"));
+    }
+
+    // ─── Dollar-sign label tests ────────────────────────────────────────
+
+    #[test]
+    fn test_classify_label_with_dollar_sign() {
+        let (kind, label, _) = classify_and_split("$sym:");
+        assert_eq!(kind, AsmLineKind::Label);
+        assert_eq!(label, Some("$sym"));
+    }
+
+    // ─── is_lfunc_end tests ─────────────────────────────────────────────
+
+    #[test]
+    fn test_is_lfunc_end_valid() {
+        assert!(is_lfunc_end(".Lfunc_end0:"));
+        assert!(is_lfunc_end(".Lfunc_end42:"));
+        assert!(is_lfunc_end(".Lfunc_end123"));
+    }
+
+    #[test]
+    fn test_is_lfunc_end_invalid() {
+        // Should NOT match non-digit suffixes
+        assert!(!is_lfunc_end(".Lfunc_end_helper:"));
+        assert!(!is_lfunc_end(".Lfunc_endX"));
+        assert!(!is_lfunc_end(".Lfunc_end"));
+    }
+
+    // ─── DWARF 5 file with md5 ──────────────────────────────────────────
+
+    #[test]
+    fn test_file_table_dwarf5_with_md5() {
+        let lines = vec![
+            "\t.file\t1 \"/project\" \"src/lib.rs\" md5 0x12345678abcdef0012345678abcdef00",
+        ];
+        let table = build_file_table(&lines);
+        assert_eq!(table.get(&1).unwrap(), "/project/src/lib.rs");
+    }
+
+    #[test]
+    fn test_file_table_file_zero() {
+        // DWARF 5 allows file number 0
+        let lines = vec!["\t.file\t0 \"dir\" \"main.rs\""];
+        let table = build_file_table(&lines);
+        assert_eq!(table.get(&0).unwrap(), "dir/main.rs");
+    }
+
+    // ─── .loc edge cases ────────────────────────────────────────────────
+
+    #[test]
+    fn test_loc_with_isa() {
+        // isa takes a value argument and should be skipped
+        let loc = parse_loc_directive(".loc 1 42 5 isa 2 prologue_end").unwrap();
+        assert_eq!(loc.col, Some(5));
+        assert!(loc.prologue_end);
+    }
+
+    #[test]
+    fn test_loc_with_basic_block() {
+        // basic_block is a deprecated flag, no argument
+        let loc = parse_loc_directive(".loc 1 42 5 basic_block is_stmt 0").unwrap();
+        assert_eq!(loc.col, Some(5));
+        assert!(!loc.is_stmt);
+    }
+
+    #[test]
+    fn test_loc_all_flags_combined() {
+        let loc = parse_loc_directive(
+            ".loc 3 100 20 is_stmt 0 prologue_end epilogue_begin discriminator 7",
+        )
+        .unwrap();
+        assert_eq!(loc.file_no, 3);
+        assert_eq!(loc.line, 100);
+        assert_eq!(loc.col, Some(20));
+        assert!(!loc.is_stmt);
+        assert!(loc.prologue_end);
+        assert!(loc.epilogue_begin);
+        assert_eq!(loc.discriminator, Some(7));
+    }
+
+    #[test]
+    fn test_loc_minimal() {
+        // Minimum valid .loc: just file and line
+        let loc = parse_loc_directive(".loc 1 1").unwrap();
+        assert_eq!(loc.file_no, 1);
+        assert_eq!(loc.line, 1);
+        assert_eq!(loc.col, None);
+        assert!(loc.is_stmt); // default
+    }
+
+    // ─── Prologue/epilogue one-shot flag correctness ────────────────────
+
+    #[test]
+    fn test_prologue_end_not_consumed_by_label() {
+        // prologue_end should pass through labels to the first real instruction
+        let asm = "\
+\t.file\t1 \"src/lib.rs\"
+\t.type\t_ZN3foo17h1111111111111111E,@function
+_ZN3foo17h1111111111111111E:
+\t.cfi_startproc
+\t.loc\t1 10 5 prologue_end
+.LBB0_1:
+\tmovq\t(%rdi), %rax
+.Lfunc_end0:
+\t.cfi_endproc
+";
+        let functions = parse_asm(asm);
+        let func = &functions[0];
+        let insn = func
+            .instructions
+            .iter()
+            .find(|i| i.kind == AsmLineKind::Instruction)
+            .unwrap();
+        assert!(
+            insn.prologue_end,
+            "prologue_end should pass through label to first instruction"
+        );
+    }
+
+    #[test]
+    fn test_epilogue_begin_not_consumed_by_label() {
+        // epilogue_begin should also pass through labels
+        let asm = "\
+\t.file\t1 \"src/lib.rs\"
+\t.type\t_ZN3foo17h1111111111111111E,@function
+_ZN3foo17h1111111111111111E:
+\t.cfi_startproc
+\t.loc\t1 10 5
+\tpushq\t%rbp
+\t.loc\t1 20 1 epilogue_begin
+.LBB0_ret:
+\tpopq\t%rbp
+\tretq
+.Lfunc_end0:
+\t.cfi_endproc
+";
+        let functions = parse_asm(asm);
+        let func = &functions[0];
+        let popq = func
+            .instructions
+            .iter()
+            .find(|i| i.mnemonic == "popq")
+            .unwrap();
+        assert!(
+            popq.epilogue_begin,
+            "epilogue_begin should pass through label to first instruction"
+        );
+    }
+
+    #[test]
+    fn test_prologue_end_consumed_once() {
+        // After the first instruction consumes prologue_end, subsequent ones should not have it
+        let asm = "\
+\t.file\t1 \"src/lib.rs\"
+\t.type\t_ZN3foo17h1111111111111111E,@function
+_ZN3foo17h1111111111111111E:
+\t.cfi_startproc
+\t.loc\t1 10 5 prologue_end
+\tmovq\t(%rdi), %rax
+\taddq\t$1, %rax
+.Lfunc_end0:
+\t.cfi_endproc
+";
+        let functions = parse_asm(asm);
+        let func = &functions[0];
+        let exec_insns: Vec<_> = func
+            .instructions
+            .iter()
+            .filter(|i| i.kind == AsmLineKind::Instruction)
+            .collect();
+        assert_eq!(exec_insns.len(), 2);
+        assert!(exec_insns[0].prologue_end, "first insn should have prologue_end");
+        assert!(
+            !exec_insns[1].prologue_end,
+            "second insn should NOT have prologue_end"
+        );
+    }
+
+    // ─── Function boundary edge cases ───────────────────────────────────
+
+    #[test]
+    fn test_function_terminated_by_next_type() {
+        // When .Lfunc_end is missing, .type of next function terminates previous
+        let asm = "\
+\t.file\t1 \"src/lib.rs\"
+\t.type\t_ZN3aaa17h1111111111111111E,@function
+_ZN3aaa17h1111111111111111E:
+\t.loc\t1 10 0
+\tretq
+\t.type\t_ZN3bbb17h2222222222222222E,@function
+_ZN3bbb17h2222222222222222E:
+\t.loc\t1 20 0
+\tretq
+.Lfunc_end1:
+";
+        let functions = parse_asm(asm);
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions[0].mangled_name, "_ZN3aaa17h1111111111111111E");
+        assert_eq!(functions[1].mangled_name, "_ZN3bbb17h2222222222222222E");
+    }
+
+    #[test]
+    fn test_function_no_loc_has_no_source_mapping() {
+        // A function without any .loc directives should still be parsed
+        let asm = "\
+\t.type\t_ZN3foo17h1111111111111111E,@function
+_ZN3foo17h1111111111111111E:
+\t.cfi_startproc
+\tnop
+\tretq
+.Lfunc_end0:
+\t.cfi_endproc
+";
+        let functions = parse_asm(asm);
+        assert_eq!(functions.len(), 1);
+        let insns: Vec<_> = func_insns(&functions[0]);
+        assert_eq!(insns.len(), 2); // nop, retq
+        assert_eq!(insns[0].source_line, None);
+        assert_eq!(insns[0].source_file, None);
+    }
+
+    #[test]
+    fn test_loc_does_not_bleed_across_functions() {
+        // .loc from function 1 should not leak into function 2
+        let asm = "\
+\t.file\t1 \"src/lib.rs\"
+\t.type\t_ZN3aaa17h1111111111111111E,@function
+_ZN3aaa17h1111111111111111E:
+\t.loc\t1 10 5
+\tretq
+.Lfunc_end0:
+\t.cfi_endproc
+\t.type\t_ZN3bbb17h2222222222222222E,@function
+_ZN3bbb17h2222222222222222E:
+\t.cfi_startproc
+\tnop
+.Lfunc_end1:
+\t.cfi_endproc
+";
+        let functions = parse_asm(asm);
+        assert_eq!(functions.len(), 2);
+        // Function 2's nop should have NO source location (current_loc was reset)
+        let insn = func_insns(&functions[1])[0];
+        assert_eq!(insn.source_line, None);
+    }
+
+    // ─── Complex addressing mode operands ───────────────────────────────
+
+    #[test]
+    fn test_extract_mnemonic_complex_addressing() {
+        // SIB addressing with displacement
+        let (m, o) = extract_mnemonic_and_operands("movq 16(%rax,%rbx,8), %rcx");
+        assert_eq!(m, "movq");
+        assert_eq!(o, "16(%rax,%rbx,8), %rcx");
+    }
+
+    #[test]
+    fn test_extract_mnemonic_rip_relative() {
+        let (m, o) = extract_mnemonic_and_operands("leaq .LCPI0_0(%rip), %rax");
+        assert_eq!(m, "leaq");
+        assert_eq!(o, ".LCPI0_0(%rip), %rax");
+    }
+
+    #[test]
+    fn test_extract_mnemonic_segment_override() {
+        let (m, o) = extract_mnemonic_and_operands("movq %fs:0x28, %rax");
+        assert_eq!(m, "movq");
+        assert_eq!(o, "%fs:0x28, %rax");
+    }
+
+    // ─── Label + instruction + comment ──────────────────────────────────
+
+    #[test]
+    fn test_classify_labelled_instruction_with_comment() {
+        let (kind, label, insn) =
+            classify_and_split(".LBB0_3: addq $1, %rax # increment counter");
+        assert_eq!(kind, AsmLineKind::LabelledInstruction);
+        assert_eq!(label, Some(".LBB0_3"));
+        assert_eq!(insn, Some("addq $1, %rax"));
+    }
+
+    // ─── index_by_source_line ───────────────────────────────────────────
+
+    #[test]
+    fn test_index_by_source_line() {
+        let asm = "\
+\t.file\t1 \"src/lib.rs\"
+\t.type\t_ZN3foo17h1111111111111111E,@function
+_ZN3foo17h1111111111111111E:
+\t.cfi_startproc
+\t.loc\t1 10 5
+\tmovq\t(%rdi), %rax
+\t.loc\t1 10 5
+\taddq\t$1, %rax
+\t.loc\t1 11 5
+\tretq
+.Lfunc_end0:
+\t.cfi_endproc
+";
+        let functions = parse_asm(asm);
+        let index = index_by_source_line(&functions[0]);
+        // Line 10 should have 2 instruction indices
+        assert_eq!(index.get(&10).unwrap().len(), 2);
+        // Line 11 should have 1 instruction index
+        assert_eq!(index.get(&11).unwrap().len(), 1);
+    }
+
+    // ─── Empty function filtered ────────────────────────────────────────
+
+    #[test]
+    fn test_empty_function_not_emitted() {
+        // A function with only directives (no executable instructions) should be omitted
+        let asm = "\
+\t.type\t_ZN3foo17h1111111111111111E,@function
+_ZN3foo17h1111111111111111E:
+\t.cfi_startproc
+\t.cfi_endproc
+";
+        let functions = parse_asm(asm);
+        assert!(functions.is_empty(), "Function with no instructions should be omitted");
+    }
+
+    // ─── Label with directive after colon ────────────────────────────────
+
+    #[test]
+    fn test_classify_label_with_directive() {
+        // Label followed by a directive should be classified as Label (directive is ignored)
+        let (kind, label, _) = classify_and_split(".LBB0_1: .p2align 4");
+        assert_eq!(kind, AsmLineKind::Label);
+        assert_eq!(label, Some(".LBB0_1"));
+    }
+
+    // ─── Semicolon comment stripping ────────────────────────────────────
+
+    #[test]
+    fn test_strip_trailing_semicolon_comment() {
+        let (m, o) = extract_mnemonic_and_operands("movq %rax, %rbx ; comment here");
+        assert_eq!(m, "movq");
+        assert_eq!(o, "%rax, %rbx");
+    }
+
+    // ─── Helper ─────────────────────────────────────────────────────────
+
+    /// Extract only executable instructions from a parsed function.
+    fn func_insns(func: &AsmFunction) -> Vec<&AsmSourceInsn> {
+        func.instructions
+            .iter()
+            .filter(|i| {
+                i.kind == AsmLineKind::Instruction || i.kind == AsmLineKind::LabelledInstruction
+            })
+            .collect()
     }
 }
