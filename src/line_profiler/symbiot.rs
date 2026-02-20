@@ -411,3 +411,629 @@ fn read_system_info() -> SystemInfo {
         kernel,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> SamplePeriods {
+        SamplePeriods {
+            cycles: 50_000,
+            l1d_miss: 100,
+            llc_miss: 1,
+            branch_miss: 1,
+            dtlb_miss: 1,
+            ibs_op: 100_000,
+            ibs_fetch: 100_000,
+            page_fault_maj: 1,
+            cpu_migration: 1,
+            alignment_fault: 1,
+        }
+    }
+
+    fn counts(cy: u64, l1d: u64, llc: u64, br: u64, dtlb: u64) -> EventCounts {
+        EventCounts {
+            cycles: cy,
+            l1d_misses: l1d,
+            llc_misses: llc,
+            branch_misses: br,
+            dtlb_misses: dtlb,
+            ..Default::default()
+        }
+    }
+
+    // ── EventCounts tests ──────────────────────────────────────
+
+    #[test]
+    fn event_counts_default_is_zero() {
+        let ec = EventCounts::default();
+        assert!(ec.is_zero());
+        assert_eq!(ec.total(), 0);
+    }
+
+    #[test]
+    fn event_counts_total_sums_all_10_fields() {
+        let ec = EventCounts {
+            cycles: 1,
+            l1d_misses: 2,
+            llc_misses: 3,
+            branch_misses: 4,
+            dtlb_misses: 5,
+            ibs_op: 6,
+            ibs_fetch: 7,
+            page_fault_maj: 8,
+            cpu_migration: 9,
+            alignment_fault: 10,
+        };
+        assert_eq!(ec.total(), 55);
+        assert!(!ec.is_zero());
+    }
+
+    #[test]
+    fn event_counts_accumulate_adds_all_fields() {
+        let mut a = counts(10, 20, 30, 40, 50);
+        a.ibs_op = 1;
+        a.page_fault_maj = 2;
+
+        let mut b = counts(5, 10, 15, 20, 25);
+        b.ibs_op = 3;
+        b.ibs_fetch = 7;
+        b.cpu_migration = 4;
+        b.alignment_fault = 6;
+
+        a.accumulate(&b);
+        assert_eq!(a.cycles, 15);
+        assert_eq!(a.l1d_misses, 30);
+        assert_eq!(a.llc_misses, 45);
+        assert_eq!(a.branch_misses, 60);
+        assert_eq!(a.dtlb_misses, 75);
+        assert_eq!(a.ibs_op, 4);
+        assert_eq!(a.ibs_fetch, 7);
+        assert_eq!(a.page_fault_maj, 2);
+        assert_eq!(a.cpu_migration, 4);
+        assert_eq!(a.alignment_fault, 6);
+    }
+
+    #[test]
+    fn event_counts_saturating_arithmetic() {
+        let mut a = EventCounts { cycles: u64::MAX, ..Default::default() };
+        let b = EventCounts { cycles: 1, ..Default::default() };
+        a.accumulate(&b);
+        assert_eq!(a.cycles, u64::MAX, "saturating_add should cap at MAX");
+
+        // total() should also saturate
+        let big = EventCounts {
+            cycles: u64::MAX,
+            l1d_misses: 1,
+            ..Default::default()
+        };
+        assert_eq!(big.total(), u64::MAX);
+    }
+
+    #[test]
+    fn is_zero_checks_all_fields() {
+        // Only one non-zero field should make is_zero return false
+        let mut ec = EventCounts::default();
+        assert!(ec.is_zero());
+
+        ec.alignment_fault = 1;
+        assert!(!ec.is_zero());
+
+        ec.alignment_fault = 0;
+        ec.cpu_migration = 1;
+        assert!(!ec.is_zero());
+    }
+
+    // ── Serde round-trip tests ─────────────────────────────────
+
+    #[test]
+    fn serde_skip_zero_fields() {
+        let ec = counts(100, 50, 0, 0, 0);
+        let json = serde_json::to_string(&ec).unwrap();
+        // Zero optional fields should be skipped
+        assert!(!json.contains("ibs_op"), "zero ibs_op should be skipped");
+        assert!(!json.contains("page_fault_maj"), "zero page_fault_maj should be skipped");
+        assert!(json.contains("cycles"), "non-zero cycles must be present");
+    }
+
+    #[test]
+    fn serde_round_trip_event_counts() {
+        let original = EventCounts {
+            cycles: 100,
+            l1d_misses: 50,
+            llc_misses: 25,
+            branch_misses: 12,
+            dtlb_misses: 6,
+            ibs_op: 0, // will be skipped
+            ibs_fetch: 3,
+            page_fault_maj: 0, // will be skipped
+            cpu_migration: 1,
+            alignment_fault: 0, // will be skipped
+        };
+        let json = serde_json::to_string(&original).unwrap();
+        let restored: EventCounts = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.cycles, original.cycles);
+        assert_eq!(restored.ibs_op, 0); // default for skipped field
+        assert_eq!(restored.ibs_fetch, original.ibs_fetch);
+        assert_eq!(restored.cpu_migration, original.cpu_migration);
+    }
+
+    #[test]
+    fn serde_deserialize_missing_optional_fields() {
+        // Old format without IBS/page-fault fields
+        let json = r#"{"cycles":100,"l1d_misses":50,"llc_misses":0,"branch_misses":0,"dtlb_misses":0}"#;
+        let ec: EventCounts = serde_json::from_str(json).unwrap();
+        assert_eq!(ec.cycles, 100);
+        assert_eq!(ec.ibs_op, 0);
+        assert_eq!(ec.page_fault_maj, 0);
+    }
+
+    // ── File I/O tests ─────────────────────────────────────────
+
+    #[test]
+    fn write_read_zstd_round_trip() {
+        let trace = build_trace(
+            "test-bench",
+            1.5,
+            sample_config(),
+            HashMap::new(),
+            &HashMap::new(),
+            0,
+        );
+
+        let dir = std::env::temp_dir().join("symbiot_test_zstd");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("test.symbiot");
+
+        trace.write_to(&path).unwrap();
+        let loaded = SymbiotTrace::read_from(&path).unwrap();
+
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.name, "test-bench");
+        assert_eq!(loaded.tool, "symbiot");
+        assert!(loaded.files.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_read_json_round_trip() {
+        let trace = build_trace(
+            "json-test",
+            2.0,
+            sample_config(),
+            HashMap::new(),
+            &HashMap::new(),
+            42,
+        );
+
+        let dir = std::env::temp_dir().join("symbiot_test_json");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("test.symbiot.json");
+
+        trace.write_to_json(&path).unwrap();
+        let loaded = SymbiotTrace::read_from(&path).unwrap();
+
+        assert_eq!(loaded.name, "json-test");
+        assert_eq!(loaded.unresolved_samples, 42);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_from_empty_file() {
+        let dir = std::env::temp_dir().join("symbiot_test_empty");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("empty.symbiot");
+        std::fs::write(&path, b"").unwrap();
+
+        let err = SymbiotTrace::read_from(&path).unwrap_err();
+        assert!(err.to_string().contains("empty"), "error should mention empty: {}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_from_corrupted_zstd() {
+        let dir = std::env::temp_dir().join("symbiot_test_corrupt");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("corrupt.symbiot");
+        // Write zstd magic followed by garbage
+        let mut data = ZSTD_MAGIC.to_vec();
+        data.extend_from_slice(b"not valid zstd data at all");
+        std::fs::write(&path, &data).unwrap();
+
+        let err = SymbiotTrace::read_from(&path).unwrap_err();
+        assert!(err.to_string().contains("zstd"), "error should mention zstd: {}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_from_invalid_json() {
+        let dir = std::env::temp_dir().join("symbiot_test_badjson");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("bad.symbiot");
+        std::fs::write(&path, b"{not json}").unwrap();
+
+        let err = SymbiotTrace::read_from(&path).unwrap_err();
+        assert!(err.to_string().contains("JSON"), "error should mention JSON: {}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_from_nonexistent_file() {
+        let path = std::path::PathBuf::from("/tmp/definitely_does_not_exist_12345.symbiot");
+        let err = SymbiotTrace::read_from(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    // ── build_trace tests ──────────────────────────────────────
+
+    #[test]
+    fn build_trace_empty_inputs() {
+        let trace = build_trace(
+            "empty",
+            0.0,
+            sample_config(),
+            HashMap::new(),
+            &HashMap::new(),
+            0,
+        );
+        assert_eq!(trace.version, 1);
+        assert!(trace.files.is_empty());
+        assert!(trace.hottest_lines.is_empty());
+        assert!(trace.total_samples.is_zero());
+    }
+
+    #[test]
+    fn build_trace_single_file_single_function() {
+        let mut per_line = HashMap::new();
+        let mut lines = BTreeMap::new();
+        lines.insert(10, counts(100, 5, 2, 1, 0));
+        lines.insert(11, counts(200, 10, 3, 0, 0));
+        lines.insert(12, counts(50, 0, 0, 0, 0));
+        per_line.insert("/src/main.rs".to_string(), lines);
+
+        let mut ip_funcs = HashMap::new();
+        ip_funcs.insert(0x1000, ("main".to_string(), Some("/src/main.rs".to_string()), Some(10)));
+        ip_funcs.insert(0x1004, ("main".to_string(), Some("/src/main.rs".to_string()), Some(11)));
+        ip_funcs.insert(0x1008, ("main".to_string(), Some("/src/main.rs".to_string()), Some(12)));
+
+        let trace = build_trace("test", 1.0, sample_config(), per_line, &ip_funcs, 5);
+
+        // File totals
+        assert_eq!(trace.files.len(), 1);
+        let ft = &trace.files[0];
+        assert_eq!(ft.totals.cycles, 350); // 100+200+50
+        assert_eq!(ft.totals.l1d_misses, 15); // 5+10+0
+        assert_eq!(ft.totals.llc_misses, 5); // 2+3+0
+
+        // Function summary
+        assert_eq!(ft.functions.len(), 1);
+        assert_eq!(ft.functions[0].name, "main");
+        assert_eq!(ft.functions[0].start_line, 10);
+        assert_eq!(ft.functions[0].metrics.cycles, 350); // all lines belong to main
+        assert_eq!(ft.functions[0].metrics.l1d_misses, 15);
+
+        // Total samples
+        assert_eq!(trace.total_samples.cycles, 350);
+        assert_eq!(trace.unresolved_samples, 5);
+
+        // Hottest lines
+        assert_eq!(trace.hottest_lines.len(), 3);
+        assert_eq!(trace.hottest_lines[0].line, 11); // 200 cycles is hottest
+        assert_eq!(trace.hottest_lines[0].function, "main");
+    }
+
+    #[test]
+    fn build_trace_multiple_functions_same_file() {
+        let mut per_line = HashMap::new();
+        let mut lines = BTreeMap::new();
+        lines.insert(5, counts(100, 0, 0, 0, 0));
+        lines.insert(6, counts(50, 0, 0, 0, 0));
+        lines.insert(20, counts(300, 0, 0, 0, 0));
+        lines.insert(21, counts(400, 0, 0, 0, 0));
+        per_line.insert("/src/lib.rs".to_string(), lines);
+
+        let mut ip_funcs = HashMap::new();
+        ip_funcs.insert(0xA, ("foo".to_string(), Some("/src/lib.rs".to_string()), Some(5)));
+        ip_funcs.insert(0xB, ("foo".to_string(), Some("/src/lib.rs".to_string()), Some(6)));
+        ip_funcs.insert(0xC, ("bar".to_string(), Some("/src/lib.rs".to_string()), Some(20)));
+        ip_funcs.insert(0xD, ("bar".to_string(), Some("/src/lib.rs".to_string()), Some(21)));
+
+        let trace = build_trace("multi-fn", 1.0, sample_config(), per_line, &ip_funcs, 0);
+
+        let ft = &trace.files[0];
+        assert_eq!(ft.functions.len(), 2);
+
+        // Functions sorted by cycles descending
+        assert_eq!(ft.functions[0].name, "bar"); // 700 cycles
+        assert_eq!(ft.functions[0].metrics.cycles, 700);
+        assert_eq!(ft.functions[0].start_line, 20);
+
+        assert_eq!(ft.functions[1].name, "foo"); // 150 cycles
+        assert_eq!(ft.functions[1].metrics.cycles, 150);
+        assert_eq!(ft.functions[1].start_line, 5);
+    }
+
+    #[test]
+    fn build_trace_functions_scoped_to_files() {
+        // Two files, each with their own "process" function. They should NOT leak.
+        let mut per_line = HashMap::new();
+        let mut lines_a = BTreeMap::new();
+        lines_a.insert(10, counts(100, 0, 0, 0, 0));
+        per_line.insert("/a.rs".to_string(), lines_a);
+
+        let mut lines_b = BTreeMap::new();
+        lines_b.insert(10, counts(200, 0, 0, 0, 0));
+        per_line.insert("/b.rs".to_string(), lines_b);
+
+        let mut ip_funcs = HashMap::new();
+        ip_funcs.insert(0x1, ("process".to_string(), Some("/a.rs".to_string()), Some(10)));
+        ip_funcs.insert(0x2, ("process".to_string(), Some("/b.rs".to_string()), Some(10)));
+
+        let trace = build_trace("scope", 1.0, sample_config(), per_line, &ip_funcs, 0);
+
+        assert_eq!(trace.files.len(), 2);
+
+        // Each file should have exactly 1 function with its own metrics
+        for ft in &trace.files {
+            assert_eq!(ft.functions.len(), 1);
+            assert_eq!(ft.functions[0].name, "process");
+            assert_eq!(ft.functions[0].metrics.cycles, ft.totals.cycles);
+        }
+
+        // Total should be sum of both
+        assert_eq!(trace.total_samples.cycles, 300);
+    }
+
+    #[test]
+    fn build_trace_multiple_ips_same_line_no_double_count() {
+        // Two IPs resolve to the same (file, line) -- the per_line data already
+        // has the correct aggregated count. Function summary should use per_line
+        // data, not multiply by number of IPs.
+        let mut per_line = HashMap::new();
+        let mut lines = BTreeMap::new();
+        lines.insert(42, counts(500, 20, 10, 5, 0));
+        per_line.insert("/src/hot.rs".to_string(), lines);
+
+        let mut ip_funcs = HashMap::new();
+        // Two IPs both point to line 42 with same function
+        ip_funcs.insert(0xA0, ("hot_loop".to_string(), Some("/src/hot.rs".to_string()), Some(42)));
+        ip_funcs.insert(0xA4, ("hot_loop".to_string(), Some("/src/hot.rs".to_string()), Some(42)));
+
+        let trace = build_trace("no-dupe", 1.0, sample_config(), per_line, &ip_funcs, 0);
+
+        let ft = &trace.files[0];
+        assert_eq!(ft.functions[0].metrics.cycles, 500,
+            "function summary should use per_line data, not double-count");
+        assert_eq!(ft.functions[0].metrics.l1d_misses, 20);
+    }
+
+    #[test]
+    fn build_trace_multiple_ips_same_line_different_functions_deterministic() {
+        // Two IPs map to the same line but different function names.
+        // The lexicographically smallest function name should win.
+        let mut per_line = HashMap::new();
+        let mut lines = BTreeMap::new();
+        lines.insert(10, counts(100, 0, 0, 0, 0));
+        per_line.insert("/src/main.rs".to_string(), lines);
+
+        let mut ip_funcs = HashMap::new();
+        ip_funcs.insert(0x100, ("zebra".to_string(), Some("/src/main.rs".to_string()), Some(10)));
+        ip_funcs.insert(0x104, ("alpha".to_string(), Some("/src/main.rs".to_string()), Some(10)));
+
+        let trace = build_trace("determinism", 1.0, sample_config(), per_line, &ip_funcs, 0);
+
+        // "alpha" < "zebra" lexicographically
+        assert_eq!(trace.hottest_lines[0].function, "alpha");
+
+        let ft = &trace.files[0];
+        // The line's metrics should be attributed to "alpha"
+        let alpha_fn = ft.functions.iter().find(|f| f.name == "alpha");
+        assert!(alpha_fn.is_some(), "alpha should have function summary");
+        assert_eq!(alpha_fn.unwrap().metrics.cycles, 100);
+    }
+
+    #[test]
+    fn build_trace_cycle_pct_correct() {
+        let mut per_line = HashMap::new();
+        let mut lines = BTreeMap::new();
+        lines.insert(1, counts(250, 0, 0, 0, 0));
+        lines.insert(2, counts(750, 0, 0, 0, 0));
+        per_line.insert("/f.rs".to_string(), lines);
+
+        let mut ip_funcs = HashMap::new();
+        ip_funcs.insert(0x1, ("f".to_string(), Some("/f.rs".to_string()), Some(1)));
+        ip_funcs.insert(0x2, ("f".to_string(), Some("/f.rs".to_string()), Some(2)));
+
+        let trace = build_trace("pct", 1.0, sample_config(), per_line, &ip_funcs, 0);
+
+        // total cycles = 1000
+        let hot = &trace.hottest_lines;
+        assert_eq!(hot.len(), 2);
+        // Line 2 has 750/1000 = 75%
+        assert_eq!(hot[0].line, 2);
+        assert!((hot[0].cycle_pct - 75.0).abs() < 0.01);
+        // Line 1 has 250/1000 = 25%
+        assert_eq!(hot[1].line, 1);
+        assert!((hot[1].cycle_pct - 25.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn build_trace_zero_cycles_safe() {
+        // No cycles at all -- should not divide by zero
+        let mut per_line = HashMap::new();
+        let mut lines = BTreeMap::new();
+        lines.insert(1, EventCounts { l1d_misses: 10, ..Default::default() });
+        per_line.insert("/f.rs".to_string(), lines);
+
+        let mut ip_funcs = HashMap::new();
+        ip_funcs.insert(0x1, ("f".to_string(), Some("/f.rs".to_string()), Some(1)));
+
+        let trace = build_trace("zero-cy", 1.0, sample_config(), per_line, &ip_funcs, 0);
+
+        // No hottest lines (cycles > 0 filter)
+        assert!(trace.hottest_lines.is_empty());
+        // But file should still have the l1d data
+        assert_eq!(trace.files[0].totals.l1d_misses, 10);
+    }
+
+    #[test]
+    fn build_trace_hottest_lines_capped_at_50() {
+        let mut per_line = HashMap::new();
+        let mut lines = BTreeMap::new();
+        let mut ip_funcs = HashMap::new();
+
+        for i in 1..=100 {
+            lines.insert(i, counts(i as u64, 0, 0, 0, 0));
+            ip_funcs.insert(i as u64, ("f".to_string(), Some("/f.rs".to_string()), Some(i)));
+        }
+        per_line.insert("/f.rs".to_string(), lines);
+
+        let trace = build_trace("cap50", 1.0, sample_config(), per_line, &ip_funcs, 0);
+
+        assert_eq!(trace.hottest_lines.len(), 50);
+        // Should be the 50 highest cycle lines (lines 51..=100)
+        assert_eq!(trace.hottest_lines[0].line, 100);
+        assert_eq!(trace.hottest_lines[49].line, 51);
+    }
+
+    #[test]
+    fn build_trace_lines_without_ip_function_mapping() {
+        // per_line has a line that no IP mapped to -- it should still appear
+        // in file totals and per-line data, but not in any function summary.
+        let mut per_line = HashMap::new();
+        let mut lines = BTreeMap::new();
+        lines.insert(10, counts(100, 0, 0, 0, 0));
+        lines.insert(20, counts(200, 0, 0, 0, 0)); // no IP maps here
+        per_line.insert("/src/main.rs".to_string(), lines);
+
+        let mut ip_funcs = HashMap::new();
+        ip_funcs.insert(0x1, ("main".to_string(), Some("/src/main.rs".to_string()), Some(10)));
+        // Note: no IP for line 20
+
+        let trace = build_trace("unmapped", 1.0, sample_config(), per_line, &ip_funcs, 0);
+
+        let ft = &trace.files[0];
+        // File totals include ALL lines
+        assert_eq!(ft.totals.cycles, 300);
+        // Function summary only includes mapped lines
+        assert_eq!(ft.functions[0].metrics.cycles, 100);
+        // Line 20 should still appear in per-line data
+        assert!(ft.lines.contains_key(&20));
+        // Hottest lines for unmapped line shows "??"
+        let hot20 = trace.hottest_lines.iter().find(|h| h.line == 20);
+        assert!(hot20.is_some());
+        assert_eq!(hot20.unwrap().function, "??");
+    }
+
+    #[test]
+    fn build_trace_ip_without_file_or_line_ignored() {
+        // IPs with None file or None line should be silently skipped
+        let per_line = HashMap::new();
+        let mut ip_funcs = HashMap::new();
+        ip_funcs.insert(0x1, ("unknown".to_string(), None, None));
+        ip_funcs.insert(0x2, ("partial".to_string(), Some("/f.rs".to_string()), None));
+        ip_funcs.insert(0x3, ("partial2".to_string(), None, Some(10)));
+
+        let trace = build_trace("skip", 1.0, sample_config(), per_line, &ip_funcs, 3);
+        assert!(trace.files.is_empty());
+        assert_eq!(trace.unresolved_samples, 3);
+    }
+
+    #[test]
+    fn build_trace_files_sorted_by_cycles_desc() {
+        let mut per_line = HashMap::new();
+
+        let mut lines_a = BTreeMap::new();
+        lines_a.insert(1, counts(100, 0, 0, 0, 0));
+        per_line.insert("/a.rs".to_string(), lines_a);
+
+        let mut lines_b = BTreeMap::new();
+        lines_b.insert(1, counts(500, 0, 0, 0, 0));
+        per_line.insert("/b.rs".to_string(), lines_b);
+
+        let mut lines_c = BTreeMap::new();
+        lines_c.insert(1, counts(300, 0, 0, 0, 0));
+        per_line.insert("/c.rs".to_string(), lines_c);
+
+        let trace = build_trace("sort", 1.0, sample_config(), per_line, &HashMap::new(), 0);
+        assert_eq!(trace.files[0].path, "/b.rs");
+        assert_eq!(trace.files[1].path, "/c.rs");
+        assert_eq!(trace.files[2].path, "/a.rs");
+    }
+
+    #[test]
+    fn build_trace_all_event_types_in_function_summary() {
+        // Verify all 10 event types flow through to function summaries
+        let mut per_line = HashMap::new();
+        let mut lines = BTreeMap::new();
+        lines.insert(1, EventCounts {
+            cycles: 10,
+            l1d_misses: 20,
+            llc_misses: 30,
+            branch_misses: 40,
+            dtlb_misses: 50,
+            ibs_op: 60,
+            ibs_fetch: 70,
+            page_fault_maj: 80,
+            cpu_migration: 90,
+            alignment_fault: 100,
+        });
+        per_line.insert("/f.rs".to_string(), lines);
+
+        let mut ip_funcs = HashMap::new();
+        ip_funcs.insert(0x1, ("f".to_string(), Some("/f.rs".to_string()), Some(1)));
+
+        let trace = build_trace("all-events", 1.0, sample_config(), per_line, &ip_funcs, 0);
+
+        let func = &trace.files[0].functions[0];
+        assert_eq!(func.metrics.cycles, 10);
+        assert_eq!(func.metrics.l1d_misses, 20);
+        assert_eq!(func.metrics.llc_misses, 30);
+        assert_eq!(func.metrics.branch_misses, 40);
+        assert_eq!(func.metrics.dtlb_misses, 50);
+        assert_eq!(func.metrics.ibs_op, 60);
+        assert_eq!(func.metrics.ibs_fetch, 70);
+        assert_eq!(func.metrics.page_fault_maj, 80);
+        assert_eq!(func.metrics.cpu_migration, 90);
+        assert_eq!(func.metrics.alignment_fault, 100);
+    }
+
+    // ── System info test ───────────────────────────────────────
+
+    #[test]
+    fn read_system_info_does_not_panic() {
+        let info = read_system_info();
+        // On Linux these should be populated, on other platforms "unknown"
+        assert!(!info.cpu_model.is_empty());
+        assert!(!info.kernel.is_empty());
+        assert!(info.cores > 0);
+    }
+
+    // ── is_zero_u64 serde helper ───────────────────────────────
+
+    #[test]
+    fn is_zero_u64_correct() {
+        assert!(is_zero_u64(&0));
+        assert!(!is_zero_u64(&1));
+        assert!(!is_zero_u64(&u64::MAX));
+    }
+
+    // ── SamplePeriods serde ────────────────────────────────────
+
+    #[test]
+    fn sample_periods_defaults_for_missing_fields() {
+        // Old format without page_fault_maj/cpu_migration/alignment_fault
+        let json = r#"{"cycles":50000,"l1d_miss":100,"llc_miss":1,"branch_miss":1,"dtlb_miss":1}"#;
+        let sp: SamplePeriods = serde_json::from_str(json).unwrap();
+        assert_eq!(sp.cycles, 50000);
+        assert_eq!(sp.ibs_op, 0); // #[serde(default)]
+        assert_eq!(sp.page_fault_maj, 1); // default_period_one
+        assert_eq!(sp.cpu_migration, 1);
+        assert_eq!(sp.alignment_fault, 1);
+    }
+}
