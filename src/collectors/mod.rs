@@ -7,18 +7,11 @@
 
 pub mod cpu;
 pub mod memory;
-pub mod cache;
-pub mod threads;
 pub mod thread_cpu;
 pub mod io;
 #[cfg(feature = "jemalloc")]
 pub mod jemalloc;
-pub mod perf;
 pub mod offcpu;
-
-// New improved collectors using proven crates
-pub mod sysinfo_cpu;
-pub mod sysinfo_threads;
 pub mod pprof;
 
 use crate::ProfilerConfig;
