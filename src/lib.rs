@@ -21,7 +21,6 @@ pub mod pmu;
 #[allow(unused)]
 pub mod correlation;
 pub mod analysis;
-pub mod report;
 #[cfg(feature = "tui")]
 pub mod tui;
 

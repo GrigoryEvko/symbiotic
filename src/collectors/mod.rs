@@ -11,11 +11,8 @@ pub mod cache;
 pub mod threads;
 pub mod thread_cpu;
 pub mod io;
-pub mod allocator;
 #[cfg(feature = "jemalloc")]
 pub mod jemalloc;
-#[cfg(feature = "jemalloc")]
-pub mod jemalloc_stats;
 pub mod perf;
 pub mod offcpu;
 

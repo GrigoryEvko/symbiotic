@@ -7,68 +7,14 @@ use std::time::Instant;
 pub struct JemallocCollector {
     last_allocated: Option<u64>,
     last_time: Option<Instant>,
-    #[cfg(feature = "jemalloc")]
-    prof_enabled: bool,
 }
 
 impl JemallocCollector {
     pub fn new() -> Result<Self, String> {
-        #[cfg(feature = "jemalloc")]
-        {
-            // Check if profiling is available
-            let prof_enabled = jemalloc_pprof::PROF_CTL.is_some();
-            Ok(Self {
-                last_allocated: None,
-                last_time: None,
-                prof_enabled,
-            })
-        }
-
-        #[cfg(not(feature = "jemalloc"))]
         Ok(Self {
             last_allocated: None,
             last_time: None,
         })
-    }
-
-    #[cfg(feature = "jemalloc")]
-    pub async fn dump_heap_profile(&self) -> Result<Vec<u8>, String> {
-        if !self.prof_enabled {
-            return Err("jemalloc profiling not enabled".to_string());
-        }
-
-        let prof_ctl = jemalloc_pprof::PROF_CTL
-            .as_ref()
-            .ok_or("jemalloc profiling not available")?;
-
-        let mut prof_ctl = prof_ctl.lock().await;
-        if !prof_ctl.activated() {
-            return Err("jemalloc profiling not activated".to_string());
-        }
-
-        prof_ctl
-            .dump_pprof()
-            .map_err(|e| format!("Failed to dump profile: {}", e))
-    }
-
-    #[cfg(feature = "jemalloc")]
-    pub async fn dump_flamegraph(&self) -> Result<Vec<u8>, String> {
-        if !self.prof_enabled {
-            return Err("jemalloc profiling not enabled".to_string());
-        }
-
-        let prof_ctl = jemalloc_pprof::PROF_CTL
-            .as_ref()
-            .ok_or("jemalloc profiling not available")?;
-
-        let mut prof_ctl = prof_ctl.lock().await;
-        if !prof_ctl.activated() {
-            return Err("jemalloc profiling not activated".to_string());
-        }
-
-        prof_ctl
-            .dump_flamegraph()
-            .map_err(|e| format!("Failed to dump flamegraph: {}", e))
     }
 }
 
@@ -170,24 +116,3 @@ impl Collector for JemallocCollector {
     }
 }
 
-/// Get hot allocation functions from heap profile
-#[cfg(feature = "jemalloc")]
-pub async fn get_allocation_hotspots(_top_n: usize) -> Result<Vec<(String, u64)>, String> {
-    // This would parse the pprof data to extract top allocation sites
-    // For now, return empty as this requires parsing the protobuf
-    Ok(vec![])
-}
-
-/// Enable jemalloc profiling at runtime
-#[cfg(feature = "jemalloc")]
-pub async fn enable_heap_profiling() -> Result<(), String> {
-    jemalloc_pprof::activate_jemalloc_profiling().await;
-    Ok(())
-}
-
-/// Disable jemalloc profiling at runtime
-#[cfg(feature = "jemalloc")]
-pub async fn disable_heap_profiling() -> Result<(), String> {
-    jemalloc_pprof::deactivate_jemalloc_profiling().await;
-    Ok(())
-}

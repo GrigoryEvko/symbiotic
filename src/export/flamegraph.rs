@@ -92,7 +92,7 @@ pub fn generate_svg(tree: &RegionNode, metric: FlamegraphMetric) -> Result<Vec<u
     let folded = generate_folded_stacks(tree, metric);
 
     let mut opts = inferno::flamegraph::Options::default();
-    opts.title = Some(format!("symbiotic flamegraph ({:?})", metric));
+    opts.title = format!("symbiotic flamegraph ({:?})", metric);
     opts.count_name = match metric {
         FlamegraphMetric::Cycles => "cycles".to_string(),
         FlamegraphMetric::Instructions => "instructions".to_string(),
@@ -104,8 +104,8 @@ pub fn generate_svg(tree: &RegionNode, metric: FlamegraphMetric) -> Result<Vec<u
     opts.min_width = 0.1;
 
     // Build IPC color map for each region
-    let color_map = build_ipc_color_map(tree);
-    opts.palette_map = Some(color_map);
+    let mut color_map = build_ipc_color_map(tree);
+    opts.palette_map = Some(&mut color_map);
 
     let mut svg_bytes = Vec::new();
     inferno::flamegraph::from_reader(
@@ -149,7 +149,7 @@ fn collect_ipc_colors(node: &RegionNode, map: &mut inferno::flamegraph::color::P
 /// 2.0-3.0: yellow → green
 /// 3.0+: bright green
 #[cfg(feature = "flamegraph")]
-fn ipc_to_color(ipc: f64) -> (u8, u8, u8) {
+fn ipc_to_color(ipc: f64) -> inferno::flamegraph::color::Color {
     let t = (ipc / 3.0).clamp(0.0, 1.0);
 
     // Linear interpolation: red(200,50,50) → green(50,200,50)
@@ -157,7 +157,7 @@ fn ipc_to_color(ipc: f64) -> (u8, u8, u8) {
     let g = (50.0 + 150.0 * t) as u8;
     let b = 50u8;
 
-    (r, g, b)
+    inferno::flamegraph::color::Color { r, g, b }
 }
 
 /// Generate a differential flamegraph comparing baseline vs current.
@@ -174,7 +174,7 @@ pub fn generate_diff_svg(
     let current_folded = generate_folded_stacks(current_tree, metric);
 
     let mut opts = inferno::flamegraph::Options::default();
-    opts.title = Some("symbiotic differential flamegraph".to_string());
+    opts.title = "symbiotic differential flamegraph".to_string();
     opts.count_name = "cycles".to_string();
     opts.min_width = 0.1;
 
