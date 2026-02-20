@@ -84,6 +84,8 @@ enum MetadataNode {
     },
     DILexicalBlockFile {
         scope_id: u32,
+        /// Own file reference (for macro expansions / discriminator blocks)
+        file_id: Option<u32>,
     },
 }
 
@@ -209,11 +211,12 @@ fn parse_di_lexical_block(line: &str) -> Option<MetadataNode> {
     })
 }
 
-/// Parse `!DILexicalBlockFile(...scope: !S...)`.
+/// Parse `!DILexicalBlockFile(...scope: !S...[, file: !F])`.
 fn parse_di_lexical_block_file(line: &str) -> Option<MetadataNode> {
     let content = extract_parens(line, "!DILexicalBlockFile(")?;
     Some(MetadataNode::DILexicalBlockFile {
         scope_id: extract_named_ref(content, "scope")?,
+        file_id: extract_named_ref(content, "file"),
     })
 }
 
@@ -356,8 +359,9 @@ fn extract_functions(lines: &[&str], metadata: &HashMap<u32, MetadataNode>) -> V
 ///
 /// A continuation line starts with a keyword that cannot begin a new instruction.
 fn is_continuation_line(trimmed: &str) -> bool {
+    // Keywords that are ALWAYS followed by a space in continuation context
     const CONTINUATION_KEYWORDS: &[&str] = &[
-        "to ", "unwind ", "catch ", "filter ", "cleanup",
+        "to ", "unwind ", "catch ", "filter ",
     ];
 
     // If it starts with a `%var = ...`, it's a new instruction
@@ -365,9 +369,22 @@ fn is_continuation_line(trimmed: &str) -> bool {
         return false;
     }
 
-    // Check for known continuation keywords
+    // Check for known continuation keywords (all require trailing space)
     for kw in CONTINUATION_KEYWORDS {
         if trimmed.starts_with(kw) {
+            return true;
+        }
+    }
+
+    // `cleanup` as a landingpad clause -- exact keyword or followed by non-alpha
+    // (distinguishes from `cleanupret`/`cleanuppad` which are real instructions)
+    if trimmed.starts_with("cleanup") {
+        let rest = &trimmed["cleanup".len()..];
+        if rest.is_empty()
+            || rest.starts_with(',')
+            || rest.starts_with(';')
+            || rest.starts_with(' ')
+        {
             return true;
         }
     }
@@ -379,8 +396,22 @@ fn is_continuation_line(trimmed: &str) -> bool {
         return true;
     }
 
-    // Closing bracket for switch/phi (rare on its own line)
-    if trimmed == "]" || trimmed == "]," {
+    // Closing bracket for switch/phi — may have trailing metadata or comma
+    // Patterns: `]`, `],`, `], !dbg !99`, `] ;comment`
+    if trimmed.starts_with(']') {
+        return true;
+    }
+
+    // Multi-line phi incoming values: `[ %val, %bb ]` or `[ %val, %bb ],`
+    if trimmed.starts_with('[') && trimmed.contains(", %") {
+        return true;
+    }
+
+    // Additional switch case types: i16, i1, etc.
+    if trimmed.starts_with("i16 ") && trimmed.contains(", label ") {
+        return true;
+    }
+    if trimmed.starts_with("i1 ") && trimmed.contains(", label ") {
         return true;
     }
 
@@ -751,7 +782,7 @@ fn resolve_function_name(scope_id: u32, metadata: &HashMap<u32, MetadataNode>) -
             MetadataNode::DILexicalBlock { scope_id, .. } => {
                 current = *scope_id;
             }
-            MetadataNode::DILexicalBlockFile { scope_id } => {
+            MetadataNode::DILexicalBlockFile { scope_id, .. } => {
                 current = *scope_id;
             }
             _ => return None,
@@ -780,7 +811,13 @@ fn resolve_file_from_scope(scope_id: u32, metadata: &HashMap<u32, MetadataNode>)
                 }
                 current = *scope_id;
             }
-            MetadataNode::DILexicalBlockFile { scope_id } => {
+            MetadataNode::DILexicalBlockFile { scope_id, file_id } => {
+                // If the block file has its own file, use it directly
+                if let Some(fid) = file_id {
+                    if let Some(path) = resolve_file(*fid, metadata) {
+                        return Some(path);
+                    }
+                }
                 current = *scope_id;
             }
             _ => return None,
@@ -1369,5 +1406,465 @@ define void @foo() !dbg !1 {
         // The load's scope is !4 (lexical block) which has file: !3 (macro_expansion.rs)
         assert_eq!(insn.source_file.as_deref(), Some("/proj/src/macro_expansion.rs"));
         assert_eq!(insn.source_line, Some(55));
+    }
+
+    // ── DILexicalBlockFile with file override ────────────────────────────
+
+    #[test]
+    fn lexical_block_file_with_own_file() {
+        let ir = r#"
+define void @bar() !dbg !1 {
+  %0 = load i32, ptr null, !dbg !6
+  ret void
+}
+!1 = distinct !DISubprogram(name: "bar", file: !2, line: 1)
+!2 = !DIFile(filename: "src/main.rs", directory: "/proj")
+!3 = !DIFile(filename: "src/generated.rs", directory: "/proj")
+!4 = !DILexicalBlock(scope: !1, file: !2, line: 10, column: 1)
+!5 = !DILexicalBlockFile(scope: !4, file: !3, discriminator: 0)
+!6 = !DILocation(line: 42, column: 5, scope: !5)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        let insn = &funcs[0].instructions[0];
+        // Scope chain: !6 -> !5 (DILexicalBlockFile with file !3)
+        assert_eq!(insn.source_file.as_deref(), Some("/proj/src/generated.rs"));
+        assert_eq!(insn.source_line, Some(42));
+    }
+
+    // ── Continuation line edge cases ────────────────────────────────────
+
+    #[test]
+    fn cleanupret_is_not_continuation() {
+        assert!(!is_continuation_line("cleanupret from %pad unwind to caller"));
+        assert!(!is_continuation_line("cleanuppad within none []"));
+    }
+
+    #[test]
+    fn cleanup_clause_is_continuation() {
+        assert!(is_continuation_line("cleanup"));
+        assert!(is_continuation_line("cleanup, !dbg !99"));
+    }
+
+    #[test]
+    fn closing_bracket_with_metadata_is_continuation() {
+        assert!(is_continuation_line("], !dbg !99"));
+        assert!(is_continuation_line("]"));
+        assert!(is_continuation_line("],"));
+        assert!(is_continuation_line("] ; end of switch"));
+    }
+
+    #[test]
+    fn phi_incoming_value_is_continuation() {
+        assert!(is_continuation_line("[ %val1, %bb1 ],"));
+        assert!(is_continuation_line("[ %val2, %bb2 ]"));
+    }
+
+    #[test]
+    fn switch_case_types_are_continuation() {
+        assert!(is_continuation_line("i32 0, label %bb0"));
+        assert!(is_continuation_line("i64 42, label %bb42"));
+        assert!(is_continuation_line("i8 255, label %bb255"));
+        assert!(is_continuation_line("i16 1000, label %bb1000"));
+        assert!(is_continuation_line("i1 true, label %bb_true"));
+    }
+
+    // ── Additional opcode coverage ───────────────────────────────────────
+
+    #[test]
+    fn opcode_atomicrmw() {
+        assert_eq!(
+            extract_opcode("%old = atomicrmw add ptr %p, i32 1 seq_cst").unwrap(),
+            "atomicrmw"
+        );
+    }
+
+    #[test]
+    fn opcode_cmpxchg() {
+        assert_eq!(
+            extract_opcode("%res = cmpxchg ptr %p, i32 %old, i32 %new seq_cst acquire").unwrap(),
+            "cmpxchg"
+        );
+    }
+
+    #[test]
+    fn opcode_fence() {
+        assert_eq!(extract_opcode("fence acquire").unwrap(), "fence");
+        assert_eq!(
+            extract_opcode("fence syncscope(\"singlethread\") seq_cst").unwrap(),
+            "fence"
+        );
+    }
+
+    #[test]
+    fn opcode_extractvalue() {
+        assert_eq!(
+            extract_opcode("%v = extractvalue {i32, i32} %agg, 0").unwrap(),
+            "extractvalue"
+        );
+    }
+
+    #[test]
+    fn opcode_insertvalue() {
+        assert_eq!(
+            extract_opcode("%v = insertvalue {i32, i32} undef, i32 %val, 0").unwrap(),
+            "insertvalue"
+        );
+    }
+
+    #[test]
+    fn opcode_shufflevector() {
+        assert_eq!(
+            extract_opcode(
+                "%v = shufflevector <4 x i32> %a, <4 x i32> %b, <4 x i32> zeroinitializer"
+            )
+            .unwrap(),
+            "shufflevector"
+        );
+    }
+
+    #[test]
+    fn opcode_select() {
+        assert_eq!(
+            extract_opcode("%v = select i1 %cond, i32 %a, i32 %b").unwrap(),
+            "select"
+        );
+    }
+
+    #[test]
+    fn opcode_freeze() {
+        assert_eq!(extract_opcode("%v = freeze i32 %val").unwrap(), "freeze");
+    }
+
+    #[test]
+    fn opcode_unreachable() {
+        assert_eq!(extract_opcode("unreachable").unwrap(), "unreachable");
+    }
+
+    #[test]
+    fn opcode_switch() {
+        assert_eq!(
+            extract_opcode("switch i32 %val, label %default [").unwrap(),
+            "switch"
+        );
+    }
+
+    #[test]
+    fn opcode_catchswitch() {
+        assert_eq!(
+            extract_opcode("catchswitch within none [label %handler] unwind to caller").unwrap(),
+            "catchswitch"
+        );
+    }
+
+    #[test]
+    fn opcode_catchret() {
+        assert_eq!(
+            extract_opcode("catchret from %pad to label %dest").unwrap(),
+            "catchret"
+        );
+    }
+
+    #[test]
+    fn opcode_cleanupret() {
+        assert_eq!(
+            extract_opcode("cleanupret from %pad unwind label %dest").unwrap(),
+            "cleanupret"
+        );
+    }
+
+    #[test]
+    fn opcode_callbr() {
+        assert_eq!(
+            extract_opcode("callbr void asm sideeffect \"nop\", \"\"()").unwrap(),
+            "callbr"
+        );
+    }
+
+    #[test]
+    fn opcode_indirectbr() {
+        assert_eq!(
+            extract_opcode("indirectbr ptr %addr, [label %bb1, label %bb2]").unwrap(),
+            "indirectbr"
+        );
+    }
+
+    #[test]
+    fn opcode_va_arg() {
+        assert_eq!(extract_opcode("%v = va_arg ptr %ap, i32").unwrap(), "va_arg");
+    }
+
+    // ── Function linkage types ──────────────────────────────────────────
+
+    #[test]
+    fn function_with_linkonce_odr() {
+        let ir = r#"
+define linkonce_odr void @_ZN3foo3bar17habcdef0123456789E() !dbg !1 {
+  ret void, !dbg !3
+}
+!1 = distinct !DISubprogram(name: "bar", file: !2, line: 5)
+!2 = !DIFile(filename: "foo.rs", directory: "/src")
+!3 = !DILocation(line: 6, column: 1, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].mangled_name, "_ZN3foo3bar17habcdef0123456789E");
+    }
+
+    #[test]
+    fn function_with_internal_linkage() {
+        let ir = r#"
+define internal void @_ZN7private4func17h0000000000000001E() !dbg !1 {
+  ret void, !dbg !3
+}
+!1 = distinct !DISubprogram(name: "func", file: !2, line: 1)
+!2 = !DIFile(filename: "lib.rs", directory: "/src")
+!3 = !DILocation(line: 2, column: 1, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].mangled_name, "_ZN7private4func17h0000000000000001E");
+    }
+
+    #[test]
+    fn function_with_private_linkage() {
+        let ir = r#"
+define private void @helper() !dbg !1 {
+  ret void, !dbg !3
+}
+!1 = distinct !DISubprogram(name: "helper", file: !2, line: 1)
+!2 = !DIFile(filename: "lib.rs", directory: "/src")
+!3 = !DILocation(line: 2, column: 1, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].mangled_name, "helper");
+    }
+
+    // ── Multi-level inline chain ──────────────────────────────────────
+
+    #[test]
+    fn three_level_inline_chain() {
+        let ir = r#"
+define void @outer() !dbg !1 {
+  %0 = add i32 1, 2, !dbg !10
+  ret void
+}
+!1 = distinct !DISubprogram(name: "outer", file: !2, line: 1)
+!2 = !DIFile(filename: "src/lib.rs", directory: "/proj")
+!3 = distinct !DISubprogram(name: "middle", file: !2, line: 20)
+!4 = distinct !DISubprogram(name: "inner", file: !5, line: 50)
+!5 = !DIFile(filename: "src/util.rs", directory: "/proj")
+!10 = !DILocation(line: 55, column: 3, scope: !4, inlinedAt: !11)
+!11 = !DILocation(line: 25, column: 7, scope: !3, inlinedAt: !12)
+!12 = !DILocation(line: 5, column: 10, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        let insn = &funcs[0].instructions[0];
+
+        // Primary location is the innermost (inner at line 55)
+        assert_eq!(insn.source_line, Some(55));
+        assert_eq!(insn.source_col, Some(3));
+        assert_eq!(insn.source_file.as_deref(), Some("/proj/src/util.rs"));
+
+        // Inline stack: outermost first [outer, middle, inner]
+        assert_eq!(insn.inline_stack.len(), 3,
+            "3-deep inline chain, got {:?}", insn.inline_stack);
+        assert!(insn.inline_stack[0].function.contains("outer"));
+        assert_eq!(insn.inline_stack[0].line, 5);
+        assert!(insn.inline_stack[1].function.contains("middle"));
+        assert_eq!(insn.inline_stack[1].line, 25);
+        assert!(insn.inline_stack[2].function.contains("inner"));
+        assert_eq!(insn.inline_stack[2].line, 55);
+    }
+
+    // ── Switch statement with multi-line cases ────────────────────────
+
+    #[test]
+    fn switch_multiline_joined() {
+        let ir = r#"
+define void @switcher(i32 %val) !dbg !1 {
+entry:
+  switch i32 %val, label %default [
+    i32 0, label %bb0
+    i32 1, label %bb1
+    i32 2, label %bb2
+  ], !dbg !3
+
+default:
+  ret void, !dbg !4
+bb0:
+  ret void, !dbg !5
+bb1:
+  ret void, !dbg !6
+bb2:
+  ret void, !dbg !7
+}
+!1 = distinct !DISubprogram(name: "switcher", file: !2, line: 1)
+!2 = !DIFile(filename: "sw.rs", directory: "/proj")
+!3 = !DILocation(line: 5, column: 3, scope: !1)
+!4 = !DILocation(line: 10, column: 3, scope: !1)
+!5 = !DILocation(line: 11, column: 3, scope: !1)
+!6 = !DILocation(line: 12, column: 3, scope: !1)
+!7 = !DILocation(line: 13, column: 3, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        let f = &funcs[0];
+
+        let switch_insn = f.instructions.iter()
+            .find(|i| i.opcode == "switch")
+            .expect("should find switch instruction");
+        assert_eq!(switch_insn.source_line, Some(5),
+            "switch source line should come from !dbg !3, got {:?}",
+            switch_insn.source_line);
+    }
+
+    // ── Invoke with continuation (to/unwind on next line) ───────────
+
+    #[test]
+    fn invoke_continuation_preserves_dbg() {
+        let ir = r#"
+define void @invoker() personality ptr @__gxx_personality_v0 !dbg !1 {
+entry:
+  %0 = invoke i32 @callee()
+    to label %ok unwind label %err, !dbg !3
+ok:
+  ret void, !dbg !4
+err:
+  %1 = landingpad { ptr, i32 }
+    catch ptr null, !dbg !5
+  resume { ptr, i32 } %1, !dbg !6
+}
+declare i32 @callee()
+declare i32 @__gxx_personality_v0(...)
+!1 = distinct !DISubprogram(name: "invoker", file: !2, line: 1)
+!2 = !DIFile(filename: "inv.rs", directory: "/proj")
+!3 = !DILocation(line: 10, column: 5, scope: !1)
+!4 = !DILocation(line: 11, column: 5, scope: !1)
+!5 = !DILocation(line: 12, column: 5, scope: !1)
+!6 = !DILocation(line: 13, column: 5, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        let f = &funcs[0];
+
+        let invoke = f.instructions.iter()
+            .find(|i| i.opcode == "invoke")
+            .expect("should find invoke");
+        assert_eq!(invoke.source_line, Some(10),
+            "invoke should get !dbg from continuation line");
+
+        let lp = f.instructions.iter()
+            .find(|i| i.opcode == "landingpad")
+            .expect("should find landingpad");
+        assert_eq!(lp.source_line, Some(12),
+            "landingpad should get !dbg from catch continuation");
+
+        let resume = f.instructions.iter()
+            .find(|i| i.opcode == "resume")
+            .expect("should find resume");
+        assert_eq!(resume.source_line, Some(13));
+    }
+
+    // ── Edge case: dbg on define line resolves through DISubprogram ──
+
+    #[test]
+    fn define_dbg_resolves_through_subprogram() {
+        let ir = r#"
+define void @foo() !dbg !1 {
+  ret void, !dbg !3
+}
+!1 = distinct !DISubprogram(name: "foo", file: !2, line: 42, scopeLine: 42)
+!2 = !DIFile(filename: "test.rs", directory: "/home")
+!3 = !DILocation(line: 43, column: 1, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs[0].source_file.as_deref(), Some("/home/test.rs"));
+        assert_eq!(funcs[0].start_line, Some(42));
+    }
+
+    // ── Edge case: quoted function name with special characters ──────
+
+    #[test]
+    fn quoted_name_with_special_chars() {
+        let ir = r#"
+define void @"_ZN3std2io5Write5write17h.special"() !dbg !1 {
+  ret void, !dbg !3
+}
+!1 = distinct !DISubprogram(name: "write", file: !2, line: 1)
+!2 = !DIFile(filename: "io.rs", directory: "/std")
+!3 = !DILocation(line: 2, column: 1, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].mangled_name, "_ZN3std2io5Write5write17h.special");
+    }
+
+    // ── Edge case: function without !dbg on define line ─────────────
+
+    #[test]
+    fn function_without_dbg() {
+        let ir = r#"define void @no_debug() {
+  ret void
+}
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].mangled_name, "no_debug");
+        assert!(funcs[0].source_file.is_none());
+        assert!(funcs[0].start_line.is_none());
+    }
+
+    // ── Edge case: multiple functions not swallowed ──────────────────
+
+    #[test]
+    fn multiple_functions_independent() {
+        let ir = r#"
+define void @first() !dbg !1 {
+  ret void, !dbg !3
+}
+
+define void @second() !dbg !4 {
+  %0 = add i32 1, 2, !dbg !6
+  ret void, !dbg !7
+}
+!1 = distinct !DISubprogram(name: "first", file: !2, line: 1)
+!2 = !DIFile(filename: "test.rs", directory: "/proj")
+!3 = !DILocation(line: 2, column: 1, scope: !1)
+!4 = distinct !DISubprogram(name: "second", file: !2, line: 10)
+!6 = !DILocation(line: 11, column: 5, scope: !4)
+!7 = !DILocation(line: 12, column: 1, scope: !4)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs.len(), 2);
+        assert_eq!(funcs[0].mangled_name, "first");
+        assert_eq!(funcs[0].start_line, Some(1));
+        assert_eq!(funcs[1].mangled_name, "second");
+        assert_eq!(funcs[1].start_line, Some(10));
+        assert_eq!(funcs[1].instructions.len(), 2);
+    }
+
+    // ── Continuation: %var = ... should NOT be continuation ─────────
+
+    #[test]
+    fn assignment_not_false_continuation() {
+        assert!(!is_continuation_line("%to_var = add i32 1, 2"));
+    }
+
+    // ── is_label edge cases ─────────────────────────────────────────────
+
+    #[test]
+    fn label_with_dots() {
+        assert!(is_label(".Ltmp0:"));
+        assert!(is_label("bb.exit:"));
+    }
+
+    #[test]
+    fn label_numeric() {
+        assert!(is_label("42:"));
+        assert!(is_label("0:"));
+    }
+
+    #[test]
+    fn store_not_label() {
+        assert!(!is_label("store i64 %5, ptr %self, align 8, !dbg !27"));
     }
 }
