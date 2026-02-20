@@ -1,11 +1,19 @@
-//! Performance profiling for Polars benchmarks
+//! Symbiotic — a self-awareness layer for Rust applications.
 //!
-//! This crate collects process-specific performance metrics:
-//! - Process CPU time and usage
-//! - Process memory (RSS, virtual, heap, stack)
-//! - Page faults and allocator statistics
-//! - Thread pool metrics
-//! - Hardware performance counters (optional)
+//! Embed `symbiotic` into your program and it gains the ability to
+//! introspect itself: hardware counters, kernel events, memory,
+//! threads, and per-function attribution — all without external tools.
+//!
+//! ```rust,ignore
+//! use symbiotic::region;
+//!
+//! fn main() {
+//!     symbiotic::init();
+//!     let profiler = symbiotic::BenchProfiler::start("my_app");
+//!     region!("work", { do_stuff(); });
+//!     // report auto-generated on drop
+//! }
+//! ```
 
 use tracing_subscriber::{layer::SubscriberExt, Registry};
 
@@ -18,7 +26,6 @@ pub mod bench_integration;
 // eBPF kernel-side intelligence (real implementation with aya)
 pub mod ebpf;
 pub mod pmu;
-#[allow(unused)]
 pub mod correlation;
 pub mod analysis;
 #[cfg(feature = "tui")]
