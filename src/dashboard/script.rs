@@ -1585,6 +1585,10 @@ pub const JS_ASSEMBLY: &str = r#"
   function esc(s) {
     return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
   }
+  // Escape for use inside HTML attribute values (also escapes quotes)
+  function escAttr(s) {
+    return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
   function heatBg(heat) {
     if (heat <= 0) return 'transparent';
     var r = Math.round(255 * Math.min(1, heat * 1.8));
@@ -1601,18 +1605,24 @@ pub const JS_ASSEMBLY: &str = r#"
     return t;
   }
 
-  // ── Populate function dropdown ───────────────────────────
+  // ── Precompute per-function cycle counts ─────────────────
+  var funcCycles = funcs.map(function(fn) {
+    if (useBundle) return sumCycles(fn.line_samples);
+    return getCycles(fn.total_samples);
+  });
+
+  // ── Populate function dropdown (sorted by cycles desc) ──
+  // Build index array and sort by descending cycle count
+  var sortedIdxs = funcs.map(function(_, i) { return i; });
+  sortedIdxs.sort(function(a, b) { return funcCycles[b] - funcCycles[a]; });
+
   funcSel.innerHTML = '';
-  funcs.forEach(function(fn, i) {
+  sortedIdxs.forEach(function(i) {
+    var fn = funcs[i];
     var opt = document.createElement('option');
     opt.value = i;
     var name = fn.name || '';
-    var cyc = 0;
-    if (useBundle) {
-      cyc = sumCycles(fn.line_samples);
-    } else {
-      cyc = getCycles(fn.total_samples);
-    }
+    var cyc = funcCycles[i];
     opt.textContent = name + (cyc > 0 ? ' (' + fmtK(cyc) + ' cy)' : '');
     funcSel.appendChild(opt);
   });
@@ -1632,6 +1642,7 @@ pub const JS_ASSEMBLY: &str = r#"
       renderAsmBundle(fn);
       renderIrBundle(fn);
       renderMirBundle(fn);
+      setupScrollSync();
     } else {
       renderSrcLegacy(fn);
       renderAsmLegacy(fn);
@@ -1651,8 +1662,10 @@ pub const JS_ASSEMBLY: &str = r#"
 
     var srcLvl = fn.source;
     var lineSamples = fn.line_samples || {};
+    // Pre-computed heat map from SourceLevel (0.0-1.0 per line, relative to hottest)
+    var preHeat = (srcLvl && srcLvl.heat) ? srcLvl.heat : null;
 
-    // Compute max cycles for heat
+    // Compute max cycles for heat fallback (when preHeat unavailable)
     var maxCy = 0;
     for (var k in lineSamples) {
       var c = getCycles(lineSamples[k]);
@@ -1684,6 +1697,13 @@ pub const JS_ASSEMBLY: &str = r#"
       return;
     }
 
+    // Helper: get heat for a line, preferring pre-computed heat map from bundle
+    function lineHeat(ln) {
+      if (preHeat && preHeat[ln] !== undefined) return +preHeat[ln];
+      var cy = getCycles(lineSamples[ln]);
+      return maxCy > 0 ? cy / maxCy : 0;
+    }
+
     var html = '<table style="border-collapse:collapse;width:100%">';
 
     if (src && src.lines) {
@@ -1692,7 +1712,7 @@ pub const JS_ASSEMBLY: &str = r#"
       lineKeys.forEach(function(ln) {
         var txt = src.lines[ln] || '';
         var cy = getCycles(lineSamples[ln]);
-        var heat = maxCy > 0 ? cy / maxCy : 0;
+        var heat = lineHeat(ln);
         html += '<tr class="ml-src-line" data-line="' + ln + '" style="background:' + heatBg(heat) + '">';
         html += '<td style="width:42px;text-align:right;padding:0 6px 0 2px;color:#5b595c;user-select:none;font-size:11px">' + ln + '</td>';
         html += '<td style="width:52px;text-align:right;padding:0 6px;font-size:10px;color:' + (cy > 0 ? '#ff6188' : 'transparent') + '">' + (cy > 0 ? fmtK(cy) : '') + '</td>';
@@ -1709,7 +1729,7 @@ pub const JS_ASSEMBLY: &str = r#"
       for (var ln = minL; ln <= maxL; ln++) {
         var txt = lines[ln - 1] || '';
         var cy = getCycles(lineSamples[ln]);
-        var heat = maxCy > 0 ? cy / maxCy : 0;
+        var heat = lineHeat(ln);
         html += '<tr class="ml-src-line" data-line="' + ln + '" style="background:' + heatBg(heat) + '">';
         html += '<td style="width:42px;text-align:right;padding:0 6px 0 2px;color:#5b595c;user-select:none;font-size:11px">' + ln + '</td>';
         html += '<td style="width:52px;text-align:right;padding:0 6px;font-size:10px;color:' + (cy > 0 ? '#ff6188' : 'transparent') + '">' + (cy > 0 ? fmtK(cy) : '') + '</td>';
@@ -1720,7 +1740,7 @@ pub const JS_ASSEMBLY: &str = r#"
       var sampleKeys = Object.keys(lineSamples).map(Number).sort(function(a,b){return a-b;});
       sampleKeys.forEach(function(ln) {
         var cy = getCycles(lineSamples[ln]);
-        var heat = maxCy > 0 ? cy / maxCy : 0;
+        var heat = lineHeat(ln);
         html += '<tr class="ml-src-line" data-line="' + ln + '" style="background:' + heatBg(heat) + '">';
         html += '<td style="width:42px;text-align:right;padding:0 6px;color:#5b595c;font-size:11px">' + ln + '</td>';
         html += '<td style="width:52px;text-align:right;padding:0 6px;font-size:10px;color:#ff6188">' + fmtK(cy) + '</td>';
@@ -1862,8 +1882,8 @@ pub const JS_ASSEMBLY: &str = r#"
         var depth = insn.inline_stack.length;
         var tip = insn.inline_stack.map(function(f) {
           return f.function + ' at ' + f.file + ':' + f.line;
-        }).join(' \\u2190 ');
-        inlineTag = ' <span style="color:#ffd866;font-size:9px" title="' + esc(tip) + '">[inline x' + depth + ']</span>';
+        }).join(' \u2190 ');
+        inlineTag = ' <span style="color:#ffd866;font-size:9px" title="' + escAttr(tip) + '">[inline x' + depth + ']</span>';
       }
 
       html += '<td style="padding:0 4px;white-space:pre;overflow:hidden;text-overflow:ellipsis">' + colored + inlineTag + '</td></tr>';
@@ -2086,6 +2106,67 @@ pub const JS_ASSEMBLY: &str = r#"
   }
 
   // ═══════════════════════════════════════════════════════════
+  // SCROLL SYNCHRONIZATION (bundle mode)
+  // When scrolling the source pane, gently sync related panes.
+  // ═══════════════════════════════════════════════════════════
+
+  var syncTimer = null;
+  var syncing = false; // prevent recursive sync
+
+  function setupScrollSync() {
+    var srcBody = document.getElementById('ml-body-src');
+    if (!srcBody) return;
+
+    srcBody.addEventListener('scroll', function() {
+      if (syncing || !curLinks) return;
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(function() {
+        syncFromSource(srcBody);
+      }, 120);
+    });
+  }
+
+  function syncFromSource(srcBody) {
+    // Find the source line visible near the vertical center of the pane
+    var rows = srcBody.querySelectorAll('.ml-src-line');
+    if (rows.length === 0) return;
+    var center = srcBody.scrollTop + srcBody.clientHeight / 2;
+    var closestRow = null;
+    var closestDist = Infinity;
+    for (var i = 0; i < rows.length; i++) {
+      var d = Math.abs(rows[i].offsetTop + rows[i].offsetHeight / 2 - center);
+      if (d < closestDist) { closestDist = d; closestRow = rows[i]; }
+    }
+    if (!closestRow) return;
+    var ln = parseInt(closestRow.getAttribute('data-line'));
+    if (!ln || ln <= 0) return;
+
+    syncing = true;
+
+    // Scroll IR pane to first instruction with matching source line
+    scrollPaneToSrcLine('ml-body-ir', 'ml-ir-insn', ln);
+    scrollPaneToSrcLine('ml-body-asm', 'ml-asm-insn', ln);
+    scrollPaneToSrcLine('ml-body-mir', 'ml-mir-stmt', ln);
+
+    setTimeout(function() { syncing = false; }, 50);
+  }
+
+  function scrollPaneToSrcLine(bodyId, cls, srcLn) {
+    var body = document.getElementById(bodyId);
+    if (!body) return;
+    var rows = body.querySelectorAll('.' + cls);
+    for (var i = 0; i < rows.length; i++) {
+      var rl = parseInt(rows[i].getAttribute('data-srcline'));
+      if (rl === srcLn) {
+        // Scroll so this row is roughly centered, without animation to avoid jank
+        var rowTop = rows[i].offsetTop;
+        body.scrollTop = rowTop - body.clientHeight / 2 + rows[i].offsetHeight / 2;
+        return;
+      }
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════
   // LEGACY MODE: FunctionAsm-only rendering (no bundle)
   // ═══════════════════════════════════════════════════════════
 
@@ -2208,10 +2289,14 @@ pub const JS_ASSEMBLY: &str = r#"
     body.querySelectorAll('.ml-asm-insn').forEach(function(row) {
       row.style.cursor = 'pointer';
       row.addEventListener('click', function() {
+        clearAllHighlights();
+        var idx = parseInt(this.getAttribute('data-idx'));
         var srcLn = parseInt(this.getAttribute('data-srcline'));
+        // Always highlight the clicked instruction
+        hlSet('ml-body-asm', 'ml-asm-insn', 'data-idx', [idx]);
         if (srcLn > 0) {
-          clearAllHighlights();
           hlSet('ml-body-src', 'ml-src-line', 'data-line', [srcLn]);
+          // Also highlight all ASM instructions from the same source line
           hlSet('ml-body-asm', 'ml-asm-insn', 'data-srcline', [srcLn]);
         }
       });
@@ -2246,9 +2331,13 @@ pub const JS_ASSEMBLY: &str = r#"
       var hidden = el.style.display === 'none';
       el.style.display = hidden ? 'flex' : 'none';
       this.classList.toggle('active', hidden);
-      var vis = document.querySelectorAll('#ml-panes > .ml-pane').length;
-      var hiddenCount = document.querySelectorAll('#ml-panes > .ml-pane[style*="display: none"]').length;
-      if (panes) panes.style.gridTemplateColumns = 'repeat(' + (vis - hiddenCount) + ', 1fr)';
+      // Count visible panes by checking computed display (not fragile CSS selector)
+      var visCount = 0;
+      var allPanes = panes ? panes.querySelectorAll('.ml-pane') : [];
+      for (var pi = 0; pi < allPanes.length; pi++) {
+        if (allPanes[pi].style.display !== 'none') visCount++;
+      }
+      if (panes) panes.style.gridTemplateColumns = 'repeat(' + Math.max(1, visCount) + ', 1fr)';
     });
   });
 
@@ -2259,7 +2348,10 @@ pub const JS_ASSEMBLY: &str = r#"
     var tab = document.getElementById('tab-assembly');
     if (tab && tab.classList.contains('active')) {
       loaded = true;
-      loadFunction(0);
+      // Load the hottest function (first in sorted order)
+      var firstIdx = sortedIdxs.length > 0 ? sortedIdxs[0] : 0;
+      funcSel.value = '' + firstIdx;
+      loadFunction(firstIdx);
     }
   }
   var obs = new MutationObserver(function() { setTimeout(tryLoad, 30); });
