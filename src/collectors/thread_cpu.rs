@@ -17,11 +17,10 @@ pub struct ThreadCpuCollector {
 struct ThreadStats {
     _tid: u32,
     name: String,
-    utime: u64,
-    stime: u64,
+    /// Nanoseconds of CPU run time (from schedstat, or converted jiffies)
+    run_time_ns: u64,
     current_cpu: i32,
     last_cpu: Option<i32>,
-    _start_time: u64,
 }
 
 impl ThreadCpuCollector {
@@ -37,35 +36,34 @@ impl ThreadCpuCollector {
     }
 
     fn parse_thread_stat(&self, tid: u32) -> Result<ThreadStats, String> {
+        // Primary: schedstat provides nanosecond-resolution CPU time
+        // Format: "run_time_ns wait_time_ns run_count"
+        let run_time_ns = {
+            let schedstat_path = format!("/proc/{}/task/{}/schedstat", self.pid, tid);
+            fs::read_to_string(&schedstat_path)
+                .ok()
+                .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+        };
+
+        // Parse stat for CPU affinity (and jiffy fallback)
         let stat_path = format!("/proc/{}/task/{}/stat", self.pid, tid);
         let content = fs::read_to_string(&stat_path)
             .map_err(|e| format!("Failed to read {}: {}", stat_path, e))?;
 
-        // Parse the stat file (similar to process stat parsing)
         let rparen = content.rfind(')').ok_or("Invalid stat format")?;
-        let fields = &content[rparen + 1..];
-        let parts: Vec<&str> = fields.split_whitespace().collect();
+        let parts: Vec<&str> = content[rparen + 1..].split_whitespace().collect();
 
-        // Fields after comm (0-indexed after splitting on whitespace):
-        // Index 11: utime (user mode jiffies/clock ticks)
-        // Index 12: stime (kernel mode jiffies/clock ticks)
-        // Index 36: processor (last CPU executed on)
-        // Index 19: starttime (time in jiffies since boot)
-
-        let utime = parts.get(11)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let stime = parts.get(12)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
         let current_cpu = parts.get(36)
             .and_then(|s| s.parse().ok())
             .unwrap_or(-1);
-        let start_time = parts.get(19)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
 
-        // Get thread name from /proc/[pid]/task/[tid]/comm
+        // Use schedstat ns if available, otherwise convert jiffies → ns
+        let run_time_ns = run_time_ns.unwrap_or_else(|| {
+            let utime: u64 = parts.get(11).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let stime: u64 = parts.get(12).and_then(|s| s.parse().ok()).unwrap_or(0);
+            (utime + stime) * (1_000_000_000 / self.clock_ticks)
+        });
+
         let comm_path = format!("/proc/{}/task/{}/comm", self.pid, tid);
         let name = fs::read_to_string(&comm_path)
             .unwrap_or_else(|_| format!("thread-{}", tid))
@@ -75,11 +73,9 @@ impl ThreadCpuCollector {
         Ok(ThreadStats {
             _tid: tid,
             name,
-            utime,
-            stime,
+            run_time_ns,
             current_cpu,
             last_cpu: None,
-            _start_time: start_time,
         })
     }
 
@@ -104,68 +100,42 @@ impl ThreadCpuCollector {
         let current_time = Instant::now();
         let mut threads = Vec::new();
         let mut active_threads = 0;
-        let _total_cpu_percent = 0.0;
-        let mut _new_threads = 0;
-        let mut _tracked_threads = 0;
 
         if let Some(last_time) = self.last_time {
-            let elapsed_secs = current_time.duration_since(last_time).as_secs_f64();
+            let elapsed_ns = current_time.duration_since(last_time).as_nanos() as u64;
 
             for (tid, current) in &current_stats {
-                if let Some(last) = self.last_thread_stats.get(tid) {
-                    _tracked_threads += 1;
-                    let utime_diff = current.utime.saturating_sub(last.utime);
-                    let stime_diff = current.stime.saturating_sub(last.stime);
-                    let total_diff = utime_diff + stime_diff;
-
-                    // Calculate CPU percentage for this thread
-                    // A single thread can use at most 100% of one CPU core
-                    let cpu_percent = if elapsed_secs > 0.0 {
-                        let raw_percent = (total_diff as f64 / elapsed_secs / self.clock_ticks as f64) * 100.0;
-                        // Cap at 100% since a single thread can't use more than one core
-                        raw_percent.min(100.0)
+                let cpu_percent = if let Some(last) = self.last_thread_stats.get(tid) {
+                    // schedstat gives nanosecond-resolution CPU time
+                    let run_delta = current.run_time_ns.saturating_sub(last.run_time_ns);
+                    if elapsed_ns > 0 {
+                        ((run_delta as f64 / elapsed_ns as f64) * 100.0).min(100.0)
                     } else {
                         0.0
-                    };
-
-                    // _total_cpu_percent += cpu_percent;  // Not used currently
-                    // Consider a thread active if it has any measurable CPU usage
-                    if cpu_percent > 0.1 {  // Lower threshold from 0.5
-                        active_threads += 1;
                     }
-
-                    threads.push(ThreadInfo {
-                        id: format!("{}", tid),
-                        name: current.name.clone(),
-                        cpu: if current.current_cpu >= 0 {
-                            Some(current.current_cpu as usize)
-                        } else {
-                            None
-                        },
-                        function: String::new(),
-                        duration_ms: 0.0,
-                        work_percent: cpu_percent,
-                    });
                 } else {
-                    // New thread - we can't calculate CPU% yet, but record it exists
-                    _new_threads += 1;
-                    threads.push(ThreadInfo {
-                        id: format!("{}", tid),
-                        name: current.name.clone(),
-                        cpu: if current.current_cpu >= 0 {
-                            Some(current.current_cpu as usize)
-                        } else {
-                            None
-                        },
-                        function: String::new(),
-                        duration_ms: 0.0,
-                        work_percent: 0.0, // Will be calculated next sample
-                    });
-                }
-            }
+                    0.0 // New thread — no baseline yet
+                };
 
+                if cpu_percent > 0.1 {
+                    active_threads += 1;
+                }
+
+                threads.push(ThreadInfo {
+                    id: format!("{}", tid),
+                    name: current.name.clone(),
+                    cpu: if current.current_cpu >= 0 {
+                        Some(current.current_cpu as usize)
+                    } else {
+                        None
+                    },
+                    function: String::new(),
+                    duration_ms: 0.0,
+                    work_percent: cpu_percent,
+                });
+            }
         } else {
-            // First sample - record all threads as new
+            // First sample — record all threads with zero work
             for (tid, current) in &current_stats {
                 threads.push(ThreadInfo {
                     id: format!("{}", tid),
@@ -182,16 +152,15 @@ impl ThreadCpuCollector {
             }
         }
 
-        // Sort threads by CPU usage
         threads.sort_by(|a, b| b.work_percent.partial_cmp(&a.work_percent).unwrap());
 
         ThreadMetrics {
             active_threads,
             total_threads: current_stats.len(),
-            queue_depth: 0, // Would need Rayon integration
+            queue_depth: 0,
             work_stealing_per_sec: 0,
             migrations_per_sec: calculate_migrations(&self.last_thread_stats, &current_stats),
-            context_switches_per_sec: 0, // Would need schedstat parsing
+            context_switches_per_sec: 0,
             voluntary_switches_percent: 0.0,
             threads,
         }
