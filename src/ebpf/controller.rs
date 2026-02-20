@@ -4,9 +4,9 @@
 //! attaches to tracepoints/perf_events, and populates the TID set for sched_switch.
 
 #[cfg(feature = "ebpf")]
-use aya::{Ebpf, EbpfLoader};
+use aya::{Btf, Ebpf, EbpfLoader};
 #[cfg(feature = "ebpf")]
-use aya::programs::TracePoint;
+use aya::programs::{TracePoint, BtfTracePoint};
 #[cfg(feature = "ebpf")]
 use aya::maps::HashMap as AyaHashMap;
 
@@ -41,7 +41,54 @@ impl LoadedPrograms {
         Self { sched, syscall, lock, pmu }
     }
 
+    /// Load sched_switch: try BTF tracepoint first (lower overhead, CO-RE),
+    /// fall back to legacy tracepoint if BTF isn't available.
     fn load_sched(pid: u32) -> Option<Ebpf> {
+        // Try tp_btf first (~30% less overhead, typed args, CO-RE portable)
+        if let Some(bpf) = Self::load_sched_tp_btf(pid) {
+            return Some(bpf);
+        }
+
+        // Fallback: legacy tracepoint (works on all kernels)
+        Self::load_sched_tracepoint(pid)
+    }
+
+    fn load_sched_tp_btf(pid: u32) -> Option<Ebpf> {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sched_tp_btf.bpf.o"));
+        let mut bpf = match EbpfLoader::new()
+            .override_global("target_tgid", &pid, true)
+            .load(bytes)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[symbiot] sched tp_btf load failed: {e} — trying legacy tracepoint");
+                return None;
+            }
+        };
+
+        let btf = match Btf::from_sys_fs() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[symbiot] BTF not available: {e} — trying legacy tracepoint");
+                return None;
+            }
+        };
+
+        if let Err(e) = attach_btf_tracepoint(&mut bpf, "handle_sched_switch_btf", "sched_switch", &btf)
+        {
+            eprintln!("[symbiot] sched tp_btf attach failed: {e} — trying legacy tracepoint");
+            return None;
+        }
+
+        if let Err(e) = populate_our_tids(&mut bpf) {
+            eprintln!("[symbiot] our_tids populate warning: {e}");
+        }
+
+        eprintln!("[symbiot] sched_switch: attached via tp_btf (BTF tracepoint, lower overhead)");
+        Some(bpf)
+    }
+
+    fn load_sched_tracepoint(pid: u32) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sched_switch.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
@@ -64,7 +111,7 @@ impl LoadedPrograms {
             eprintln!("[symbiot] our_tids populate warning: {e}");
         }
 
-        eprintln!("[symbiot] sched_switch: attached (off-CPU analysis active)");
+        eprintln!("[symbiot] sched_switch: attached via tracepoint (legacy path)");
         Some(bpf)
     }
 
@@ -368,6 +415,26 @@ fn attach_perf_event(
     }
 
     Ok(attached)
+}
+
+/// Attach a BTF-typed tracepoint program from the BPF object.
+/// Lower overhead than legacy tracepoints — skips format string processing.
+#[cfg(feature = "ebpf")]
+fn attach_btf_tracepoint(
+    bpf: &mut Ebpf,
+    prog_name: &str,
+    tp_name: &str,
+    btf: &Btf,
+) -> Result<(), String> {
+    let prog: &mut BtfTracePoint = bpf
+        .program_mut(prog_name)
+        .ok_or_else(|| format!("program '{}' not found in BPF object", prog_name))?
+        .try_into()
+        .map_err(|e| format!("not a BtfTracePoint: {e}"))?;
+
+    prog.load(tp_name, btf).map_err(|e| format!("load {prog_name}: {e}"))?;
+    prog.attach().map_err(|e| format!("attach tp_btf/{tp_name}: {e}"))?;
+    Ok(())
 }
 
 /// Attach a named tracepoint program from the BPF object.
