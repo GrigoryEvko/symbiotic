@@ -10,6 +10,30 @@ use aya::programs::{TracePoint, BtfTracePoint};
 #[cfg(feature = "ebpf")]
 use aya::maps::HashMap as AyaHashMap;
 
+/// Runtime-configurable BPF map sizes.
+///
+/// Overrides compile-time constants via `EbpfLoader::map_max_entries()`.
+/// Useful for tuning memory footprint: stack trace maps dominate at
+/// ~16MB each (16384 entries × 127 frames × 8B).
+#[derive(Clone, Debug)]
+pub struct BpfMapConfig {
+    /// Max entries for hash maps (offcpu, switch_start, our_tids, etc.).
+    /// Default: 65536. Reduce on memory-constrained systems.
+    pub hash_map_entries: u32,
+    /// Max entries for stack trace maps (sched stacks, lock stacks).
+    /// Default: 16384. Each entry = 127 frames × 8B = 1016B.
+    pub stack_trace_entries: u32,
+}
+
+impl Default for BpfMapConfig {
+    fn default() -> Self {
+        Self {
+            hash_map_entries: 65536,
+            stack_trace_entries: 16384,
+        }
+    }
+}
+
 /// Loaded BPF program set. Each program is independent and can fail
 /// gracefully — the organism degrades but doesn't die.
 #[cfg(feature = "ebpf")]
@@ -25,9 +49,14 @@ impl LoadedPrograms {
     /// Load all BPF programs, injecting our PID as the filter.
     /// Each program loads independently — partial success is OK.
     pub fn load(pid: u32) -> Self {
-        let sched = Self::load_sched(pid);
-        let syscall = Self::load_syscall(pid);
-        let lock = Self::load_lock(pid);
+        Self::load_with_config(pid, &BpfMapConfig::default())
+    }
+
+    /// Load with custom map sizes for memory tuning.
+    pub fn load_with_config(pid: u32, map_cfg: &BpfMapConfig) -> Self {
+        let sched = Self::load_sched(pid, map_cfg);
+        let syscall = Self::load_syscall(pid, map_cfg);
+        let lock = Self::load_lock(pid, map_cfg);
         let pmu = Self::load_pmu(pid);
 
         let active = sched.is_some() as usize
@@ -43,20 +72,25 @@ impl LoadedPrograms {
 
     /// Load sched_switch: try BTF tracepoint first (lower overhead, CO-RE),
     /// fall back to legacy tracepoint if BTF isn't available.
-    fn load_sched(pid: u32) -> Option<Ebpf> {
+    fn load_sched(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         // Try tp_btf first (~30% less overhead, typed args, CO-RE portable)
-        if let Some(bpf) = Self::load_sched_tp_btf(pid) {
+        if let Some(bpf) = Self::load_sched_tp_btf(pid, map_cfg) {
             return Some(bpf);
         }
 
         // Fallback: legacy tracepoint (works on all kernels)
-        Self::load_sched_tracepoint(pid)
+        Self::load_sched_tracepoint(pid, map_cfg)
     }
 
-    fn load_sched_tp_btf(pid: u32) -> Option<Ebpf> {
+    fn load_sched_tp_btf(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sched_tp_btf.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
+            .map_max_entries("switch_start", map_cfg.hash_map_entries)
+            .map_max_entries("switch_stack", map_cfg.hash_map_entries)
+            .map_max_entries("offcpu", map_cfg.hash_map_entries)
+            .map_max_entries("our_tids", map_cfg.hash_map_entries)
+            .map_max_entries("stacks", map_cfg.stack_trace_entries)
             .load(bytes)
         {
             Ok(b) => b,
@@ -88,10 +122,15 @@ impl LoadedPrograms {
         Some(bpf)
     }
 
-    fn load_sched_tracepoint(pid: u32) -> Option<Ebpf> {
+    fn load_sched_tracepoint(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sched_switch.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
+            .map_max_entries("switch_start", map_cfg.hash_map_entries)
+            .map_max_entries("switch_stack", map_cfg.hash_map_entries)
+            .map_max_entries("offcpu", map_cfg.hash_map_entries)
+            .map_max_entries("our_tids", map_cfg.hash_map_entries)
+            .map_max_entries("stacks", map_cfg.stack_trace_entries)
             .load(bytes)
         {
             Ok(b) => b,
@@ -116,17 +155,18 @@ impl LoadedPrograms {
     }
 
     /// Load syscall latency: try BTF tracepoints first, fall back to legacy.
-    fn load_syscall(pid: u32) -> Option<Ebpf> {
-        if let Some(bpf) = Self::load_syscall_tp_btf(pid) {
+    fn load_syscall(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
+        if let Some(bpf) = Self::load_syscall_tp_btf(pid, map_cfg) {
             return Some(bpf);
         }
-        Self::load_syscall_tracepoint(pid)
+        Self::load_syscall_tracepoint(pid, map_cfg)
     }
 
-    fn load_syscall_tp_btf(pid: u32) -> Option<Ebpf> {
+    fn load_syscall_tp_btf(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/syscall_tp_btf.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
+            .map_max_entries("syscall_start", map_cfg.hash_map_entries)
             .load(bytes)
         {
             Ok(b) => b,
@@ -157,10 +197,11 @@ impl LoadedPrograms {
         Some(bpf)
     }
 
-    fn load_syscall_tracepoint(pid: u32) -> Option<Ebpf> {
+    fn load_syscall_tracepoint(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/syscall_latency.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
+            .map_max_entries("syscall_start", map_cfg.hash_map_entries)
             .load(bytes)
         {
             Ok(b) => b,
@@ -184,10 +225,13 @@ impl LoadedPrograms {
         Some(bpf)
     }
 
-    fn load_lock(pid: u32) -> Option<Ebpf> {
+    fn load_lock(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/lock_contention.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
+            .map_max_entries("wait_start", map_cfg.hash_map_entries)
+            .map_max_entries("contention", map_cfg.hash_map_entries)
+            .map_max_entries("lock_stacks", map_cfg.stack_trace_entries)
             .load(bytes)
         {
             Ok(b) => b,

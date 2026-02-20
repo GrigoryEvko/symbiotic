@@ -25,6 +25,7 @@ pub mod maps;
 pub mod timeline;
 
 pub use events::EbpfSnapshot;
+pub use controller::BpfMapConfig;
 
 #[cfg(feature = "ebpf")]
 use aya::maps::{
