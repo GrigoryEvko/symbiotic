@@ -3,7 +3,7 @@
 //! Opens one `perf_event` sampler per online CPU for cycles and L1D misses only.
 //! Rare events (LLC miss, branch miss, DTLB miss) are captured by the BPF
 //! perf_event path with period=1 (every single event) via zero-copy mmapable
-//! arrays — see `bpf/pmu_sample.bpf.c`.
+//! arrays -- see `bpf/pmu_sample.bpf.c`.
 //!
 //! Uses `any_pid() + one_cpu(N)` (the same approach as `perf record -p PID`) to
 //! capture samples from ALL process threads, including rayon workers.
@@ -15,24 +15,25 @@
 //!
 //! ```text
 //! High-frequency (perf_event ring buffer):
-//!   cycles (period=50K)     → ~80K samples/s/core
-//!   L1D-miss (period=100)   → variable, depends on miss rate
+//!   cycles (period=50K)     -> ~80K samples/s/core
+//!   L1D-miss (period=100)   -> variable, depends on miss rate
 //!
 //! Rare events (BPF mmapable array, period=1):
-//!   LLC-miss   → every single miss, zero-copy from NMI
-//!   branch-miss → every single miss, zero-copy from NMI
-//!   DTLB-miss  → every single miss, zero-copy from NMI
+//!   LLC-miss   -> every single miss, zero-copy from NMI
+//!   branch-miss -> every single miss, zero-copy from NMI
+//!   DTLB-miss  -> every single miss, zero-copy from NMI
 //! ```
 
 use hashbrown::HashMap;
 use perf_event::events::{Cache, CacheId, CacheOp, CacheResult, Hardware, Raw};
 use perf_event::{Builder, SampleFlag};
+use std::fmt;
 use std::io;
 
 /// Page size (4KB on both x86_64 and aarch64 with 4K pages).
 const PAGE_SIZE: usize = 4096;
 
-/// Kernel virtual address space boundary — IPs above this are kernel-space.
+/// Kernel virtual address space boundary -- IPs above this are kernel-space.
 /// x86_64:  canonical high half starts at 0xFFFF800000000000
 /// aarch64: TTBR1 (kernel) range starts at 0xFFFF000000000000 (48-bit VA)
 #[cfg(target_arch = "x86_64")]
@@ -41,6 +42,10 @@ const KERNEL_ADDR_MIN: u64 = 0xFFFF_8000_0000_0000;
 const KERNEL_ADDR_MIN: u64 = 0xFFFF_0000_0000_0000;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const KERNEL_ADDR_MIN: u64 = 0xFFFF_0000_0000_0000;
+
+/// Approximate perf record size for our sample flags (IP + TID + TIME).
+/// Header: 8 bytes, body: IP(8) + PID(4) + TID(4) + TIME(8) = 32 bytes total.
+const APPROX_RECORD_SIZE: usize = 32;
 
 /// Which hardware/software event to sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +65,12 @@ pub enum EventKind {
     CpuMigration,
     /// Alignment fault: IP of the misaligned memory access.
     AlignmentFault,
+}
+
+impl fmt::Display for EventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 impl EventKind {
@@ -153,7 +164,7 @@ pub struct EventSamplers {
     our_pid: u32,
 }
 
-/// A single PMU sample with timestamp — used for timeline visualization.
+/// A single PMU sample with timestamp -- used for timeline visualization.
 /// The `ts_ns` is the perf clock (typically CLOCK_MONOTONIC on modern kernels).
 #[derive(Clone, Copy, Debug)]
 pub struct TimestampedSample {
@@ -170,15 +181,33 @@ pub struct DrainStats {
     pub total_captured: u64,
     /// Total samples lost due to ring buffer overflow.
     pub total_lost: u64,
-    /// Per-event breakdown.
-    pub per_event: Vec<(EventKind, u64, u64)>, // (kind, captured, lost)
+    /// Per-event breakdown: (kind, captured, lost).
+    pub per_event: Vec<(EventKind, u64, u64)>,
 }
 
 impl DrainStats {
-    /// Overall capture rate (0.0–1.0). Returns 1.0 if nothing was sampled.
+    /// Overall capture rate (0.0--1.0). Returns 1.0 if nothing was sampled.
     pub fn capture_rate(&self) -> f64 {
         let total = self.total_captured + self.total_lost;
         if total == 0 { 1.0 } else { self.total_captured as f64 / total as f64 }
+    }
+}
+
+impl fmt::Display for DrainStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} captured, {} lost ({:.1}% rate)",
+            self.total_captured,
+            self.total_lost,
+            self.capture_rate() * 100.0,
+        )?;
+        for &(kind, captured, lost) in &self.per_event {
+            if captured > 0 || lost > 0 {
+                write!(f, " | {}: {}/{}", kind.name(), captured, captured + lost)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -188,7 +217,7 @@ pub struct SamplerConfig {
     pub cycles_period: u64,
     pub l1d_period: u64,
     /// Ring buffer pages per sampler (each page = 4KB).
-    /// Must be a power of two. Total buffer = ring_pages × 4096 bytes.
+    /// Must be a power of two. Total buffer = ring_pages * 4096 bytes.
     pub ring_pages: usize,
 }
 
@@ -197,7 +226,7 @@ impl Default for SamplerConfig {
         Self {
             cycles_period: 1_000_000, // ~4K samples/s/core at 4GHz
             l1d_period: 10_000,
-            ring_pages: 32, // 128KB per sampler = 4096 records
+            ring_pages: 32, // 128KB per sampler
         }
     }
 }
@@ -206,15 +235,21 @@ impl SamplerConfig {
     /// Maximum fidelity for the perf_event path.
     ///
     /// Aggressive periods for cycles and L1D misses.
-    /// LLC/branch/DTLB are period=1 via BPF — not configured here.
+    /// LLC/branch/DTLB are period=1 via BPF -- not configured here.
     pub fn maximum_fidelity() -> Self {
         Self {
-            cycles_period: 50_000,     // 20× more precise than default
-            l1d_period: 100,           // 100× more precise than default
-            ring_pages: 128,           // 512KB per sampler = 16384 records
+            cycles_period: 50_000,     // 20x more precise than default
+            l1d_period: 100,           // 100x more precise than default
+            ring_pages: 128,           // 512KB per sampler
         }
     }
 
+    /// Return the sample period for the given event kind.
+    ///
+    /// For events handled by the perf_event path (Cycles, L1dMiss), returns
+    /// the configured period. For BPF-path events, returns the period used
+    /// by the BPF programs (informational only -- not used to configure
+    /// perf_event samplers).
     pub fn period_for(&self, kind: EventKind) -> u64 {
         match kind {
             EventKind::Cycles => self.cycles_period,
@@ -229,7 +264,7 @@ impl SamplerConfig {
     }
 }
 
-// ─── Architecture-specific raw PMU event codes ─────────────────────────
+// --- Architecture-specific raw PMU event codes ---
 
 /// AMD Zen raw event codes (generic PERF_COUNT_HW_CACHE_* returns ENOENT).
 #[cfg(target_arch = "x86_64")]
@@ -241,7 +276,7 @@ mod raw_events {
 /// ARM PMUv3 architectural event codes (ARMv8.0+, Cortex-A53/A72+).
 #[cfg(target_arch = "aarch64")]
 mod raw_events {
-    /// L1D_CACHE_REFILL — L1 data cache refill (miss)
+    /// L1D_CACHE_REFILL -- L1 data cache refill (miss)
     pub const L1D_MISS: u64 = 0x0003;
 }
 
@@ -283,6 +318,10 @@ fn try_open(
 
 /// Build a generic perf event builder (works on Intel, may fail on AMD for cache events).
 /// Samples IP + TID + TIME for per-sample timestamps (aligned with CLOCK_MONOTONIC).
+///
+/// Only Cycles and L1dMiss are valid here. Other event kinds trigger a
+/// debug assertion failure in debug builds and fall through to Cycles in
+/// release (which will be rejected by the raw-fallback path anyway).
 fn build_generic(kind: EventKind, period: u64) -> Builder<'static> {
     let mut b = match kind {
         EventKind::Cycles => Builder::new(Hardware::CPU_CYCLES),
@@ -291,8 +330,14 @@ fn build_generic(kind: EventKind, period: u64) -> Builder<'static> {
             operation: CacheOp::READ,
             result: CacheResult::MISS,
         }),
-        // LLC/branch/DTLB handled by BPF — should never reach here
-        _ => Builder::new(Hardware::CPU_CYCLES),
+        other => {
+            debug_assert!(
+                false,
+                "build_generic called with BPF-path event {other:?} -- this is a bug"
+            );
+            // Fallback to cycles so the raw-fallback path can reject it
+            Builder::new(Hardware::CPU_CYCLES)
+        }
     };
     b.sample(SampleFlag::IP)
         .sample(SampleFlag::TID)
@@ -366,15 +411,15 @@ impl EventSamplers {
         if total_opened == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "line-profiler: could not open any PMU samplers (need perf_event_paranoid ≤ 0)",
+                "line-profiler: could not open any PMU samplers (need perf_event_paranoid <= 0)",
             ));
         }
 
         let event_names: Vec<&str> = groups.iter().map(|g| g.kind.name()).collect();
         let buf_kb = ring_buffer_bytes / 1024;
-        let records_per_cpu = ring_buffer_bytes / 32;
+        let records_per_cpu = ring_buffer_bytes / APPROX_RECORD_SIZE;
         eprintln!(
-            "[line-profiler] perf_event path: [{}] × {} CPUs = {} samplers ({}KB buf, ~{} records/CPU)",
+            "[line-profiler] perf_event path: [{}] x {} CPUs = {} samplers ({}KB buf, ~{} records/CPU)",
             event_names.join(", "),
             online_cpus.len(),
             total_opened,
@@ -382,7 +427,7 @@ impl EventSamplers {
             records_per_cpu,
         );
         eprintln!(
-            "[line-profiler] BPF path: [LLC-miss, branch-miss, DTLB-miss] × {} CPUs (period=1, zero-copy)",
+            "[line-profiler] BPF path: [LLC-miss, branch-miss, DTLB-miss] x {} CPUs (period=1, zero-copy)",
             online_cpus.len(),
         );
 
@@ -391,8 +436,14 @@ impl EventSamplers {
 
     /// Drain all ring buffers: IP histograms + timestamped samples + loss stats.
     ///
-    /// Filters samples to only include our process's threads.
-    /// Detects PERF_RECORD_LOST to report ring buffer overflow.
+    /// Filters samples to only include our process's threads and discards
+    /// kernel-space IPs. Detects `PERF_RECORD_LOST` to report ring buffer
+    /// overflow.
+    ///
+    /// The returned timestamped samples are sorted by `ts_ns` (ascending)
+    /// so consumers can rely on monotonic ordering for timeline rendering.
+    /// Samples from different CPUs may have been produced in interleaved
+    /// timestamp order; the final sort merges them correctly.
     pub fn drain_all_timestamped(
         &mut self,
     ) -> (HashMap<EventKind, HashMap<u64, u64>>, Vec<TimestampedSample>, DrainStats) {
@@ -451,6 +502,9 @@ impl EventSamplers {
             stats.total_lost += lost;
         }
 
+        // Sort by timestamp so consumers get monotonic ordering across CPUs
+        timestamped.sort_unstable_by_key(|s| s.ts_ns);
+
         (histograms, timestamped, stats)
     }
 
@@ -475,7 +529,11 @@ fn online_cpu_list() -> Vec<usize> {
             return (0..num_cpus::get()).collect();
         }
     };
+    parse_cpu_list(&text)
+}
 
+/// Parse a CPU list string (e.g. "0-3,8-15,20") into a sorted vec of CPU indices.
+fn parse_cpu_list(text: &str) -> Vec<usize> {
     let mut cpus = Vec::new();
     for part in text.trim().split(',') {
         if let Some((lo, hi)) = part.split_once('-') {
@@ -487,4 +545,247 @@ fn online_cpu_list() -> Vec<usize> {
         }
     }
     cpus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- EventKind tests ---
+
+    #[test]
+    fn event_kind_bpf_type_roundtrip() {
+        for &kind in &EventKind::ALL {
+            let bpf = kind.to_bpf_type();
+            let back = EventKind::from_bpf_type(bpf)
+                .unwrap_or_else(|| panic!("from_bpf_type({bpf}) returned None for {kind:?}"));
+            assert_eq!(kind, back, "roundtrip failed for {kind:?}");
+        }
+    }
+
+    #[test]
+    fn event_kind_from_bpf_type_invalid() {
+        assert!(EventKind::from_bpf_type(10).is_none());
+        assert!(EventKind::from_bpf_type(255).is_none());
+    }
+
+    #[test]
+    fn event_kind_all_has_correct_count() {
+        assert_eq!(EventKind::ALL.len(), 10);
+    }
+
+    #[test]
+    fn event_kind_all_bpf_values_are_sequential() {
+        for (i, &kind) in EventKind::ALL.iter().enumerate() {
+            assert_eq!(
+                kind.to_bpf_type() as usize,
+                i,
+                "BPF type for {kind:?} should be {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn event_kind_display() {
+        assert_eq!(format!("{}", EventKind::Cycles), "cycles");
+        assert_eq!(format!("{}", EventKind::LlcMiss), "LLC-miss");
+    }
+
+    #[test]
+    fn event_kind_perf_event_path_contains_only_supported() {
+        for &kind in &EventKind::PERF_EVENT_PATH {
+            assert!(
+                matches!(kind, EventKind::Cycles | EventKind::L1dMiss),
+                "PERF_EVENT_PATH should only contain Cycles and L1dMiss, got {kind:?}"
+            );
+        }
+    }
+
+    // --- SamplerConfig tests ---
+
+    #[test]
+    fn sampler_config_default_values() {
+        let cfg = SamplerConfig::default();
+        assert_eq!(cfg.cycles_period, 1_000_000);
+        assert_eq!(cfg.l1d_period, 10_000);
+        assert_eq!(cfg.ring_pages, 32);
+        assert!(cfg.ring_pages.is_power_of_two());
+    }
+
+    #[test]
+    fn sampler_config_maximum_fidelity() {
+        let cfg = SamplerConfig::maximum_fidelity();
+        assert_eq!(cfg.cycles_period, 50_000);
+        assert_eq!(cfg.l1d_period, 100);
+        assert_eq!(cfg.ring_pages, 128);
+        assert!(cfg.ring_pages.is_power_of_two());
+        // Maximum fidelity should have shorter periods than default
+        let default = SamplerConfig::default();
+        assert!(cfg.cycles_period < default.cycles_period);
+        assert!(cfg.l1d_period < default.l1d_period);
+        assert!(cfg.ring_pages > default.ring_pages);
+    }
+
+    #[test]
+    fn sampler_config_period_for_perf_event_path() {
+        let cfg = SamplerConfig::maximum_fidelity();
+        assert_eq!(cfg.period_for(EventKind::Cycles), 50_000);
+        assert_eq!(cfg.period_for(EventKind::L1dMiss), 100);
+    }
+
+    #[test]
+    fn sampler_config_period_for_bpf_events() {
+        let cfg = SamplerConfig::default();
+        assert_eq!(cfg.period_for(EventKind::LlcMiss), 1);
+        assert_eq!(cfg.period_for(EventKind::BranchMiss), 1);
+        assert_eq!(cfg.period_for(EventKind::DtlbMiss), 1);
+    }
+
+    #[test]
+    fn sampler_config_period_for_ibs() {
+        let cfg = SamplerConfig::default();
+        assert_eq!(cfg.period_for(EventKind::IbsOp), 100_000);
+        assert_eq!(cfg.period_for(EventKind::IbsFetch), 100_000);
+    }
+
+    #[test]
+    fn sampler_config_period_for_software_events() {
+        let cfg = SamplerConfig::default();
+        assert_eq!(cfg.period_for(EventKind::PageFaultMaj), 1);
+        assert_eq!(cfg.period_for(EventKind::CpuMigration), 1);
+        assert_eq!(cfg.period_for(EventKind::AlignmentFault), 1);
+    }
+
+    // --- DrainStats tests ---
+
+    #[test]
+    fn drain_stats_capture_rate_zero_samples() {
+        let stats = DrainStats::default();
+        assert!((stats.capture_rate() - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn drain_stats_capture_rate_no_loss() {
+        let stats = DrainStats {
+            total_captured: 1000,
+            total_lost: 0,
+            per_event: vec![],
+        };
+        assert!((stats.capture_rate() - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn drain_stats_capture_rate_50_percent_loss() {
+        let stats = DrainStats {
+            total_captured: 500,
+            total_lost: 500,
+            per_event: vec![],
+        };
+        assert!((stats.capture_rate() - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn drain_stats_capture_rate_all_lost() {
+        let stats = DrainStats {
+            total_captured: 0,
+            total_lost: 1000,
+            per_event: vec![],
+        };
+        assert!((stats.capture_rate() - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn drain_stats_display() {
+        let stats = DrainStats {
+            total_captured: 900,
+            total_lost: 100,
+            per_event: vec![
+                (EventKind::Cycles, 800, 80),
+                (EventKind::L1dMiss, 100, 20),
+            ],
+        };
+        let display = format!("{stats}");
+        assert!(display.contains("900 captured"));
+        assert!(display.contains("100 lost"));
+        assert!(display.contains("90.0%"));
+        assert!(display.contains("cycles"));
+        assert!(display.contains("L1D-miss"));
+    }
+
+    // --- TimestampedSample tests ---
+
+    #[test]
+    fn timestamped_sample_clone_copy() {
+        let s = TimestampedSample {
+            ts_ns: 12345,
+            ip: 0x7fff_dead_beef,
+            tid: 42,
+            kind: EventKind::Cycles,
+        };
+        let copied = s;
+        assert_eq!(copied.ts_ns, 12345);
+        assert_eq!(copied.ip, 0x7fff_dead_beef);
+        assert_eq!(copied.tid, 42);
+        assert_eq!(copied.kind, EventKind::Cycles);
+    }
+
+    // --- parse_cpu_list tests ---
+
+    #[test]
+    fn parse_cpu_list_single_range() {
+        assert_eq!(parse_cpu_list("0-3"), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn parse_cpu_list_multiple_ranges() {
+        assert_eq!(parse_cpu_list("0-3,8-11"), vec![0, 1, 2, 3, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn parse_cpu_list_single_cpu() {
+        assert_eq!(parse_cpu_list("5"), vec![5]);
+    }
+
+    #[test]
+    fn parse_cpu_list_mixed() {
+        assert_eq!(parse_cpu_list("0-2,5,8-9"), vec![0, 1, 2, 5, 8, 9]);
+    }
+
+    #[test]
+    fn parse_cpu_list_with_newline() {
+        assert_eq!(parse_cpu_list("0-31\n"), (0..=31).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn parse_cpu_list_empty() {
+        assert_eq!(parse_cpu_list(""), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn parse_cpu_list_whitespace() {
+        assert_eq!(parse_cpu_list("  0-3  \n"), vec![0, 1, 2, 3]);
+    }
+
+    // --- Kernel address filter tests ---
+
+    #[test]
+    fn kernel_addr_min_is_high_half() {
+        // Verify the constant filters kernel-space addresses correctly
+        let kernel_ip: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+        assert!(kernel_ip >= KERNEL_ADDR_MIN);
+        assert!(0x0000_7FFF_FFFF_FFFF < KERNEL_ADDR_MIN);
+        // Typical userspace address
+        assert!(0x0000_5555_5555_5555 < KERNEL_ADDR_MIN);
+    }
+
+    // --- Event names are unique ---
+
+    #[test]
+    fn event_names_are_unique() {
+        let mut names: Vec<&str> = EventKind::ALL.iter().map(|k| k.name()).collect();
+        let original_len = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), original_len, "Duplicate event names detected");
+    }
 }

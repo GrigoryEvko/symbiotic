@@ -195,20 +195,44 @@ fn is_terminator_text(text: &str) -> bool {
     };
 
     check.starts_with("goto ")
+        || check.starts_with("goto;")
         || check.starts_with("switchInt(")
         || check.starts_with("return;") || check == "return"
         || check.starts_with("drop(")
+        || check.starts_with("dropAndReplace(")
         || check.starts_with("assert(")
         || check.starts_with("unreachable;") || check == "unreachable"
         || check.starts_with("resume;") || check == "resume"
         || check.starts_with("abort;") || check == "abort"
+        || check.starts_with("terminate;") || check == "terminate"
         || check.starts_with("yield(")
         || check.starts_with("falseEdge ")
         || check.starts_with("falseUnwind ")
         || check.starts_with("unwind ")
-        // Call terminators: contains successor block reference
-        || text.contains(" -> bb")
-        || text.contains(" -> [")
+        || check.starts_with("coroutineDrop;") || check == "coroutineDrop"
+        || check.starts_with("tailcall ")
+        // Call terminators: successor block reference after `->` with a block target.
+        // Use a strict pattern to avoid false positives on operand strings.
+        || has_successor_target(text)
+}
+
+/// Check if a MIR statement text contains a successor block target.
+///
+/// Matches patterns like `-> bb1;`, `-> [return: bb1, unwind: bb2];`, and
+/// `-> bb1 (cleanup);`. Uses structural validation to avoid false positives
+/// from arbitrary text containing ` -> `.
+fn has_successor_target(text: &str) -> bool {
+    // Find ` -> ` and check that what follows looks like a block reference
+    let mut search_from = 0;
+    while let Some(arrow_pos) = text[search_from..].find(" -> ") {
+        let abs_pos = search_from + arrow_pos + 4; // position after " -> "
+        let rest = &text[abs_pos..];
+        if rest.starts_with("bb") || rest.starts_with('[') {
+            return true;
+        }
+        search_from = abs_pos;
+    }
+    false
 }
 
 /// Strip the `// scope N at ...` annotation suffix from a statement line.
@@ -277,11 +301,15 @@ fn parse_function_block(lines: &[&str], pos: &mut usize) -> Option<MirFunction> 
 
         let effective_scope_info = scope_info.clone().or(in_scope_info);
 
-        // Capture function-level span from first annotation
-        if *pos == func_start {
-            if let Some((_, ref file, span)) = effective_scope_info {
-                func_file = file.clone();
-                func_span = span;
+        // Capture function-level span from the first scope-0 annotation.
+        // Scope 0 is the function body scope. We take the first one we see
+        // since it covers the broadest range.
+        if func_span.is_none() {
+            if let Some((sid, ref file, span)) = effective_scope_info {
+                if sid == 0 {
+                    func_file = file.clone();
+                    func_span = span;
+                }
             }
         }
 
@@ -310,7 +338,7 @@ fn parse_function_block(lines: &[&str], pos: &mut usize) -> Option<MirFunction> 
                 let stmt_text = strip_scope_annotation(trimmed);
 
                 if !stmt_text.is_empty() {
-                    let (scope, file, span) = scope_info
+                    let (scope, file, span) = effective_scope_info.clone()
                         .unwrap_or_else(|| (current_scope, current_scope_file.clone(), None));
 
                     let is_term = is_terminator_text(&stmt_text);
@@ -362,6 +390,10 @@ fn parse_function_block(lines: &[&str], pos: &mut usize) -> Option<MirFunction> 
 /// statement in the list is always the terminator. For blocks with a single
 /// statement (like `return;`), that statement IS the terminator, leaving
 /// `statements` empty.
+///
+/// Handles edge cases: if the last statement is not recognized as a terminator
+/// (e.g., truncated MIR dump or new terminator syntax), we still pop it as the
+/// terminator but ensure `is_terminator` is set correctly.
 fn finalize_block(id: u32, mut stmts: Vec<MirStatement>) -> MirBasicBlock {
     if stmts.is_empty() {
         return MirBasicBlock {
@@ -371,9 +403,32 @@ fn finalize_block(id: u32, mut stmts: Vec<MirStatement>) -> MirBasicBlock {
         };
     }
 
-    // The last statement is the terminator (always true in valid MIR).
-    // We also verify via is_terminator for correctness.
-    let terminator = stmts.pop();
+    // Scan from the end to find the actual terminator. In valid MIR this is
+    // always the last statement, but malformed dumps may have trailing
+    // non-terminator lines.
+    let mut term_idx = None;
+    for i in (0..stmts.len()).rev() {
+        if stmts[i].is_terminator {
+            term_idx = Some(i);
+            break;
+        }
+    }
+
+    let terminator = if let Some(idx) = term_idx {
+        // Remove the terminator from its position; everything after it stays
+        // in statements (shouldn't happen in valid MIR but handles edge cases)
+        let mut term = stmts.remove(idx);
+        term.is_terminator = true;
+        Some(term)
+    } else {
+        // No recognized terminator found — pop the last statement as a
+        // best-effort guess (MIR spec says every block has exactly one).
+        // Mark it as a terminator since it occupies that role.
+        let mut term = stmts.pop().unwrap();
+        term.is_terminator = true;
+        Some(term)
+    };
+
     MirBasicBlock {
         id,
         statements: stmts,
@@ -391,18 +446,23 @@ fn parse_scope_annotation(line: &str) -> Option<(u32, Option<String>, Option<Sou
     let rest = &line[scope_pos + 9..]; // skip "// scope "
 
     // Parse scope number
-    let num_end = rest.find(|c: char| !c.is_ascii_digit())?;
+    let num_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
     if num_end == 0 {
         return None;
     }
     let scope_id: u32 = rest[..num_end].parse().ok()?;
 
-    // Look for " at "
-    let at_pos = rest.find(" at ")?;
+    // Look for " at " — if missing, return scope ID without location
+    let Some(at_pos) = rest.find(" at ") else {
+        return Some((scope_id, None, None));
+    };
     let loc_str = &rest[at_pos + 4..];
 
     // Parse location: `path/file.rs:L:C[: EL:EC]`
-    parse_mir_location(loc_str).map(|(file, span)| (scope_id, Some(file), Some(span)))
+    match parse_mir_location(loc_str) {
+        Some((file, span)) => Some((scope_id, Some(file), Some(span))),
+        None => Some((scope_id, None, None)),
+    }
 }
 
 /// Parse `// in scope N at path/file.rs:L:C: EL:EC` annotations.
@@ -413,16 +473,21 @@ fn parse_in_scope_annotation(line: &str) -> Option<(u32, Option<String>, Option<
     let scope_pos = line.find("// in scope ")?;
     let rest = &line[scope_pos + 12..]; // skip "// in scope "
 
-    let num_end = rest.find(|c: char| !c.is_ascii_digit())?;
+    let num_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
     if num_end == 0 {
         return None;
     }
     let scope_id: u32 = rest[..num_end].parse().ok()?;
 
-    let at_pos = rest.find(" at ")?;
+    let Some(at_pos) = rest.find(" at ") else {
+        return Some((scope_id, None, None));
+    };
     let loc_str = &rest[at_pos + 4..];
 
-    parse_mir_location(loc_str).map(|(file, span)| (scope_id, Some(file), Some(span)))
+    match parse_mir_location(loc_str) {
+        Some((file, span)) => Some((scope_id, Some(file), Some(span))),
+        None => Some((scope_id, None, None)),
+    }
 }
 
 /// Parse `path/file.rs:L:C: EL:EC` into (file, span).
@@ -531,7 +596,7 @@ fn parse_line_col(s: &str) -> Option<(u32, u32)> {
     Some((line, col))
 }
 
-/// Parse `bbN:` or `bbN: {` or `bbN (cleanup): {` to extract the basic block ID.
+/// Parse `bbN:` or `bbN: {` or `bbN (cleanup): {` or `bbN[0]: {` to extract the basic block ID.
 fn parse_bb_header(line: &str) -> Option<u32> {
     let trimmed = line.trim();
     if !trimmed.starts_with("bb") {
@@ -543,8 +608,11 @@ fn parse_bb_header(line: &str) -> Option<u32> {
         return None;
     }
     let following = &rest[num_end..];
-    // Must be followed by ':' or ' (' (for cleanup blocks like `bb2 (cleanup): {`)
-    if !following.starts_with(':') && !following.starts_with(" (") {
+    // Must be followed by ':', ' (' (cleanup), or '[' (promoted/sub-block)
+    if !following.starts_with(':')
+        && !following.starts_with(" (")
+        && !following.starts_with('[')
+    {
         return None;
     }
     rest[..num_end].parse().ok()
@@ -946,5 +1014,436 @@ fn bar() -> i32 {
                 assert!(term.is_terminator, "Terminator should have is_terminator=true: {}", term.text);
             }
         }
+    }
+
+    // ── Additional edge case tests ──────────────────────────────────────────
+
+    #[test]
+    fn terminator_detection_all_variants() {
+        // Standard terminators
+        assert!(is_terminator_text("goto -> bb1;"));
+        assert!(is_terminator_text("return;"));
+        assert!(is_terminator_text("return"));
+        assert!(is_terminator_text("unreachable;"));
+        assert!(is_terminator_text("unreachable"));
+        assert!(is_terminator_text("resume;"));
+        assert!(is_terminator_text("resume"));
+        assert!(is_terminator_text("abort;"));
+        assert!(is_terminator_text("abort"));
+        assert!(is_terminator_text("terminate;"));
+        assert!(is_terminator_text("terminate"));
+
+        // Drop terminators
+        assert!(is_terminator_text("drop(_1) -> bb3;"));
+        assert!(is_terminator_text("dropAndReplace(_1, const 0_i32) -> bb3;"));
+
+        // switchInt
+        assert!(is_terminator_text("switchInt(_1) -> [0: bb1, otherwise: bb2];"));
+
+        // assert
+        assert!(is_terminator_text(
+            r#"assert(!move _3, "index out of bounds") -> bb4;"#
+        ));
+
+        // Call with unwind
+        assert!(is_terminator_text(
+            "_0 = const <Vec<i32>>::new() -> [return: bb1, unwind: bb2];"
+        ));
+
+        // yield (generator/coroutine)
+        assert!(is_terminator_text("yield(move _2) -> [resume: bb1, drop: bb2];"));
+
+        // falseEdge / falseUnwind
+        assert!(is_terminator_text("falseEdge -> [real: bb1, imaginary: bb2];"));
+        assert!(is_terminator_text("falseUnwind -> [real: bb1, unwind: bb2];"));
+
+        // coroutineDrop (newer Rust)
+        assert!(is_terminator_text("coroutineDrop;"));
+
+        // tailcall (experimental)
+        assert!(is_terminator_text("tailcall foo();"));
+
+        // Non-terminators must NOT match
+        assert!(!is_terminator_text("StorageLive(_1);"));
+        assert!(!is_terminator_text("StorageDead(_1);"));
+        assert!(!is_terminator_text("_1 = const 42_i32;"));
+        assert!(!is_terminator_text("_2 = &mut _1;"));
+        assert!(!is_terminator_text("Nop;"));
+        assert!(!is_terminator_text("FakeRead(ForLet(None), _1);"));
+        assert!(!is_terminator_text("SetDiscriminant(_1, 0);"));
+        assert!(!is_terminator_text("Retag(_1);"));
+    }
+
+    #[test]
+    fn has_successor_target_strict() {
+        // Should match real successor targets
+        assert!(has_successor_target("_0 = func() -> bb1;"));
+        assert!(has_successor_target("call() -> [return: bb1, unwind: bb2];"));
+
+        // Should NOT match things that just happen to contain "-> "
+        assert!(!has_successor_target("_1 = move _2 -> i32;"));
+    }
+
+    #[test]
+    fn bb_header_bracket_variant() {
+        // Standard
+        assert_eq!(parse_bb_header("bb0: {"), Some(0));
+        assert_eq!(parse_bb_header("bb12:"), Some(12));
+
+        // Cleanup
+        assert_eq!(parse_bb_header("bb2 (cleanup): {"), Some(2));
+
+        // Bracket variant (promoted sub-blocks)
+        assert_eq!(parse_bb_header("bb0[0]: {"), Some(0));
+        assert_eq!(parse_bb_header("bb5[2]: {"), Some(5));
+
+        // Non-headers
+        assert_eq!(parse_bb_header("bb_name"), None);
+        assert_eq!(parse_bb_header("bba:"), None);
+        assert_eq!(parse_bb_header("let bb0 = 1;"), None);
+    }
+
+    #[test]
+    fn function_level_span_captured() {
+        // The function-level span should be captured from the first scope-0
+        // annotation, not from the function header line (which has none).
+        let funcs = parse_mir(SAMPLE_MIR);
+        let f = &funcs[0];
+
+        // source_file should be captured from the first `// ... scope 0 at` line
+        assert!(
+            f.source_file.is_some(),
+            "Function source_file should be captured from scope-0 annotations"
+        );
+        assert_eq!(f.source_file.as_deref(), Some("src/main.rs"));
+
+        // source_span should also be captured
+        assert!(
+            f.source_span.is_some(),
+            "Function source_span should be captured from scope-0 annotations"
+        );
+    }
+
+    #[test]
+    fn scope_annotation_without_location() {
+        // A bare `// scope N` without ` at path:L:C` should still parse the scope ID
+        let result = parse_scope_annotation("StorageLive(_1); // scope 3");
+        let (scope_id, file, span) = result.unwrap();
+        assert_eq!(scope_id, 3);
+        assert!(file.is_none());
+        assert!(span.is_none());
+    }
+
+    #[test]
+    fn in_scope_annotation_without_location() {
+        let result = parse_in_scope_annotation("let _1: i32; // in scope 2");
+        let (scope_id, file, span) = result.unwrap();
+        assert_eq!(scope_id, 2);
+        assert!(file.is_none());
+        assert!(span.is_none());
+    }
+
+    #[test]
+    fn scope_annotation_just_number() {
+        // Edge case: `// scope 0` at end of string with no trailing chars
+        let result = parse_scope_annotation("// scope 0");
+        assert!(result.is_some());
+        let (id, file, span) = result.unwrap();
+        assert_eq!(id, 0);
+        assert!(file.is_none());
+        assert!(span.is_none());
+    }
+
+    #[test]
+    fn source_end_line_col_propagated() {
+        // Verify that source_end_line and source_end_col are correctly propagated
+        // for all statements and terminators
+        let funcs = parse_mir(SAMPLE_MIR);
+        let f = &funcs[0];
+
+        let bb0 = &f.basic_blocks[0];
+        // StorageLive(_1) at 2:9: 2:14
+        assert_eq!(bb0.statements[0].source_end_line, Some(2));
+        assert_eq!(bb0.statements[0].source_end_col, Some(14));
+
+        // _2 = Add at 3:13: 3:18
+        assert_eq!(bb0.statements[3].source_end_line, Some(3));
+        assert_eq!(bb0.statements[3].source_end_col, Some(18));
+
+        // goto terminator at 3:5: 5:6 (multi-line span!)
+        let term = bb0.terminator.as_ref().unwrap();
+        assert_eq!(term.source_line, Some(3));
+        assert_eq!(term.source_col, Some(5));
+        assert_eq!(term.source_end_line, Some(5));
+        assert_eq!(term.source_end_col, Some(6));
+    }
+
+    #[test]
+    fn switchint_terminator() {
+        let mir = r#"
+fn switch_test() -> () {
+    let mut _0: ();
+    let _1: bool;
+
+    bb0: {
+        StorageLive(_1);                 // scope 0 at src/main.rs:2:9: 2:10
+        _1 = const true;                 // scope 0 at src/main.rs:2:13: 2:17
+        switchInt(_1) -> [0: bb2, otherwise: bb1]; // scope 0 at src/main.rs:3:5: 3:40
+    }
+
+    bb1: {
+        StorageDead(_1);                 // scope 0 at src/main.rs:5:1: 5:2
+        return;                          // scope 0 at src/main.rs:5:2: 5:2
+    }
+
+    bb2: {
+        unreachable;                     // scope 0 at src/main.rs:4:9: 4:20
+    }
+}
+"#;
+        let funcs = parse_mir(mir);
+        let f = &funcs[0];
+        assert_eq!(f.basic_blocks.len(), 3);
+
+        // bb0: 2 statements + switchInt terminator
+        let bb0 = &f.basic_blocks[0];
+        assert_eq!(bb0.statements.len(), 2);
+        let term = bb0.terminator.as_ref().unwrap();
+        assert!(
+            term.text.starts_with("switchInt"),
+            "Expected switchInt, got: {}",
+            term.text
+        );
+        assert!(term.is_terminator);
+
+        // bb2: 0 statements + unreachable
+        let bb2 = &f.basic_blocks[2];
+        assert_eq!(bb2.statements.len(), 0);
+        let term2 = bb2.terminator.as_ref().unwrap();
+        assert!(term2.text.starts_with("unreachable"));
+    }
+
+    #[test]
+    fn drop_terminator() {
+        let mir = r#"
+fn drop_test() -> () {
+    let _1: String;
+
+    bb0: {
+        StorageLive(_1);                 // scope 0 at src/main.rs:2:9: 2:10
+        _1 = String::from("hello");      // scope 0 at src/main.rs:2:13: 2:28
+        drop(_1) -> bb1;                 // scope 0 at src/main.rs:3:1: 3:2
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/main.rs:3:2: 3:2
+    }
+}
+"#;
+        let funcs = parse_mir(mir);
+        let f = &funcs[0];
+        let bb0 = &f.basic_blocks[0];
+        assert_eq!(bb0.statements.len(), 2);
+        let term = bb0.terminator.as_ref().unwrap();
+        assert!(term.text.starts_with("drop("), "Expected drop, got: {}", term.text);
+    }
+
+    #[test]
+    fn assert_terminator() {
+        let mir = r#"
+fn assert_test() -> () {
+    let _1: [i32; 3];
+    let _2: usize;
+
+    bb0: {
+        _2 = const 5_usize;             // scope 0 at src/main.rs:4:5: 4:10
+        assert(Lt(_2, const 3_usize), "index out of bounds: the length is {} but the index is {}", const 3_usize, _2) -> bb1; // scope 0 at src/main.rs:4:5: 4:15
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/main.rs:5:2: 5:2
+    }
+}
+"#;
+        let funcs = parse_mir(mir);
+        let f = &funcs[0];
+        let bb0 = &f.basic_blocks[0];
+        assert_eq!(bb0.statements.len(), 1);
+        let term = bb0.terminator.as_ref().unwrap();
+        assert!(
+            term.text.starts_with("assert("),
+            "Expected assert, got: {}",
+            term.text
+        );
+    }
+
+    #[test]
+    fn statement_types_recognized() {
+        let mir = r#"
+fn stmt_types() -> () {
+    let mut _0: ();
+    let _1: i32;
+    let _2: &i32;
+
+    bb0: {
+        StorageLive(_1);                 // scope 0 at src/main.rs:2:9: 2:10
+        _1 = const 42_i32;              // scope 0 at src/main.rs:2:13: 2:15
+        StorageLive(_2);                 // scope 1 at src/main.rs:3:9: 3:10
+        _2 = &_1;                        // scope 1 at src/main.rs:3:13: 3:15
+        Nop;                             // scope 0 at src/main.rs:4:5: 4:8
+        StorageDead(_2);                 // scope 1 at src/main.rs:5:1: 5:2
+        StorageDead(_1);                 // scope 0 at src/main.rs:5:1: 5:2
+        return;                          // scope 0 at src/main.rs:5:2: 5:2
+    }
+}
+"#;
+        let funcs = parse_mir(mir);
+        let f = &funcs[0];
+        let bb0 = &f.basic_blocks[0];
+
+        // 7 non-terminator statements
+        assert_eq!(bb0.statements.len(), 7);
+        // Verify statement texts
+        assert!(bb0.statements[0].text.contains("StorageLive(_1)"));
+        assert!(bb0.statements[1].text.contains("_1 = const 42"));
+        assert!(bb0.statements[4].text.contains("Nop"));
+        // Terminator should be return
+        assert!(bb0.terminator.as_ref().unwrap().text.starts_with("return"));
+
+        // None of the statements should be flagged as terminators
+        for stmt in &bb0.statements {
+            assert!(!stmt.is_terminator, "Statement should not be terminator: {}", stmt.text);
+        }
+    }
+
+    #[test]
+    fn parse_location_with_windows_drive() {
+        let result = parse_mir_location(r"C:\Users\dev\src\main.rs:10:5: 10:30");
+        assert!(result.is_some(), "Should parse Windows path with drive letter");
+        let (file, span) = result.unwrap();
+        assert_eq!(file, r"C:\Users\dev\src\main.rs");
+        assert_eq!(span.start_line, 10);
+        assert_eq!(span.start_col, 5);
+        assert_eq!(span.end_line, 10);
+        assert_eq!(span.end_col, 30);
+    }
+
+    #[test]
+    fn scope_inheritance_across_blocks() {
+        // When a statement has no scope annotation, it should inherit the
+        // most recently seen scope context
+        let mir = r#"
+fn inherit_test() -> () {
+    let mut _0: ();
+    let _1: i32;
+
+    bb0: {
+        _1 = const 1_i32;               // scope 0 at src/main.rs:2:5: 2:10
+        _1 = const 2_i32;               // scope 1 at src/main.rs:3:5: 3:10
+        goto -> bb1;                     // scope 1 at src/main.rs:4:5: 4:15
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/main.rs:5:1: 5:2
+    }
+}
+"#;
+        let funcs = parse_mir(mir);
+        let f = &funcs[0];
+
+        // bb0 statements should have explicit scopes
+        let bb0 = &f.basic_blocks[0];
+        assert_eq!(bb0.statements[0].scope, 0);
+        assert_eq!(bb0.statements[1].scope, 1);
+        // bb0 terminator
+        assert_eq!(bb0.terminator.as_ref().unwrap().scope, 1);
+
+        // bb1 terminator has explicit scope 0
+        let bb1 = &f.basic_blocks[1];
+        assert_eq!(bb1.terminator.as_ref().unwrap().scope, 0);
+    }
+
+    #[test]
+    fn index_by_source_line_includes_terminators() {
+        let funcs = parse_mir(SAMPLE_MIR);
+        let f = &funcs[0];
+        let idx = index_by_source_line(f);
+
+        // Line 6 should have entries from bb1's terminators (StorageDead and return)
+        assert!(idx.contains_key(&6), "Line 6 should be indexed (bb1 terminator)");
+    }
+
+    #[test]
+    fn empty_mir_input() {
+        let funcs = parse_mir("");
+        assert!(funcs.is_empty());
+    }
+
+    #[test]
+    fn mir_with_no_blocks() {
+        let mir = r#"
+fn no_blocks() -> () {
+}
+"#;
+        let funcs = parse_mir(mir);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].basic_blocks.len(), 0);
+    }
+
+    #[test]
+    fn call_terminator_assignment_form() {
+        // `_0 = func() -> bb1;` — the assignment is a call terminator
+        let mir = r#"
+fn call_assign() -> i32 {
+    let mut _0: i32;
+
+    bb0: {
+        _0 = add(const 1_i32, const 2_i32) -> bb1; // scope 0 at src/main.rs:2:5: 2:20
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/main.rs:3:1: 3:2
+    }
+}
+"#;
+        let funcs = parse_mir(mir);
+        let f = &funcs[0];
+        let bb0 = &f.basic_blocks[0];
+        assert_eq!(bb0.statements.len(), 0, "Call terminator should not be in statements");
+        let term = bb0.terminator.as_ref().unwrap();
+        assert!(term.text.contains("add("), "Expected call assign terminator, got: {}", term.text);
+        assert!(term.is_terminator);
+    }
+
+    #[test]
+    fn multi_line_span_end_line_gt_start() {
+        // Verify a span like 3:5: 5:6 (covers lines 3 through 5)
+        let result = parse_scope_annotation(
+            "goto -> bb1;                     // scope 1 at src/main.rs:3:5: 5:6",
+        );
+        let (_, _, span) = result.unwrap();
+        let span = span.unwrap();
+        assert!(
+            span.end_line > span.start_line,
+            "Multi-line span end_line ({}) should be > start_line ({})",
+            span.end_line,
+            span.start_line
+        );
+    }
+
+    #[test]
+    fn strip_scope_and_in_scope() {
+        // `// scope` variant
+        assert_eq!(
+            strip_scope_annotation("_1 = foo(); // scope 0 at main.rs:1:1: 1:10"),
+            "_1 = foo();"
+        );
+        // `// in scope` variant
+        assert_eq!(
+            strip_scope_annotation("let _1: i32; // in scope 0 at main.rs:1:1: 1:10"),
+            "let _1: i32;"
+        );
+        // No annotation
+        assert_eq!(strip_scope_annotation("return;"), "return;");
     }
 }
