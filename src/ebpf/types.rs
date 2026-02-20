@@ -138,12 +138,41 @@ pub struct LockTimeline {
     pub events: [TimelineLockEvent; TIMELINE_CAPACITY],
 }
 
+// ─── Zero-copy PMU sample types (BPF perf_event → mmap'd buffer) ────
+
+/// Number of PMU sample events per buffer. Must match PMU_SAMPLE_CAPACITY in common.h.
+pub const PMU_SAMPLE_CAPACITY: usize = 32768;
+pub const PMU_SAMPLE_MASK: u64 = (PMU_SAMPLE_CAPACITY as u64) - 1;
+
+/// PMU sample event captured by BPF perf_event program.
+/// `ts_ns` written last by BPF (non-zero = complete).
+/// Layout matches `struct pmu_sample_event` in bpf/common.h.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PmuSampleBpfEvent {
+    pub ip: u64,
+    pub tid: u32,
+    pub event_type: u8,
+    pub _pad: [u8; 3],
+    pub ts_ns: u64,
+}
+
+/// Full PMU sample timeline buffer (header + 32768 events).
+/// Directly mmap'd from BPF — read via volatile loads.
+#[repr(C)]
+pub struct PmuSampleTimeline {
+    pub hdr: TimelineHeader,
+    pub events: [PmuSampleBpfEvent; PMU_SAMPLE_CAPACITY],
+}
+
 const _: () = {
     assert!(std::mem::size_of::<TimelineHeader>() == 64);
     assert!(std::mem::size_of::<TimelineSchedEvent>() == 24);
     assert!(std::mem::size_of::<TimelineSyscallEvent>() == 24);
     assert!(std::mem::size_of::<TimelineLockEvent>() == 32);
+    assert!(std::mem::size_of::<PmuSampleBpfEvent>() == 24);
     assert!(std::mem::size_of::<SchedTimeline>() == 64 + 24 * TIMELINE_CAPACITY);
     assert!(std::mem::size_of::<SyscallTimeline>() == 64 + 24 * TIMELINE_CAPACITY);
     assert!(std::mem::size_of::<LockTimeline>() == 64 + 32 * TIMELINE_CAPACITY);
+    assert!(std::mem::size_of::<PmuSampleTimeline>() == 64 + 24 * PMU_SAMPLE_CAPACITY);
 };

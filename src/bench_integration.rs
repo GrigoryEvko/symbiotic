@@ -160,9 +160,11 @@ impl BenchProfiler {
         );
 
         // Per-line hardware profiler (IP sampling across all CPUs)
+        // Maximum fidelity: period=1 for LLC/DTLB/branch misses — every single
+        // event captured with its exact instruction pointer. No compromise.
         #[cfg(feature = "line-profiler")]
         let line_profiler = match crate::line_profiler::LineProfiler::new(
-            crate::line_profiler::SamplerConfig::default(),
+            crate::line_profiler::SamplerConfig::maximum_fidelity(),
         ) {
             Ok(lp) => {
                 println!("{} Line Profiler: {} ({} samplers)",
@@ -343,13 +345,31 @@ impl BenchProfiler {
         // Full sensory snapshot — organism knows itself
         snapshot.sensory_snapshot = Some(crate::senses::SensorySnapshot::capture());
 
-        // Per-line profiling: stop sampling, resolve IPs, export .symbiot
+        // Per-line profiling: drain BPF PMU samples, stop perf_event sampling,
+        // merge histograms, resolve IPs, export .symbiot
         #[cfg(feature = "line-profiler")]
         let (line_trace, line_ip_histograms, line_pmu_samples) = {
+            // Drain BPF PMU samples (LLC/branch/DTLB from zero-copy mmapable array)
+            let (bpf_histograms, bpf_timestamped) = {
+                #[cfg(feature = "ebpf")]
+                {
+                    drain_bpf_pmu_samples(self.ebpf_profiler.as_ref().as_ref())
+                }
+                #[cfg(not(feature = "ebpf"))]
+                {
+                    (hashbrown::HashMap::new(), Vec::new())
+                }
+            };
+
             let lp = self.line_profiler.lock().take();
             match lp {
                 Some(profiler) => {
-                    let result = profiler.stop_and_resolve(&self.name, wall_secs);
+                    // Pass BPF histograms to merge with perf_event histograms
+                    let mut result = profiler.stop_and_resolve(&self.name, wall_secs, bpf_histograms);
+
+                    // Merge BPF timestamped samples for timeline
+                    result.timestamped_samples.extend(bpf_timestamped);
+
                     let path = std::path::PathBuf::from(format!("{}.symbiot", self.name));
                     if let Err(e) = result.trace.write_to(&path) {
                         eprintln!("[line-profiler] Failed to write {}: {}", path.display(), e);
@@ -441,19 +461,12 @@ impl BenchProfiler {
                     // Inject PMU timestamped samples as point events
                     #[cfg(feature = "line-profiler")]
                     {
-                        use crate::line_profiler::EventKind;
                         sources.pmu_samples = line_pmu_samples.iter().map(|s| {
                             crate::timeline::PmuSampleEvent {
                                 ts_ns: s.ts_ns,
                                 ip: s.ip,
                                 tid: s.tid,
-                                event_type: match s.kind {
-                                    EventKind::Cycles => 0,
-                                    EventKind::L1dMiss => 1,
-                                    EventKind::LlcMiss => 2,
-                                    EventKind::BranchMiss => 3,
-                                    EventKind::DtlbMiss => 4,
-                                },
+                                event_type: s.kind.to_bpf_type(),
                             }
                         }).collect();
 
@@ -672,6 +685,73 @@ impl BenchProfiler {
             None
         }
     }
+}
+
+/// Drain BPF mmapable PMU samples and convert to IP histograms + timestamped samples.
+///
+/// The BPF path captures LLC/branch/DTLB misses at period=1 (every single event)
+/// via zero-copy mmapable arrays. This function drains the entire buffer and
+/// returns data in the same format as the perf_event path for seamless merging.
+#[cfg(all(feature = "ebpf", feature = "line-profiler"))]
+fn drain_bpf_pmu_samples(
+    ebpf: Option<&crate::ebpf::EbpfProfiler>,
+) -> (
+    hashbrown::HashMap<crate::line_profiler::EventKind, hashbrown::HashMap<u64, u64>>,
+    Vec<crate::line_profiler::TimestampedSample>,
+) {
+    use crate::line_profiler::EventKind;
+
+    let mut histograms: hashbrown::HashMap<EventKind, hashbrown::HashMap<u64, u64>> = hashbrown::HashMap::new();
+    let mut timestamped = Vec::new();
+
+    let ebpf = match ebpf {
+        Some(e) => e,
+        None => return (histograms, timestamped),
+    };
+
+    if !ebpf.timeline.has_pmu_samples() {
+        return (histograms, timestamped);
+    }
+
+    // Drain all PMU samples from BPF buffer (cursor 0 = drain from the beginning)
+    let (samples, _new_cursor) = ebpf.timeline.drain_pmu_samples(0);
+
+    if samples.is_empty() {
+        return (histograms, timestamped);
+    }
+
+    let mut per_event_counts = [0u64; 5]; // indexed by event_type
+
+    for sample in &samples {
+        let kind = match EventKind::from_bpf_type(sample.event_type) {
+            Some(k) => k,
+            None => continue,
+        };
+
+        // IP histogram
+        let hist = histograms.entry(kind).or_default();
+        *hist.entry(sample.ip).or_insert(0) += 1;
+
+        // Timestamped sample for timeline
+        timestamped.push(crate::line_profiler::TimestampedSample {
+            ts_ns: sample.ts_ns,
+            ip: sample.ip,
+            tid: sample.tid,
+            kind,
+        });
+
+        per_event_counts[sample.event_type as usize] += 1;
+    }
+
+    eprintln!(
+        "[bpf-pmu] Drained {} samples from zero-copy buffer (LLC:{}, branch:{}, DTLB:{})",
+        samples.len(),
+        per_event_counts[2],
+        per_event_counts[3],
+        per_event_counts[4],
+    );
+
+    (histograms, timestamped)
 }
 
 impl Drop for BenchProfiler {

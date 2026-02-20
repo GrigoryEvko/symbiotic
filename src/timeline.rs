@@ -78,27 +78,29 @@ pub struct Timeline {
     pub region_names: Vec<String>,
 }
 
-/// Hard cap before downsampling kicks in.
-const MAX_TIMELINE_EVENTS: usize = 100_000;
+/// Hard cap for span events (regions, off-CPU, syscalls, locks).
+/// These are always preserved in full — they form the structural backbone.
+const MAX_SPAN_EVENTS: usize = 500_000;
+
+/// Hard cap for PMU point events before downsampling kicks in.
+/// Point events are statistical samples — thinning preserves distribution.
+const MAX_PMU_EVENTS: usize = 200_000;
 
 impl Timeline {
     /// Build a unified timeline from all available sources.
     /// All timestamps are CLOCK_MONOTONIC — zero alignment correction.
     pub fn build(sources: TimelineSources) -> Self {
-        let capacity = sources.sched_events.len()
+        // ── Phase 1: Collect span events (structural backbone — never dropped) ──
+
+        let span_cap = sources.sched_events.len()
             + sources.syscall_events.len()
             + sources.lock_events.len()
-            + sources.region_events.len()
-            + sources.pmu_samples.len();
+            + sources.region_events.len();
+        let mut spans = Vec::with_capacity(span_cap.min(MAX_SPAN_EVENTS));
 
-        let mut events = Vec::with_capacity(capacity.min(MAX_TIMELINE_EVENTS + 1024));
-
-        // ── BPF sched_switch → OffCpu spans ───────────────────────
         for e in &sources.sched_events {
-            if e.ts_ns == 0 {
-                continue;
-            }
-            events.push(TimelineEvent {
+            if e.ts_ns == 0 { continue; }
+            spans.push(TimelineEvent {
                 ts_ns: e.ts_ns.saturating_sub(e.off_cpu_ns),
                 end_ns: e.ts_ns,
                 tid: e.tid,
@@ -109,12 +111,9 @@ impl Timeline {
             });
         }
 
-        // ── BPF syscall_latency → Syscall spans ──────────────────
         for e in &sources.syscall_events {
-            if e.ts_ns == 0 {
-                continue;
-            }
-            events.push(TimelineEvent {
+            if e.ts_ns == 0 { continue; }
+            spans.push(TimelineEvent {
                 ts_ns: e.ts_ns.saturating_sub(e.duration_ns),
                 end_ns: e.ts_ns,
                 tid: e.tid,
@@ -126,12 +125,9 @@ impl Timeline {
             });
         }
 
-        // ── BPF lock_contention → Lock spans ─────────────────────
         for e in &sources.lock_events {
-            if e.ts_ns == 0 {
-                continue;
-            }
-            events.push(TimelineEvent {
+            if e.ts_ns == 0 { continue; }
+            spans.push(TimelineEvent {
                 ts_ns: e.ts_ns.saturating_sub(e.wait_ns),
                 end_ns: e.ts_ns,
                 tid: e.tid,
@@ -142,9 +138,8 @@ impl Timeline {
             });
         }
 
-        // ── Region timestamps → Region spans ─────────────────────
         for e in &sources.region_events {
-            events.push(TimelineEvent {
+            spans.push(TimelineEvent {
                 ts_ns: e.enter_ns,
                 end_ns: e.exit_ns,
                 tid: e.tid,
@@ -160,9 +155,17 @@ impl Timeline {
             });
         }
 
-        // ── PMU samples → point events ───────────────────────────
-        for e in &sources.pmu_samples {
-            events.push(TimelineEvent {
+        // Truncate spans if over hard cap (unlikely but safe)
+        if spans.len() > MAX_SPAN_EVENTS {
+            spans.truncate(MAX_SPAN_EVENTS);
+        }
+
+        // ── Phase 2: Collect + downsample PMU point events ──────────────
+
+        let mut pmu_events: Vec<TimelineEvent> = sources
+            .pmu_samples
+            .iter()
+            .map(|e| TimelineEvent {
                 ts_ns: e.ts_ns,
                 end_ns: e.ts_ns,
                 tid: e.tid,
@@ -170,23 +173,28 @@ impl Timeline {
                     ip: e.ip,
                     event_type: e.event_type,
                 },
-            });
-        }
+            })
+            .collect();
 
-        // Sort by span start
-        events.sort_unstable_by_key(|e| e.ts_ns);
-
-        // Downsample if over cap: keep evenly-spaced events
-        if events.len() > MAX_TIMELINE_EVENTS {
-            let step = events.len() / MAX_TIMELINE_EVENTS;
-            let mut downsampled = Vec::with_capacity(MAX_TIMELINE_EVENTS);
-            for (i, event) in events.iter().enumerate() {
-                if i % step == 0 || i == events.len() - 1 {
-                    downsampled.push(event.clone());
+        // Thin PMU events if over cap — keep evenly-spaced samples
+        if pmu_events.len() > MAX_PMU_EVENTS {
+            pmu_events.sort_unstable_by_key(|e| e.ts_ns);
+            let step = pmu_events.len() / MAX_PMU_EVENTS;
+            let mut thinned = Vec::with_capacity(MAX_PMU_EVENTS);
+            for (i, event) in pmu_events.iter().enumerate() {
+                if i % step == 0 || i == pmu_events.len() - 1 {
+                    thinned.push(event.clone());
                 }
             }
-            events = downsampled;
+            pmu_events = thinned;
         }
+
+        // ── Phase 3: Merge and sort ─────────────────────────────────────
+
+        let mut events = Vec::with_capacity(spans.len() + pmu_events.len());
+        events.append(&mut spans);
+        events.append(&mut pmu_events);
+        events.sort_unstable_by_key(|e| e.ts_ns);
 
         // Compute time range
         let start_ns = events.first().map_or(0, |e| e.ts_ns);

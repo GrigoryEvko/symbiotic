@@ -94,7 +94,7 @@ impl EbpfProfiler {
         {
             let n = programs.active_count();
             if n > 0 {
-                eprintln!("[symbiot] eBPF: {n}/3 programs active — kernel-side profiling online");
+                eprintln!("[symbiot] eBPF: {n}/4 programs active — kernel-side profiling online");
             }
         }
 
@@ -103,6 +103,7 @@ impl EbpfProfiler {
             programs.sched.as_ref(),
             programs.syscall.as_ref(),
             programs.lock.as_ref(),
+            programs.pmu.as_ref(),
         );
         #[cfg(not(feature = "ebpf"))]
         let tl_reader = timeline::TimelineReader::empty();

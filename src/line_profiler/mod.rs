@@ -1,19 +1,23 @@
 //! Per-line hardware profiling — the app knows which source line caused each cache miss.
 //!
-//! Samples 5 hardware PMU events (cycles, L1D miss, LLC miss, branch miss, DTLB miss)
-//! with instruction pointer capture across all CPUs. After profiling, resolves IPs to
-//! source lines via DWARF and exports a `.symbiot` trace file for IDE viewing.
+//! Two data planes capture 5 hardware PMU events with instruction pointer attribution:
+//!
+//! - **perf_event ring buffer** (high-rate): cycles + L1D misses
+//! - **BPF mmapable array** (rare, period=1): LLC miss, branch miss, DTLB miss
+//!
+//! After profiling, resolves IPs to source lines via DWARF and exports a `.symbiot` trace.
 //!
 //! # Architecture
 //!
 //! ```text
-//! [per-CPU perf_event samplers] → drain → [IP histograms]
-//!                                            ↓
-//!                               [blazesym batch DWARF resolution]
-//!                                            ↓
-//!                               [per-(file, line) aggregation]
-//!                                            ↓
-//!                               [.symbiot JSON trace file]
+//! [perf_event samplers (cycles+L1D)] ──┐
+//!                                       ├── drain → [merged IP histograms]
+//! [BPF mmapable (LLC+branch+DTLB)]  ──┘               ↓
+//!                                          [blazesym batch DWARF resolution]
+//!                                                      ↓
+//!                                          [per-(file, line) aggregation]
+//!                                                      ↓
+//!                                          [.symbiot JSON trace file]
 //! ```
 //!
 //! # Feature gate
@@ -44,7 +48,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
-pub use sampler::{EventKind, SamplerConfig};
+pub use sampler::{DrainStats, EventKind, SamplerConfig, TimestampedSample};
 pub use symbiot::SymbiotTrace;
 
 /// Result of stopping the line profiler: resolved trace + raw IP histograms + timestamped samples.
@@ -78,18 +82,59 @@ impl LineProfiler {
         Ok(Self { samplers, config })
     }
 
-    /// Stop sampling, drain ring buffers, resolve IPs, and build a trace.
+    /// Stop sampling, drain ring buffers, merge BPF samples, resolve IPs, and build a trace.
+    ///
+    /// `bpf_histograms` contains IP histograms from the BPF mmapable path (LLC/branch/DTLB).
+    /// These are merged with the perf_event ring buffer histograms (cycles/L1D) before
+    /// DWARF resolution. Pass an empty map if BPF path is not available.
     ///
     /// This is the expensive step: DWARF resolution can take 100-500ms for
     /// 10K unique IPs. Call this at the end of profiling, not on the hot path.
-    ///
-    /// Returns both the resolved trace and the raw IP histograms. The histograms
-    /// are needed by the disassembler to annotate individual instructions.
-    pub fn stop_and_resolve(mut self, name: &str, duration_secs: f64) -> LineProfileResult {
-        // 1. Drain all ring buffers → per-event IP histograms + timestamped samples.
-        //    drain_all_timestamped gives us both the frequency maps (for DWARF
-        //    resolution + disassembly) and per-sample timestamps (for the timeline).
-        let (ip_histograms, timestamped_samples) = self.samplers.drain_all_timestamped();
+    pub fn stop_and_resolve(
+        mut self,
+        name: &str,
+        duration_secs: f64,
+        bpf_histograms: HashMap<EventKind, HashMap<u64, u64>>,
+    ) -> LineProfileResult {
+        // 1. Drain perf_event ring buffers → IP histograms + timestamped samples + loss stats.
+        let (mut ip_histograms, timestamped_samples, stats) = self.samplers.drain_all_timestamped();
+
+        // 1b. Merge BPF mmapable path histograms (LLC/branch/DTLB)
+        for (kind, bpf_hist) in bpf_histograms {
+            let hist = ip_histograms.entry(kind).or_default();
+            for (ip, count) in bpf_hist {
+                *hist.entry(ip).or_insert(0) += count;
+            }
+        }
+
+        // Report drain statistics — makes sample loss visible
+        if stats.total_lost > 0 {
+            eprintln!(
+                "[line-profiler] WARNING: {}/{} samples lost ({:.1}% capture rate) — consider larger ring buffers",
+                stats.total_lost,
+                stats.total_captured + stats.total_lost,
+                stats.capture_rate() * 100.0,
+            );
+            for &(kind, captured, lost) in &stats.per_event {
+                if lost > 0 {
+                    eprintln!("[line-profiler]   {}: {} captured, {} lost", kind.name(), captured, lost);
+                }
+            }
+        } else {
+            eprintln!(
+                "[line-profiler] Drained {} samples, {} timestamped (zero loss)",
+                stats.total_captured,
+                timestamped_samples.len(),
+            );
+            for &(kind, captured, _) in &stats.per_event {
+                if captured > 0 {
+                    let period = self.config.period_for(kind);
+                    let fidelity = if period == 1 { "EVERY event" } else { "sampled" };
+                    eprintln!("[line-profiler]   {}: {} samples (period={}, {})",
+                        kind.name(), captured, period, fidelity);
+                }
+            }
+        }
 
         // 2. Collect unique IPs across all events
         let mut all_ips: hashbrown::HashSet<u64> = hashbrown::HashSet::new();
@@ -151,12 +196,13 @@ impl LineProfiler {
         }
 
         // 5. Build the trace document
+        // BPF path events (LLC/branch/DTLB) always use period=1
         let sample_config = symbiot::SamplePeriods {
             cycles: self.config.cycles_period,
             l1d_miss: self.config.l1d_period,
-            llc_miss: self.config.llc_period,
-            branch_miss: self.config.branch_period,
-            dtlb_miss: self.config.dtlb_period,
+            llc_miss: 1,
+            branch_miss: 1,
+            dtlb_miss: 1,
         };
 
         let trace = symbiot::build_trace(
@@ -174,8 +220,14 @@ impl LineProfiler {
     /// Export a `.symbiot` trace file (zstd-compressed) after stopping.
     ///
     /// Convenience wrapper that calls `stop_and_resolve` then writes compressed trace.
-    pub fn export(self, name: &str, duration_secs: f64, path: &Path) -> io::Result<LineProfileResult> {
-        let result = self.stop_and_resolve(name, duration_secs);
+    pub fn export(
+        self,
+        name: &str,
+        duration_secs: f64,
+        path: &Path,
+        bpf_histograms: HashMap<EventKind, HashMap<u64, u64>>,
+    ) -> io::Result<LineProfileResult> {
+        let result = self.stop_and_resolve(name, duration_secs, bpf_histograms);
         result.trace.write_to(path)?;
         let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         eprintln!(

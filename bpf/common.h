@@ -134,6 +134,30 @@ struct lock_timeline {
     struct timeline_lock_event events[TIMELINE_CAPACITY];
 };
 
+/* ─── PMU sample circular buffer (BPF perf_event → mmap'd zero-copy) ─── */
+
+#define PMU_SAMPLE_CAPACITY 32768       /* 2^15 events, larger than timeline */
+#define PMU_SAMPLE_MASK     (PMU_SAMPLE_CAPACITY - 1)
+
+/*
+ * PMU sample event — one per hardware counter overflow.
+ * event_type: 0=cycles, 1=L1D-miss, 2=LLC-miss, 3=branch-miss, 4=DTLB-miss
+ * Write ts_ns LAST as completion marker (same protocol as timeline events).
+ */
+struct pmu_sample_event {
+    __u64 ip;           /* instruction pointer (userspace virtual addr) */
+    __u32 tid;          /* thread ID */
+    __u8  event_type;   /* PMU event discriminator */
+    __u8  _pad[3];      /* align to 8 bytes */
+    __u64 ts_ns;        /* bpf_ktime_get_ns() — WRITTEN LAST */
+};
+
+/* Full PMU sample buffer (header + ring) */
+struct pmu_sample_timeline {
+    struct timeline_header hdr;
+    struct pmu_sample_event events[PMU_SAMPLE_CAPACITY];
+};
+
 /* ─── Helper: check if current task belongs to our target process ───── */
 
 static __always_inline bool is_target(void)

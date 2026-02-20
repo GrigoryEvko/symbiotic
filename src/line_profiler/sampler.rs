@@ -1,19 +1,36 @@
-//! Per-CPU IP sampling for multiple hardware PMU events.
+//! Per-CPU IP sampling for high-frequency hardware PMU events.
 //!
-//! Opens one `perf_event` sampler per online CPU per event type (cycles, L1D miss,
-//! LLC miss, branch miss, DTLB miss). Each sampler captures the instruction pointer
-//! on overflow, enabling per-source-line attribution after DWARF resolution.
+//! Opens one `perf_event` sampler per online CPU for cycles and L1D misses only.
+//! Rare events (LLC miss, branch miss, DTLB miss) are captured by the BPF
+//! perf_event path with period=1 (every single event) via zero-copy mmapable
+//! arrays — see `bpf/pmu_sample.bpf.c`.
 //!
 //! Uses `any_pid() + one_cpu(N)` (the same approach as `perf record -p PID`) to
 //! capture samples from ALL process threads, including rayon workers.
 //!
 //! AMD Zen doesn't support generic `PERF_COUNT_HW_CACHE_*` events, so we fall back
 //! to CPU-specific raw event codes when generic events fail.
+//!
+//! # Two Data Planes
+//!
+//! ```text
+//! High-frequency (perf_event ring buffer):
+//!   cycles (period=50K)     → ~80K samples/s/core
+//!   L1D-miss (period=100)   → variable, depends on miss rate
+//!
+//! Rare events (BPF mmapable array, period=1):
+//!   LLC-miss   → every single miss, zero-copy from NMI
+//!   branch-miss → every single miss, zero-copy from NMI
+//!   DTLB-miss  → every single miss, zero-copy from NMI
+//! ```
 
 use hashbrown::HashMap;
 use perf_event::events::{Cache, CacheId, CacheOp, CacheResult, Hardware, Raw};
 use perf_event::{Builder, SampleFlag};
 use std::io;
+
+/// x86_64 page size (used for ring buffer mmap sizing).
+const PAGE_SIZE: usize = 4096;
 
 /// Which hardware event to sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,12 +43,19 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// All 5 event types (used for IP histogram merging).
     pub const ALL: [EventKind; 5] = [
         EventKind::Cycles,
         EventKind::L1dMiss,
         EventKind::LlcMiss,
         EventKind::BranchMiss,
         EventKind::DtlbMiss,
+    ];
+
+    /// Events handled by the perf_event ring buffer path.
+    pub const PERF_EVENT_PATH: [EventKind; 2] = [
+        EventKind::Cycles,
+        EventKind::L1dMiss,
     ];
 
     pub fn name(self) -> &'static str {
@@ -41,6 +65,29 @@ impl EventKind {
             EventKind::LlcMiss => "LLC-miss",
             EventKind::BranchMiss => "branch-miss",
             EventKind::DtlbMiss => "DTLB-miss",
+        }
+    }
+
+    /// Convert BPF event_type u8 to EventKind.
+    pub fn from_bpf_type(t: u8) -> Option<Self> {
+        match t {
+            0 => Some(EventKind::Cycles),
+            1 => Some(EventKind::L1dMiss),
+            2 => Some(EventKind::LlcMiss),
+            3 => Some(EventKind::BranchMiss),
+            4 => Some(EventKind::DtlbMiss),
+            _ => None,
+        }
+    }
+
+    /// Convert EventKind to BPF event_type u8.
+    pub fn to_bpf_type(self) -> u8 {
+        match self {
+            EventKind::Cycles => 0,
+            EventKind::L1dMiss => 1,
+            EventKind::LlcMiss => 2,
+            EventKind::BranchMiss => 3,
+            EventKind::DtlbMiss => 4,
         }
     }
 }
@@ -59,6 +106,8 @@ struct EventGroup {
 }
 
 /// All samplers across all events and all CPUs.
+/// Only handles cycles + L1D via perf_event ring buffers.
+/// LLC/branch/DTLB are handled by BPF (see ebpf/controller.rs).
 pub struct EventSamplers {
     groups: Vec<EventGroup>,
     our_pid: u32,
@@ -74,15 +123,32 @@ pub struct TimestampedSample {
     pub kind: EventKind,
 }
 
+/// Statistics from draining the ring buffers.
+#[derive(Debug, Default)]
+pub struct DrainStats {
+    /// Total samples successfully captured across all events and CPUs.
+    pub total_captured: u64,
+    /// Total samples lost due to ring buffer overflow.
+    pub total_lost: u64,
+    /// Per-event breakdown.
+    pub per_event: Vec<(EventKind, u64, u64)>, // (kind, captured, lost)
+}
+
+impl DrainStats {
+    /// Overall capture rate (0.0–1.0). Returns 1.0 if nothing was sampled.
+    pub fn capture_rate(&self) -> f64 {
+        let total = self.total_captured + self.total_lost;
+        if total == 0 { 1.0 } else { self.total_captured as f64 / total as f64 }
+    }
+}
+
 /// Configuration for sample periods per event.
 #[derive(Debug, Clone)]
 pub struct SamplerConfig {
     pub cycles_period: u64,
     pub l1d_period: u64,
-    pub llc_period: u64,
-    pub branch_period: u64,
-    pub dtlb_period: u64,
     /// Ring buffer pages per sampler (each page = 4KB).
+    /// Must be a power of two. Total buffer = ring_pages × 4096 bytes.
     pub ring_pages: usize,
 }
 
@@ -91,22 +157,30 @@ impl Default for SamplerConfig {
         Self {
             cycles_period: 1_000_000, // ~4K samples/s/core at 4GHz
             l1d_period: 10_000,
-            llc_period: 1_000,
-            branch_period: 100_000,
-            dtlb_period: 10_000,
-            ring_pages: 16, // 64KB per sampler
+            ring_pages: 32, // 128KB per sampler = 4096 records
         }
     }
 }
 
 impl SamplerConfig {
-    fn period_for(&self, kind: EventKind) -> u64 {
+    /// Maximum fidelity for the perf_event path.
+    ///
+    /// Aggressive periods for cycles and L1D misses.
+    /// LLC/branch/DTLB are period=1 via BPF — not configured here.
+    pub fn maximum_fidelity() -> Self {
+        Self {
+            cycles_period: 50_000,     // 20× more precise than default
+            l1d_period: 100,           // 100× more precise than default
+            ring_pages: 128,           // 512KB per sampler = 16384 records
+        }
+    }
+
+    pub fn period_for(&self, kind: EventKind) -> u64 {
         match kind {
             EventKind::Cycles => self.cycles_period,
             EventKind::L1dMiss => self.l1d_period,
-            EventKind::LlcMiss => self.llc_period,
-            EventKind::BranchMiss => self.branch_period,
-            EventKind::DtlbMiss => self.dtlb_period,
+            // BPF path events — not handled by this config
+            EventKind::LlcMiss | EventKind::BranchMiss | EventKind::DtlbMiss => 1,
         }
     }
 }
@@ -116,12 +190,6 @@ impl SamplerConfig {
 mod amd_raw {
     /// L1 Data Cache Misses (PMC event 0x41, unit mask 0x01)
     pub const L1D_MISS: u64 = 0x0141;
-    /// L2 Cache Misses from DC Misses (PMC event 0x64, unit mask 0x01)
-    pub const L2_MISS: u64 = 0x0164;
-    /// Retired Branch Instructions Mispredicted (event 0xC3, umask 0x00)
-    pub const BR_MISS_RETIRED: u64 = 0x00C3;
-    /// L1 DTLB miss, L2 DTLB hit or miss (event 0x45, umask 0xFF)
-    pub const DTLB_MISS: u64 = 0xFF45;
 }
 
 /// Try to build a sampler for the given event on the given CPU.
@@ -130,15 +198,15 @@ fn open_one(
     kind: EventKind,
     period: u64,
     cpu: usize,
-    ring_pages: usize,
+    ring_buffer_bytes: usize,
 ) -> io::Result<perf_event::Sampler> {
     // Try generic event first
-    if let Ok(s) = try_open(build_generic(kind, period), cpu, ring_pages) {
+    if let Ok(s) = try_open(build_generic(kind, period), cpu, ring_buffer_bytes) {
         return Ok(s);
     }
-    // Fallback: AMD raw event (for cache events that fail with ENOENT on Zen)
+    // Fallback: AMD raw event (for L1D cache events that fail with ENOENT on Zen)
     if let Some(raw_code) = amd_fallback(kind) {
-        if let Ok(s) = try_open(build_raw(raw_code, period), cpu, ring_pages) {
+        if let Ok(s) = try_open(build_raw(raw_code, period), cpu, ring_buffer_bytes) {
             return Ok(s);
         }
     }
@@ -151,11 +219,11 @@ fn open_one(
 fn try_open(
     mut builder: Builder<'static>,
     cpu: usize,
-    ring_pages: usize,
+    ring_buffer_bytes: usize,
 ) -> io::Result<perf_event::Sampler> {
     builder.any_pid().one_cpu(cpu);
     let counter = builder.build()?;
-    let mut sampler = counter.sampled(ring_pages)?;
+    let mut sampler = counter.sampled(ring_buffer_bytes)?;
     sampler.enable()?;
     Ok(sampler)
 }
@@ -170,17 +238,8 @@ fn build_generic(kind: EventKind, period: u64) -> Builder<'static> {
             operation: CacheOp::READ,
             result: CacheResult::MISS,
         }),
-        EventKind::LlcMiss => Builder::new(Cache {
-            which: CacheId::LL,
-            operation: CacheOp::READ,
-            result: CacheResult::MISS,
-        }),
-        EventKind::BranchMiss => Builder::new(Hardware::BRANCH_MISSES),
-        EventKind::DtlbMiss => Builder::new(Cache {
-            which: CacheId::DTLB,
-            operation: CacheOp::READ,
-            result: CacheResult::MISS,
-        }),
+        // LLC/branch/DTLB handled by BPF — should never reach here
+        _ => Builder::new(Hardware::CPU_CYCLES),
     };
     b.sample(SampleFlag::IP)
         .sample(SampleFlag::TID)
@@ -202,37 +261,37 @@ fn build_raw(code: u64, period: u64) -> Builder<'static> {
 /// Return the AMD raw event code fallback for a given event kind.
 fn amd_fallback(kind: EventKind) -> Option<u64> {
     match kind {
-        EventKind::Cycles => None, // CPU_CYCLES should always work
+        EventKind::Cycles => None,
         EventKind::L1dMiss => Some(amd_raw::L1D_MISS),
-        EventKind::LlcMiss => Some(amd_raw::L2_MISS),
-        EventKind::BranchMiss => Some(amd_raw::BR_MISS_RETIRED),
-        EventKind::DtlbMiss => Some(amd_raw::DTLB_MISS),
+        // LLC/branch/DTLB handled by BPF
+        _ => None,
     }
 }
 
 impl EventSamplers {
-    /// Open per-CPU samplers for all event types.
+    /// Open per-CPU samplers for cycles + L1D misses only.
     ///
-    /// Gracefully skips events or CPUs that fail to open (e.g., unsupported
-    /// cache events on some hardware). Returns `Err` only if zero samplers
-    /// could be opened across all events.
+    /// LLC/branch/DTLB are captured by BPF perf_event programs with period=1,
+    /// writing to a shared mmapable circular buffer (see bpf/pmu_sample.bpf.c).
     pub fn open(config: &SamplerConfig) -> io::Result<Self> {
         let online_cpus = online_cpu_list();
         let our_pid = std::process::id();
         let mut groups = Vec::new();
         let mut total_opened = 0usize;
 
-        for &kind in &EventKind::ALL {
+        let ring_buffer_bytes = config.ring_pages * PAGE_SIZE;
+
+        // Only open samplers for high-frequency events (cycles + L1D)
+        for &kind in &EventKind::PERF_EVENT_PATH {
             let period = config.period_for(kind);
             let mut samplers = Vec::new();
 
             for &cpu in &online_cpus {
-                match open_one(kind, period, cpu, config.ring_pages) {
+                match open_one(kind, period, cpu, ring_buffer_bytes) {
                     Ok(s) => {
                         samplers.push(CpuSampler { sampler: s, cpu });
                     }
                     Err(_) => {
-                        // First CPU failure → skip remaining CPUs for this event
                         if samplers.is_empty() {
                             eprintln!(
                                 "[line-profiler] {} not available on this CPU",
@@ -258,104 +317,87 @@ impl EventSamplers {
         }
 
         let event_names: Vec<&str> = groups.iter().map(|g| g.kind.name()).collect();
+        let buf_kb = ring_buffer_bytes / 1024;
+        let records_per_cpu = ring_buffer_bytes / 32;
         eprintln!(
-            "[line-profiler] {} active: [{}] × {} CPUs = {} samplers",
-            groups.len(),
+            "[line-profiler] perf_event path: [{}] × {} CPUs = {} samplers ({}KB buf, ~{} records/CPU)",
             event_names.join(", "),
             online_cpus.len(),
-            total_opened
+            total_opened,
+            buf_kb,
+            records_per_cpu,
+        );
+        eprintln!(
+            "[line-profiler] BPF path: [LLC-miss, branch-miss, DTLB-miss] × {} CPUs (period=1, zero-copy)",
+            online_cpus.len(),
         );
 
         Ok(Self { groups, our_pid })
     }
 
-    /// Drain all ring buffers and return per-event IP histograms.
+    /// Drain all ring buffers: IP histograms + timestamped samples + loss stats.
     ///
     /// Filters samples to only include our process's threads.
-    /// Each histogram maps instruction_pointer → sample_count.
-    pub fn drain_all(&mut self) -> HashMap<EventKind, HashMap<u64, u64>> {
-        let mut result: HashMap<EventKind, HashMap<u64, u64>> = HashMap::new();
-
-        for group in &mut self.groups {
-            let hist = result.entry(group.kind).or_default();
-
-            for cs in &mut group.samplers {
-                while let Some(record) = cs.sampler.next_record() {
-                    // PERF_RECORD_SAMPLE = 9
-                    if record.ty() != 9 {
-                        continue;
-                    }
-                    if let Ok(perf_event::data::Record::Sample(sample)) = record.parse_record() {
-                        // Filter: only our process
-                        if let Some(pid) = sample.pid() {
-                            if pid != self.our_pid {
-                                continue;
-                            }
-                        }
-                        // Capture instruction pointer
-                        if let Some(ip) = sample.ip() {
-                            // Skip kernel IPs
-                            if ip >= 0xFFFF_8000_0000_0000 {
-                                continue;
-                            }
-                            *hist.entry(ip).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        result
-    }
-
-    /// Drain all ring buffers and return both IP histograms AND timestamped samples.
-    ///
-    /// The histograms are the same as `drain_all()` — per-event IP frequency maps.
-    /// The timestamped samples provide per-sample timing for the timeline visualizer.
-    /// Each sample's `ts_ns` comes from the kernel's perf clock (sample.time()).
+    /// Detects PERF_RECORD_LOST to report ring buffer overflow.
     pub fn drain_all_timestamped(
         &mut self,
-    ) -> (HashMap<EventKind, HashMap<u64, u64>>, Vec<TimestampedSample>) {
+    ) -> (HashMap<EventKind, HashMap<u64, u64>>, Vec<TimestampedSample>, DrainStats) {
         let mut histograms: HashMap<EventKind, HashMap<u64, u64>> = HashMap::new();
         let mut timestamped = Vec::new();
+        let mut stats = DrainStats::default();
 
         for group in &mut self.groups {
             let hist = histograms.entry(group.kind).or_default();
+            let mut captured = 0u64;
+            let mut lost = 0u64;
 
             for cs in &mut group.samplers {
                 while let Some(record) = cs.sampler.next_record() {
-                    if record.ty() != 9 {
-                        continue;
-                    }
-                    if let Ok(perf_event::data::Record::Sample(sample)) = record.parse_record() {
-                        if let Some(pid) = sample.pid() {
-                            if pid != self.our_pid {
-                                continue;
-                            }
-                        }
-                        if let Some(ip) = sample.ip() {
-                            if ip >= 0xFFFF_8000_0000_0000 {
-                                continue;
-                            }
-                            *hist.entry(ip).or_insert(0) += 1;
+                    match record.ty() {
+                        // PERF_RECORD_SAMPLE = 9
+                        9 => {
+                            if let Ok(perf_event::data::Record::Sample(sample)) = record.parse_record() {
+                                if let Some(pid) = sample.pid() {
+                                    if pid != self.our_pid {
+                                        continue;
+                                    }
+                                }
+                                if let Some(ip) = sample.ip() {
+                                    if ip >= 0xFFFF_8000_0000_0000 {
+                                        continue;
+                                    }
+                                    *hist.entry(ip).or_insert(0) += 1;
+                                    captured += 1;
 
-                            // Extract timestamp for timeline
-                            if let Some(ts) = sample.time() {
-                                let tid = sample.tid().unwrap_or(0);
-                                timestamped.push(TimestampedSample {
-                                    ts_ns: ts,
-                                    ip,
-                                    tid,
-                                    kind: group.kind,
-                                });
+                                    if let Some(ts) = sample.time() {
+                                        let tid = sample.tid().unwrap_or(0);
+                                        timestamped.push(TimestampedSample {
+                                            ts_ns: ts,
+                                            ip,
+                                            tid,
+                                            kind: group.kind,
+                                        });
+                                    }
+                                }
                             }
                         }
+                        // PERF_RECORD_LOST = 2
+                        2 => {
+                            if let Ok(perf_event::data::Record::Lost(l)) = record.parse_record() {
+                                lost += l.lost;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
+
+            stats.per_event.push((group.kind, captured, lost));
+            stats.total_captured += captured;
+            stats.total_lost += lost;
         }
 
-        (histograms, timestamped)
+        (histograms, timestamped, stats)
     }
 
     /// Total number of active samplers.
@@ -363,7 +405,7 @@ impl EventSamplers {
         self.groups.iter().map(|g| g.samplers.len()).sum()
     }
 
-    /// Which events are being sampled.
+    /// Which events are being sampled via the perf_event path.
     pub fn active_events(&self) -> Vec<EventKind> {
         self.groups.iter().map(|g| g.kind).collect()
     }

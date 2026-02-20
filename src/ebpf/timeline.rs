@@ -38,12 +38,13 @@ impl Drop for MmapRegion {
 unsafe impl Send for MmapRegion {}
 unsafe impl Sync for MmapRegion {}
 
-/// Zero-copy timeline reader. Holds mmap'd pointers to 3 BPF circular buffers.
+/// Zero-copy timeline reader. Holds mmap'd pointers to 4 BPF circular buffers.
 /// Each read is a volatile pointer dereference — no syscalls, no copies.
 pub struct TimelineReader {
     sched: Option<MmapRegion>,
     syscall: Option<MmapRegion>,
     lock: Option<MmapRegion>,
+    pmu: Option<MmapRegion>,
 }
 
 unsafe impl Send for TimelineReader {}
@@ -100,6 +101,7 @@ impl TimelineReader {
         sched_bpf: Option<&Ebpf>,
         syscall_bpf: Option<&Ebpf>,
         lock_bpf: Option<&Ebpf>,
+        pmu_bpf: Option<&Ebpf>,
     ) -> Self {
         let sched = sched_bpf.and_then(|b| {
             mmap_timeline_map(b, "sched_timeline", std::mem::size_of::<SchedTimeline>())
@@ -110,19 +112,25 @@ impl TimelineReader {
         let lock = lock_bpf.and_then(|b| {
             mmap_timeline_map(b, "lock_timeline", std::mem::size_of::<LockTimeline>())
         });
+        let pmu = pmu_bpf.and_then(|b| {
+            mmap_timeline_map(b, "pmu_sample_buf", std::mem::size_of::<PmuSampleTimeline>())
+        });
 
-        let n = sched.is_some() as usize + syscall.is_some() as usize + lock.is_some() as usize;
+        let n = sched.is_some() as usize
+            + syscall.is_some() as usize
+            + lock.is_some() as usize
+            + pmu.is_some() as usize;
         if n > 0 {
-            eprintln!("[symbiot] timeline: {n}/3 zero-copy buffers active");
+            eprintln!("[symbiot] timeline: {n}/4 zero-copy buffers active");
         }
 
-        Self { sched, syscall, lock }
+        Self { sched, syscall, lock, pmu }
     }
 
     /// Stub for non-ebpf builds.
     #[cfg(not(feature = "ebpf"))]
     pub fn empty() -> Self {
-        Self { sched: None, syscall: None, lock: None }
+        Self { sched: None, syscall: None, lock: None, pmu: None }
     }
 
     // ─── Sub-nanosecond volatile reads ─────────────────────────────
@@ -192,6 +200,31 @@ impl TimelineReader {
         Some(unsafe {
             std::ptr::read_volatile(
                 &(*(m.ptr as *const LockTimeline)).events[slot]
+            )
+        })
+    }
+
+    // ─── PMU sample volatile reads ─────────────────────────────────
+
+    /// Read the PMU sample write cursor.
+    #[inline(always)]
+    pub fn pmu_write_idx(&self) -> u64 {
+        match &self.pmu {
+            Some(m) => unsafe {
+                std::ptr::read_volatile(&(*(m.ptr as *const PmuSampleTimeline)).hdr.write_idx)
+            },
+            None => 0,
+        }
+    }
+
+    /// Read one PMU sample event by slot index.
+    #[inline(always)]
+    pub fn pmu_event(&self, slot: usize) -> Option<PmuSampleBpfEvent> {
+        let m = self.pmu.as_ref()?;
+        debug_assert!(slot < PMU_SAMPLE_CAPACITY);
+        Some(unsafe {
+            std::ptr::read_volatile(
+                &(*(m.ptr as *const PmuSampleTimeline)).events[slot]
             )
         })
     }
@@ -285,10 +318,44 @@ impl TimelineReader {
         (events, write_idx)
     }
 
+    /// Drain all new PMU sample events since `last_idx`.
+    pub fn drain_pmu_samples(&self, last_idx: u64) -> (Vec<PmuSampleBpfEvent>, u64) {
+        let write_idx = self.pmu_write_idx();
+        if write_idx <= last_idx || self.pmu.is_none() {
+            return (Vec::new(), last_idx);
+        }
+
+        let start = if write_idx - last_idx > PMU_SAMPLE_CAPACITY as u64 {
+            write_idx - PMU_SAMPLE_CAPACITY as u64
+        } else {
+            last_idx
+        };
+
+        let count = (write_idx - start) as usize;
+        let mut events = Vec::with_capacity(count);
+
+        for i in start..write_idx {
+            let slot = (i & PMU_SAMPLE_MASK) as usize;
+            if let Some(evt) = self.pmu_event(slot) {
+                if evt.ts_ns != 0 {
+                    events.push(evt);
+                }
+            }
+        }
+
+        (events, write_idx)
+    }
+
+    /// Whether the PMU sample buffer is active.
+    pub fn has_pmu_samples(&self) -> bool {
+        self.pmu.is_some()
+    }
+
     /// How many timeline buffers are active.
     pub fn active_count(&self) -> usize {
         self.sched.is_some() as usize
             + self.syscall.is_some() as usize
             + self.lock.is_some() as usize
+            + self.pmu.is_some() as usize
     }
 }
