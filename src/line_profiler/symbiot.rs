@@ -49,6 +49,9 @@ pub struct SystemInfo {
 }
 
 /// Sample periods per event (the denominator for computing event rates).
+///
+/// To convert sample counts to estimated event counts: `events = samples * period`.
+/// Period=1 means every single event was captured (no sampling).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SamplePeriods {
     pub cycles: u64,
@@ -60,7 +63,15 @@ pub struct SamplePeriods {
     pub ibs_op: u64,
     #[serde(default)]
     pub ibs_fetch: u64,
+    #[serde(default = "default_period_one")]
+    pub page_fault_maj: u64,
+    #[serde(default = "default_period_one")]
+    pub cpu_migration: u64,
+    #[serde(default = "default_period_one")]
+    pub alignment_fault: u64,
 }
+
+fn default_period_one() -> u64 { 1 }
 
 /// Sample counts for all hardware/software events.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -85,29 +96,45 @@ pub struct EventCounts {
 fn is_zero_u64(v: &u64) -> bool { *v == 0 }
 
 impl EventCounts {
+    /// Sum of all 10 event fields. Uses saturating arithmetic to avoid overflow.
     pub fn total(&self) -> u64 {
-        self.cycles + self.l1d_misses + self.llc_misses
-            + self.branch_misses + self.dtlb_misses
-            + self.ibs_op + self.ibs_fetch
-            + self.page_fault_maj + self.cpu_migration + self.alignment_fault
+        self.cycles
+            .saturating_add(self.l1d_misses)
+            .saturating_add(self.llc_misses)
+            .saturating_add(self.branch_misses)
+            .saturating_add(self.dtlb_misses)
+            .saturating_add(self.ibs_op)
+            .saturating_add(self.ibs_fetch)
+            .saturating_add(self.page_fault_maj)
+            .saturating_add(self.cpu_migration)
+            .saturating_add(self.alignment_fault)
     }
 
     pub fn is_zero(&self) -> bool {
-        self.total() == 0
+        self.cycles == 0
+            && self.l1d_misses == 0
+            && self.llc_misses == 0
+            && self.branch_misses == 0
+            && self.dtlb_misses == 0
+            && self.ibs_op == 0
+            && self.ibs_fetch == 0
+            && self.page_fault_maj == 0
+            && self.cpu_migration == 0
+            && self.alignment_fault == 0
     }
 
-    /// Add all fields from `other` into `self`.
+    /// Add all fields from `other` into `self` using saturating arithmetic.
     pub fn accumulate(&mut self, other: &EventCounts) {
-        self.cycles += other.cycles;
-        self.l1d_misses += other.l1d_misses;
-        self.llc_misses += other.llc_misses;
-        self.branch_misses += other.branch_misses;
-        self.dtlb_misses += other.dtlb_misses;
-        self.ibs_op += other.ibs_op;
-        self.ibs_fetch += other.ibs_fetch;
-        self.page_fault_maj += other.page_fault_maj;
-        self.cpu_migration += other.cpu_migration;
-        self.alignment_fault += other.alignment_fault;
+        self.cycles = self.cycles.saturating_add(other.cycles);
+        self.l1d_misses = self.l1d_misses.saturating_add(other.l1d_misses);
+        self.llc_misses = self.llc_misses.saturating_add(other.llc_misses);
+        self.branch_misses = self.branch_misses.saturating_add(other.branch_misses);
+        self.dtlb_misses = self.dtlb_misses.saturating_add(other.dtlb_misses);
+        self.ibs_op = self.ibs_op.saturating_add(other.ibs_op);
+        self.ibs_fetch = self.ibs_fetch.saturating_add(other.ibs_fetch);
+        self.page_fault_maj = self.page_fault_maj.saturating_add(other.page_fault_maj);
+        self.cpu_migration = self.cpu_migration.saturating_add(other.cpu_migration);
+        self.alignment_fault = self.alignment_fault.saturating_add(other.alignment_fault);
     }
 }
 
@@ -173,37 +200,91 @@ impl SymbiotTrace {
     }
 
     /// Read a `.symbiot` trace file (auto-detects zstd or plain JSON).
+    ///
+    /// Returns a clear error for empty files, truncated zstd streams,
+    /// and malformed JSON.
     pub fn read_from(path: &Path) -> io::Result<Self> {
         let data = std::fs::read(path)?;
+        if data.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: file is empty", path.display()),
+            ));
+        }
         let json_bytes = if data.len() >= 4 && data[..4] == ZSTD_MAGIC {
             zstd::decode_all(data.as_slice()).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("zstd decompress: {}", e))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: zstd decompress failed ({} bytes): {}", path.display(), data.len(), e),
+                )
             })?
         } else {
             data
         };
         serde_json::from_slice(&json_bytes).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("JSON parse: {}", e))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: JSON parse failed: {}", path.display(), e),
+            )
         })
     }
 }
 
 /// Build a SymbiotTrace from raw aggregated data.
+///
+/// Aggregation strategy:
+/// 1. Single pass over `ip_functions` to build per-file line-to-function and
+///    function-to-start-line maps.
+/// 2. For each file, accumulate line metrics into function summaries.
+/// 3. Build the global hottest-lines list from per-file data.
+///
+/// Determinism: when multiple IPs map to the same source line with different
+/// function names, the lexicographically smallest function name wins. This
+/// guarantees identical output regardless of HashMap iteration order.
 pub(crate) fn build_trace(
     name: &str,
     duration_secs: f64,
     sample_config: SamplePeriods,
-    // file_path → (line → EventCounts)
+    // file_path -> (line -> EventCounts)
     per_line: HashMap<String, BTreeMap<u32, EventCounts>>,
-    // ip → (function_name, file, line)
+    // ip -> (function_name, file, line)
     ip_functions: &HashMap<u64, (String, Option<String>, Option<u32>)>,
     unresolved: u64,
 ) -> SymbiotTrace {
-    // Aggregate per-function from ip_functions
-    // key: (file, function_name) → (min_line, EventCounts)
-    let mut func_agg: HashMap<(String, String), (u32, EventCounts)> = HashMap::new();
+    // -- Step 1: Build per-file lookup tables (single pass over ip_functions) --
+    //
+    // line_to_func: file -> (line -> function_name)
+    //   Tie-break: lexicographically smallest name for deterministic output.
+    //
+    // func_start: file -> (function_name -> min_start_line)
+    let mut line_to_func: HashMap<String, HashMap<u32, String>> = HashMap::new();
+    let mut func_start: HashMap<String, HashMap<String, u32>> = HashMap::new();
 
-    // Build file traces
+    for (_ip, (func_name, file_opt, line_opt)) in ip_functions {
+        if let (Some(file), Some(line)) = (file_opt, line_opt) {
+            // line -> function: keep lexicographically smallest function name
+            line_to_func
+                .entry(file.clone())
+                .or_default()
+                .entry(*line)
+                .and_modify(|existing| {
+                    if *func_name < *existing {
+                        *existing = func_name.clone();
+                    }
+                })
+                .or_insert_with(|| func_name.clone());
+
+            // function -> min start line
+            func_start
+                .entry(file.clone())
+                .or_default()
+                .entry(func_name.clone())
+                .and_modify(|min_line| *min_line = (*min_line).min(*line))
+                .or_insert(*line);
+        }
+    }
+
+    // -- Step 2: Build file traces with function summaries --
     let mut total_samples = EventCounts::default();
     let mut files: Vec<FileTrace> = Vec::new();
 
@@ -214,10 +295,49 @@ pub(crate) fn build_trace(
         }
         total_samples.accumulate(&file_totals);
 
+        // Build function summaries for this file
+        let l2f = line_to_func.get(path);
+        let fs = func_start.get(path);
+
+        let mut func_metrics: HashMap<&str, (u32, EventCounts)> = HashMap::new();
+
+        // Initialize all known functions (even those with no per_line data yet)
+        if let Some(fs_map) = fs {
+            for (fname, &start) in fs_map {
+                func_metrics
+                    .entry(fname.as_str())
+                    .or_insert((start, EventCounts::default()));
+            }
+        }
+
+        // Accumulate each line's metrics into its assigned function
+        if let Some(l2f_map) = l2f {
+            for (&line_no, counts) in lines {
+                if let Some(func_name) = l2f_map.get(&line_no) {
+                    let entry = func_metrics
+                        .entry(func_name.as_str())
+                        .or_insert((line_no, EventCounts::default()));
+                    entry.0 = entry.0.min(line_no);
+                    entry.1.accumulate(counts);
+                }
+            }
+        }
+
+        let mut functions: Vec<FunctionSummary> = func_metrics
+            .into_iter()
+            .filter(|(_, (_, m))| !m.is_zero())
+            .map(|(name, (start_line, metrics))| FunctionSummary {
+                name: name.to_string(),
+                start_line,
+                metrics,
+            })
+            .collect();
+        functions.sort_by(|a, b| b.metrics.cycles.cmp(&a.metrics.cycles));
+
         files.push(FileTrace {
             path: path.clone(),
             totals: file_totals,
-            functions: Vec::new(), // filled below
+            functions,
             lines: lines.clone(),
         });
     }
@@ -225,110 +345,24 @@ pub(crate) fn build_trace(
     // Sort files by total cycles descending
     files.sort_by(|a, b| b.totals.cycles.cmp(&a.totals.cycles));
 
-    // Build function summaries from ip_functions
-    for (_ip, (func_name, file, line)) in ip_functions {
-        if let (Some(file), Some(line)) = (file, line) {
-            let key = (file.clone(), func_name.clone());
-            let entry = func_agg.entry(key).or_insert((*line, EventCounts::default()));
-            entry.0 = entry.0.min(*line);
-            // We'll sum from per-line data below
-        }
-    }
-
-    // Sum function metrics from per-line data
-    for ft in &mut files {
-        let mut file_funcs: HashMap<String, (u32, EventCounts)> = HashMap::new();
-
-        // Gather function names that appear in this file
-        for ((_f, func_name), (min_line, _)) in &func_agg {
-            if *_f == ft.path {
-                file_funcs
-                    .entry(func_name.clone())
-                    .or_insert((*min_line, EventCounts::default()));
-            }
-        }
-
-        // Assign each line's metrics to its function (by matching ip_functions)
-        // Simpler approach: sum all lines into the file's function list
-        // For now, aggregate all lines per function name from ip_functions
-        for (ip, (func_name, file, line)) in ip_functions {
-            if file.as_deref() != Some(&ft.path) {
-                continue;
-            }
-            if let Some(line) = line {
-                if let Some(line_counts) = ft.lines.get(line) {
-                    let entry = file_funcs
-                        .entry(func_name.clone())
-                        .or_insert((*line, EventCounts::default()));
-                    // Only add once per line (avoid double-counting from multiple IPs on same line)
-                    // This is approximate — good enough for function summaries
-                    let _ = ip; // IP used only for function→file mapping
-                    entry.1.cycles = entry.1.cycles.max(line_counts.cycles);
-                    entry.1.l1d_misses = entry.1.l1d_misses.max(line_counts.l1d_misses);
-                }
-            }
-        }
-
-        // Actually, let's just sum line metrics per function properly
-        // Reset and re-aggregate
-        for v in file_funcs.values_mut() {
-            v.1 = EventCounts::default();
-        }
-
-        // Map line → function name (best effort from ip_functions)
-        let mut line_to_func: HashMap<u32, String> = HashMap::new();
-        for (_, (func_name, file, line)) in ip_functions {
-            if file.as_deref() == Some(&ft.path) {
-                if let Some(line) = line {
-                    line_to_func.entry(*line).or_insert_with(|| func_name.clone());
-                }
-            }
-        }
-
-        for (&line_no, counts) in &ft.lines {
-            if let Some(func_name) = line_to_func.get(&line_no) {
-                if let Some(entry) = file_funcs.get_mut(func_name) {
-                    entry.1.accumulate(counts);
-                }
-            }
-        }
-
-        ft.functions = file_funcs
-            .into_iter()
-            .map(|(name, (start_line, metrics))| FunctionSummary {
-                name,
-                start_line,
-                metrics,
-            })
-            .collect();
-        ft.functions
-            .sort_by(|a, b| b.metrics.cycles.cmp(&a.metrics.cycles));
-    }
-
-    // Build hottest lines list (top 50)
+    // -- Step 3: Build hottest lines list (top 50) --
     let total_cy = total_samples.cycles.max(1) as f64;
     let mut all_hot: Vec<HotLine> = Vec::new();
 
     for ft in &files {
-        // Build line→function map for this file
-        let mut line_to_func: HashMap<u32, String> = HashMap::new();
-        for (_, (func_name, file, line)) in ip_functions {
-            if file.as_deref() == Some(&ft.path) {
-                if let Some(line) = line {
-                    line_to_func.entry(*line).or_insert_with(|| func_name.clone());
-                }
-            }
-        }
+        let l2f = line_to_func.get(&ft.path);
 
         for (&line_no, counts) in &ft.lines {
             if counts.cycles > 0 {
+                let func_name = l2f
+                    .and_then(|m| m.get(&line_no))
+                    .cloned()
+                    .unwrap_or_else(|| "??".to_string());
+
                 all_hot.push(HotLine {
                     file: ft.path.clone(),
                     line: line_no,
-                    function: line_to_func
-                        .get(&line_no)
-                        .cloned()
-                        .unwrap_or_else(|| "??".to_string()),
+                    function: func_name,
                     metrics: counts.clone(),
                     cycle_pct: counts.cycles as f64 / total_cy * 100.0,
                 });
