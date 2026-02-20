@@ -7,13 +7,13 @@
 ///
 /// Layout (CSS Grid):
 /// ```text
-/// ┌──────────┬───────────┬──────────────────────────────┐
-/// │ activity │ sidebar   │ editor tabs + gutter + code   │
-/// │ bar      │ file tree │                               │
-/// │ (48px)   │ (260px)   │ (flex)                        │
-/// │          │           ├──────────────────────────────│
-/// │          │           │ panel tabs + content          │
-/// └──────────┴───────────┴──────────────────────────────┘
+/// ┌──────────┬───────────┬──────────────────────────────────┐
+/// │ activity │ sidebar   │ editor tabs + gutter + code       │
+/// │ bar      │ file tree │                                   │
+/// │ (48px)   │ (260px)   │ (flex)                            │
+/// │          │           ├──────────────────────────────────│
+/// │          │           │ panel tabs + content              │
+/// └──────────┴───────────┴──────────────────────────────────┘
 /// ```
 pub const CSS: &str = r#"
 /* ─── Reset ─────────────────────────────────────────────── */
@@ -32,6 +32,8 @@ body {
 :root {
   --bg:        #2d2a2e;
   --bg-darker: #221f22;
+  --bg-dark:   #221f22;  /* alias for inline styles in components.rs */
+  --bg-panel:  #221f22;  /* alias for timeline tooltip background */
   --bg-hover:  #363437;
   --fg:        #fcfcfa;
   --fg-dim:    #939293;
@@ -56,13 +58,14 @@ body {
   --warning:   #fc9867;
   --info:      #78dce8;
   --good:      #a9dc76;
-  /* heat map (profiling line background intensity) */
+  /* heat map -- 6 intensity levels for profiling line backgrounds.
+     Level 1 boosted from 0.04 to 0.08 for visibility on dark backgrounds. */
   --heat-0:    transparent;
-  --heat-1:    rgba(255, 97, 136, 0.04);
-  --heat-2:    rgba(255, 97, 136, 0.10);
-  --heat-3:    rgba(255, 97, 136, 0.18);
-  --heat-4:    rgba(255, 97, 136, 0.28);
-  --heat-5:    rgba(255, 97, 136, 0.42);
+  --heat-1:    rgba(255, 97, 136, 0.08);
+  --heat-2:    rgba(255, 97, 136, 0.14);
+  --heat-3:    rgba(255, 97, 136, 0.22);
+  --heat-4:    rgba(255, 97, 136, 0.32);
+  --heat-5:    rgba(255, 97, 136, 0.45);
 }
 
 /* ─── Main Grid ─────────────────────────────────────────── */
@@ -91,6 +94,7 @@ body {
   color: var(--gutter); cursor: pointer;
   border-radius: 4px; font-size: 18px;
   border-left: 2px solid transparent;
+  transition: color 0.12s ease, background 0.12s ease;
 }
 .ab-btn:hover { color: var(--fg); background: var(--bg-hover); }
 .ab-btn.active { color: var(--fg); border-left-color: var(--accent); }
@@ -183,6 +187,7 @@ body {
   min-height: 36px;
   overflow-x: auto;
   overflow-y: hidden;
+  scrollbar-width: none;
 }
 #editor-tabs::-webkit-scrollbar { height: 0; }
 .ed-tab {
@@ -196,6 +201,7 @@ body {
   font-family: inherit; font-size: 13px;
   white-space: nowrap;
   min-width: 0;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 .ed-tab:hover { background: var(--bg-hover); }
 .ed-tab.active {
@@ -213,7 +219,7 @@ body {
 .ed-tab:hover .ed-close, .ed-tab.active .ed-close { opacity: 0.6; }
 .ed-tab .ed-close:hover { opacity: 1; background: var(--selection); }
 
-/* Editor content (code view) — takes ~60% of editor-area */
+/* Editor content (code view) -- takes ~60% of editor-area */
 #editor-content {
   flex: 6 1 0%;
   overflow: auto;
@@ -264,7 +270,7 @@ body {
 }
 .code-table td { padding: 0; vertical-align: top; white-space: pre; line-height: 20px; height: 20px; }
 
-/* Line number gutter — sticky so it stays visible during horizontal scroll */
+/* Line number gutter -- sticky so it stays visible during horizontal scroll */
 .code-table .ln {
   width: 56px;
   min-width: 56px;
@@ -276,9 +282,11 @@ body {
   left: 0;
   z-index: 2;
   background: var(--bg);
+  cursor: pointer;
 }
+.code-table .ln:hover { color: var(--fg); }
 
-/* Profiling annotation column — also sticky, pinned after gutter */
+/* Profiling annotation column -- also sticky, pinned after gutter */
 .code-table .prof {
   width: 90px;
   min-width: 90px;
@@ -307,14 +315,19 @@ body {
   margin-right: 4px;
 }
 
-/* Event badges (colored dots for non-cycle PMU events) */
+/* Event badges (colored dots for non-cycle PMU events).
+   Rendered as bullet characters in span.ev-badge with inline color.
+   Must be visible (10px), vertically centered, and spaced for legibility. */
 .ev-badge {
-  font-size: 8px;
-  margin-left: 1px;
+  display: inline-block;
+  font-size: 10px;
+  line-height: 1;
+  vertical-align: middle;
+  margin-left: 2px;
   cursor: default;
 }
 
-/* Code column — no overflow:hidden so long lines scroll via #editor-content */
+/* Code column -- no overflow:hidden so long lines scroll via #editor-content */
 .code-table .code {
   padding-left: 16px;
   padding-right: 24px;
@@ -325,7 +338,7 @@ body {
 .code-table tr.pinned td { background: var(--selection) !important; }
 .code-table tr.pinned td.ln { color: var(--accent); font-weight: 600; }
 .code-table tr:hover td { background: rgba(54, 52, 55, 0.5); }
-.code-table tr.hot-line td { /* heat level set via inline style */ }
+.code-table tr.hot-line td { transition: background 0.2s ease; }
 .code-table tr.hot-line .heat-bar { animation: heat-pulse 2.5s ease-in-out infinite; }
 @keyframes heat-pulse {
   0%, 100% { opacity: 1; }
@@ -344,7 +357,7 @@ body {
 .s-attr { color: var(--attr); } /* attributes (#[...]) */
 .s-op  { color: var(--op); }   /* operators */
 
-/* ─── Bottom Panel (profiling tabs) — takes ~40% of editor-area ── */
+/* ─── Bottom Panel (profiling tabs) -- takes ~40% of editor-area ── */
 #panel {
   border-top: 1px solid var(--border);
   display: flex;
@@ -371,7 +384,10 @@ body {
   min-height: 32px;
   flex-shrink: 0;
   gap: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+#panel-tabs::-webkit-scrollbar { height: 0; }
 .pt-btn {
   padding: 0 14px;
   border: none;
@@ -384,10 +400,20 @@ body {
   text-transform: uppercase;
   letter-spacing: 0.5px;
   font-weight: 500;
+  white-space: nowrap;
   transition: color 0.15s ease, background 0.15s ease, border-bottom-color 0.2s ease;
 }
 .pt-btn:hover { color: var(--fg); background: var(--bg-hover); }
 .pt-btn.active { color: var(--fg); border-bottom-color: var(--accent); }
+.pt-btn:disabled, .pt-btn.disabled {
+  color: var(--gutter);
+  cursor: default;
+  opacity: 0.5;
+}
+.pt-btn:disabled:hover, .pt-btn.disabled:hover {
+  background: transparent;
+  color: var(--gutter);
+}
 #panel-tabs .pt-spacer { flex: 1; }
 #panel-tabs .pt-toggle {
   width: 32px; height: 32px;
@@ -484,6 +510,10 @@ body {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.5px;
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  z-index: 1;
 }
 .data-tbl th.r { text-align: right; }
 .data-tbl td {
@@ -635,10 +665,6 @@ body {
   background: rgba(146, 131, 116, 0.35);
   color: var(--fg);
 }
-::-moz-selection {
-  background: rgba(146, 131, 116, 0.35);
-  color: var(--fg);
-}
 
 /* ─── Focus States (Accessibility) ─────────────────────── */
 :focus-visible {
@@ -648,7 +674,9 @@ body {
 }
 .ab-btn:focus-visible,
 .ed-tab:focus-visible,
-.pt-btn:focus-visible {
+.pt-btn:focus-visible,
+.tl-btn:focus-visible,
+.ml-toggle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -786,6 +814,8 @@ body {
 .qo-list {
   max-height: 320px;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--selection) transparent;
 }
 .qo-list::-webkit-scrollbar { width: 6px; }
 .qo-list::-webkit-scrollbar-thumb { background: var(--selection); border-radius: 3px; }
@@ -830,6 +860,8 @@ body {
   max-height: 300px;
   overflow-y: auto;
   padding-bottom: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--selection) transparent;
 }
 .fn-list-items::-webkit-scrollbar { width: 6px; }
 .fn-list-items::-webkit-scrollbar-thumb { background: var(--selection); border-radius: 3px; }
@@ -876,23 +908,6 @@ body {
   pointer-events: none;
   min-height: 8px;
 }
-
-/* Make editor-content relative for minimap positioning */
-#editor-content { position: relative; }
-
-/* ─── Keyboard shortcut hints ──────────────────────────── */
-.editor-welcome kbd {
-  display: inline-block;
-  padding: 2px 6px;
-  background: var(--selection);
-  border-radius: 3px;
-  font-size: 12px;
-  color: var(--fg);
-}
-
-/* ─── Line number cursor (clickable) ──────────────────── */
-.code-table .ln { cursor: pointer; }
-.code-table .ln:hover { color: var(--fg); }
 
 /* ─── Print Styles ─────────────────────────────────────── */
 @media print {
@@ -964,7 +979,31 @@ body {
   .s-fn  { color: #0277bd; }
   .s-ty  { color: #f57f17; }
   .s-cmt { color: #757575; }
+  /* Hide interactive controls that have no meaning in print */
   .tl-btn, .ml-toggle { display: none; }
+  .tl-controls, .ml-controls { display: none !important; }
+  .tl-legend { flex-wrap: wrap; }
+  /* Timeline: show canvas at fixed height, hide tooltip */
+  .timeline-container { height: auto !important; min-height: 0 !important; }
+  #tl-canvas { height: 200px !important; }
+  #tl-tooltip { display: none !important; }
+  #tl-overview { display: none; }
+  /* Multi-level: stack panes vertically in print */
+  #ml-panes {
+    display: block !important;
+    height: auto !important;
+  }
+  .ml-pane {
+    display: block !important;
+    height: auto !important;
+    max-height: 400px;
+    overflow: visible;
+    page-break-inside: avoid;
+    margin-bottom: 12px;
+    border: 1px solid #ccc !important;
+  }
+  .ml-pane-body { overflow: visible !important; height: auto !important; }
+  .ml-pane-hdr { background: #f5f5f5 !important; color: #333 !important; }
 }
 
 /* ─── Timeline Controls ───────────────────────────────── */
@@ -979,17 +1018,158 @@ body {
   font-size: 12px;
   line-height: 1.4;
   user-select: none;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 .tl-btn:hover { background: var(--bg-hover); color: var(--fg); }
 .tl-btn.active { background: var(--selection); color: var(--fg); }
 
-/* ─── Multi-Level Code View ───────────────────────────── */
+/* ─── Timeline Container ────────────────────────────────── */
+.timeline-container {
+  position: relative;
+  height: 100%;
+  min-height: 400px;
+}
+.tl-controls {
+  display: flex;
+  gap: 8px;
+  padding: 4px 0;
+  align-items: center;
+  font-size: 12px;
+}
+.tl-legend {
+  display: flex;
+  gap: 16px;
+  padding: 8px 0;
+  font-size: 11px;
+  color: var(--comment);
+}
+
+/* ─── Multi-Level Code View ─────────────────────────────── */
+
+/* Pane container */
+.ml-pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+/* Pane header (Source, MIR, IR, ASM labels) */
+.ml-pane-hdr {
+  padding: 4px 8px;
+  background: var(--bg-darker);
+  font-size: 11px;
+  color: var(--comment);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  user-select: none;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+/* Pane body (scrollable code area) */
+.ml-pane-body {
+  flex: 1;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 18px;
+  font-family: 'JetBrains Mono', 'Consolas', monospace;
+  padding: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--selection) transparent;
+}
+.ml-pane-body::-webkit-scrollbar { width: 6px; height: 6px; }
+.ml-pane-body::-webkit-scrollbar-thumb { background: var(--selection); border-radius: 3px; }
+.ml-pane-body::-webkit-scrollbar-thumb:hover { background: var(--gutter); }
+.ml-pane-body::-webkit-scrollbar-track { background: transparent; }
+
+/* Controls bar (function selector + toggle buttons) */
+.ml-controls {
+  display: flex;
+  gap: 8px;
+  padding: 4px 0;
+  align-items: center;
+  font-size: 12px;
+}
+
+/* Pane toggle button (reuses tl-btn base, adds toggle behavior) */
+.ml-toggle {
+  padding: 2px 10px;
+  background: var(--bg-darker);
+  color: var(--fg-dim);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  user-select: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.ml-toggle:hover { background: var(--bg-hover); color: var(--fg); }
+.ml-toggle.active { background: var(--selection); color: var(--fg); border-color: var(--accent); }
+
+/* Cross-level highlight (yellow outline on linked rows) */
 .ml-highlight {
   outline: 1px solid var(--accent) !important;
   background: rgba(255, 216, 102, 0.12) !important;
 }
-.ml-pane-body::-webkit-scrollbar { width: 6px; }
-.ml-pane-body::-webkit-scrollbar-thumb { background: var(--selection); border-radius: 3px; }
-.ml-pane-body::-webkit-scrollbar-track { background: transparent; }
+
+/* Source pane rows */
+.ml-src-line {
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+.ml-src-line:hover { background: var(--line-hl) !important; }
+
+/* ASM pane rows */
+.ml-asm-insn {
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+.ml-asm-insn:hover { background: var(--line-hl) !important; }
+
+/* IR pane rows */
+.ml-ir-insn {
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+.ml-ir-insn:hover { background: var(--line-hl) !important; }
+
+/* MIR pane rows */
+.ml-mir-stmt {
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+.ml-mir-stmt:hover { background: var(--line-hl) !important; }
+
+/* Shared table inside multi-level panes */
+.ml-code-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 18px;
+}
+.ml-code-table td {
+  padding: 0;
+  vertical-align: top;
+  white-space: pre;
+}
 .ml-code-table tr:hover { background: var(--line-hl) !important; }
+
+/* ─── Responsive: 4-pane code view stacks on narrow screens ── */
+@media (max-width: 1200px) {
+  #ml-panes {
+    grid-template-columns: repeat(2, 1fr) !important;
+    grid-template-rows: 1fr 1fr;
+  }
+}
+@media (max-width: 700px) {
+  #ml-panes {
+    grid-template-columns: 1fr !important;
+    grid-template-rows: repeat(4, 1fr);
+  }
+}
 "#;
