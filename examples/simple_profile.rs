@@ -1,6 +1,6 @@
 //! Simple example to test the profiler
 
-use deep_inspector::BenchProfiler;
+use symbiotic::BenchProfiler;
 use std::time::Duration;
 use std::thread;
 

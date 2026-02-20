@@ -1152,7 +1152,8 @@ fn tab_assembly() -> String {
     h.push_str(r#"<div id="ml-empty" class="empty-state" style="display:none">"#);
     h.push_str("<div>No multi-level data available.</div>");
     h.push_str("<div style=\"font-size:12px;color:var(--comment);margin-top:8px\">");
-    h.push_str("Build with <code>RUSTFLAGS=\"--emit=llvm-ir --emit=asm\"</code> ");
+    h.push_str("Build with <code>RUSTFLAGS=\"--emit=llvm-ir --emit=asm -C force-frame-pointers=yes\"</code> ");
+    h.push_str("(nightly: add <code>-Z debug-info-for-profiling</code> for discriminator-aware correlation) ");
     h.push_str("and enable the <code>disasm</code> feature for the full .rs → MIR → IR → ASM view.");
     h.push_str("</div></div>");
 

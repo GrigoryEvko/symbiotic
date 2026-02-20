@@ -88,6 +88,9 @@ pub struct IrAnnotatedInsn {
     pub opcode: String,
     pub source_line: Option<u32>,
     pub source_col: Option<u32>,
+    /// DWARF discriminator for same-line branch disambiguation
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discriminator: Option<u32>,
     pub inline_stack: Vec<InlineFrame>,
     /// Indices into `AsmLevel.instructions` this IR instruction maps to
     pub asm_indices: Vec<usize>,
@@ -110,6 +113,9 @@ pub struct AsmAnnotatedInsn {
     pub operands: String,
     pub source_line: Option<u32>,
     pub source_col: Option<u32>,
+    /// DWARF discriminator for same-line branch disambiguation
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discriminator: Option<u32>,
     pub inline_stack: Vec<InlineFrame>,
     /// Direct PMU sample counts at this address
     pub samples: EventCounts,
@@ -363,6 +369,7 @@ fn build_ir_level(func: &IrFunction) -> IrLevel {
             opcode: insn.opcode.clone(),
             source_line: insn.source_line,
             source_col: insn.source_col,
+            discriminator: insn.discriminator,
             inline_stack: insn.inline_stack.clone(),
             asm_indices: Vec::new(), // filled by build_links
             attributed_samples: EventCounts::default(), // filled by attribution
@@ -384,9 +391,9 @@ fn build_asm_level(
     // info from the .s parser (DWARF .loc annotations carry column data that
     // the runtime disassembler's DWARF line-program may not expose).
     if let Some(rt) = runtime {
-        // Build a lookup from (mnemonic, source_line) -> source_col from .s data.
+        // Build a lookup from (mnemonic, source_line) -> (source_col, discriminator) from .s data.
         // Multiple .s instructions can share the same key, so we use the first match.
-        let s_col_lookup: HashMap<(&str, u32), u32> = asm_s
+        let s_col_lookup: HashMap<(&str, u32), (u32, Option<u32>)> = asm_s
             .map(|s| {
                 s.instructions
                     .iter()
@@ -397,9 +404,9 @@ fn build_asm_level(
                     .filter_map(|i| {
                         let line = i.source_line?;
                         let col = i.source_col?;
-                        Some((i.mnemonic.as_str(), line, col))
+                        Some((i.mnemonic.as_str(), line, col, i.discriminator))
                     })
-                    .map(|(m, l, c)| ((m, l), c))
+                    .map(|(m, l, c, d)| ((m, l), (c, d)))
                     .collect()
             })
             .unwrap_or_default();
@@ -408,10 +415,13 @@ fn build_asm_level(
             .instructions
             .iter()
             .map(|insn| {
-                // Try to find matching column info from .s data
-                let source_col = insn.source_line.and_then(|line| {
-                    s_col_lookup.get(&(insn.mnemonic.as_str(), line)).copied()
-                });
+                // Try to find matching column + discriminator info from .s data
+                let (source_col, discriminator) = insn.source_line
+                    .and_then(|line| {
+                        s_col_lookup.get(&(insn.mnemonic.as_str(), line)).copied()
+                    })
+                    .map(|(col, disc)| (Some(col), disc))
+                    .unwrap_or((None, None));
 
                 AsmAnnotatedInsn {
                     addr: Some(insn.addr),
@@ -420,6 +430,7 @@ fn build_asm_level(
                     operands: insn.operands.clone(),
                     source_line: insn.source_line,
                     source_col,
+                    discriminator,
                     inline_stack: Vec::new(),
                     samples: insn.samples.clone(),
                     ir_indices: Vec::new(),
@@ -446,6 +457,7 @@ fn build_asm_level(
                 operands: insn.operands.clone(),
                 source_line: insn.source_line,
                 source_col: insn.source_col,
+                discriminator: insn.discriminator,
                 inline_stack: Vec::new(),
                 samples: EventCounts::default(),
                 ir_indices: Vec::new(),
@@ -544,9 +556,10 @@ fn build_mir_level(func: &MirFunction) -> MirLevel {
     }
 }
 
-// ─── Cross-level link builder (D2) with column-aware correlation (X1) ────────
+// ─── Cross-level link builder (D2) with discriminator-aware correlation (X1+D2) ──
 
-/// Source location key for column-aware matching.
+/// Source location key for column-aware matching (tier 2).
+/// Tier 1 uses `(u32, u32, u32)` tuples for `(line, col, discriminator)`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Loc {
     line: u32,
@@ -578,40 +591,60 @@ fn build_links(
         }
     }
 
-    // Step 3: IR ↔ ASM — column-aware (X1)
+    // Step 3: IR ↔ ASM — discriminator-aware 3-tier matching (X1 + D2)
     //
-    // When multiple IR instructions map to the same source line, use column
-    // info to disambiguate which ASM instructions correspond to which IR.
-    // Falls back to line-only when column is unavailable.
+    // When multiple IR/ASM instructions map to the same source line, we use
+    // progressively coarser keys to disambiguate:
+    //   Tier 1: (line, col, discriminator) — most precise, same-line branches
+    //   Tier 2: (line, col) — column-aware, different expressions on same line
+    //   Tier 3: (line) — fallback when column is unavailable
     if let Some(ir) = ir {
         if let Some(asm) = asm {
-            // Build ASM index by (line, col) and line-only fallback
+            // Tier 1: (line, col, discriminator) — only entries with all three present
+            let mut asm_exact: HashMap<(u32, u32, u32), Vec<usize>> = HashMap::new();
+            // Tier 2: (line, col)
             let mut asm_by_loc: HashMap<Loc, Vec<usize>> = HashMap::new();
+            // Tier 3: line only
             let mut asm_by_line: HashMap<u32, Vec<usize>> = HashMap::new();
 
             for (j, insn) in asm.instructions.iter().enumerate() {
                 if let Some(line) = insn.source_line {
-                    asm_by_loc
-                        .entry(Loc { line, col: insn.source_col })
-                        .or_default()
-                        .push(j);
                     asm_by_line.entry(line).or_default().push(j);
+                    if let Some(col) = insn.source_col {
+                        asm_by_loc
+                            .entry(Loc { line, col: Some(col) })
+                            .or_default()
+                            .push(j);
+                        if let Some(disc) = insn.discriminator {
+                            asm_exact
+                                .entry((line, col, disc))
+                                .or_default()
+                                .push(j);
+                        }
+                    }
                 }
             }
 
             for (i, insn) in ir.instructions.iter().enumerate() {
                 if let Some(line) = insn.source_line {
-                    // Try exact (line, col) match first
-                    let loc = Loc { line, col: insn.source_col };
-                    let matched = if insn.source_col.is_some() {
-                        asm_by_loc.get(&loc)
-                    } else {
-                        None
-                    };
-                    // Fall back to line-only
-                    let asm_indices = matched.or_else(|| asm_by_line.get(&line));
+                    // Tier 1: exact (line, col, discriminator)
+                    let matched = insn.source_col
+                        .zip(insn.discriminator)
+                        .and_then(|(col, disc)| asm_exact.get(&(line, col, disc)));
 
-                    if let Some(indices) = asm_indices {
+                    // Tier 2: (line, col) fallback
+                    let matched = matched.or_else(|| {
+                        if insn.source_col.is_some() {
+                            asm_by_loc.get(&Loc { line, col: insn.source_col })
+                        } else {
+                            None
+                        }
+                    });
+
+                    // Tier 3: line-only fallback
+                    let matched = matched.or_else(|| asm_by_line.get(&line));
+
+                    if let Some(indices) = matched {
                         links.ir_to_asm.insert(i, indices.clone());
                         for &j in indices {
                             links.asm_to_ir.entry(j).or_default().push(i);
@@ -1080,7 +1113,6 @@ impl DiscoveredArtifacts {
 
 /// Full workflow: discover → parse → build bundle → write sidecar.
 ///
-/// Call this after a build with `RUSTFLAGS="--emit=llvm-ir --emit=asm"`.
 /// Scans for `.ll` and `.s` artifacts, parses them, correlates with runtime
 /// disassembly data, and writes a `.symbiot` sidecar file next to the binary.
 ///
@@ -1090,14 +1122,27 @@ impl DiscoveredArtifacts {
 /// inherits = "release"
 /// opt-level = 3
 /// debug = 2           # Full DWARF for source mapping
-/// strip = false        # Keep symbols for disassembly
+/// strip = false        # Keep symbols for disassembly + blazesym
 /// lto = false          # LTO destroys IR file boundaries
 /// codegen-units = 1    # Single .ll per crate = easier parsing
 /// ```
 ///
-/// Build command:
+/// Nightly build command (maximum fidelity — discriminators + MIR spans):
 /// ```sh
-/// RUSTFLAGS="--emit=llvm-ir --emit=asm" cargo build --profile deep-profiling
+/// RUSTFLAGS="--emit=llvm-ir --emit=asm \
+///   -Z debug-info-for-profiling \
+///   -Z mir-include-spans=true \
+///   -C force-frame-pointers=yes \
+///   -C dwarf-version=5" \
+///   cargo +nightly build --profile deep-profiling
+/// ```
+///
+/// Stable build command (subset — no discriminators/MIR):
+/// ```sh
+/// RUSTFLAGS="--emit=llvm-ir --emit=asm \
+///   -C force-frame-pointers=yes \
+///   -C dwarf-version=5" \
+///   cargo build --profile deep-profiling
 /// ```
 pub fn collect_and_write_sidecar(
     binary_path: &std::path::Path,
@@ -1105,7 +1150,8 @@ pub fn collect_and_write_sidecar(
 ) -> Result<MultiLevelBundle, String> {
     let artifacts = discover_artifacts();
     if artifacts.is_empty() && runtime_asm.is_empty() {
-        return Err("No artifacts found. Build with RUSTFLAGS=\"--emit=llvm-ir --emit=asm\"".into());
+        return Err("No artifacts found. Build with RUSTFLAGS=\"--emit=llvm-ir --emit=asm\" \
+            (nightly: add -Z debug-info-for-profiling for discriminators)".into());
     }
 
     let (ir, asm_s, mir) = artifacts.parse_all();
@@ -1180,6 +1226,25 @@ mod tests {
             opcode: opcode.to_string(),
             source_line: line,
             source_col: col,
+            discriminator: None,
+            inline_stack: Vec::new(),
+            asm_indices: Vec::new(),
+            attributed_samples: EventCounts::default(),
+        }
+    }
+
+    fn make_ir_insn_disc(
+        line: Option<u32>,
+        col: Option<u32>,
+        disc: Option<u32>,
+        opcode: &str,
+    ) -> IrAnnotatedInsn {
+        IrAnnotatedInsn {
+            text: format!("{} ...", opcode),
+            opcode: opcode.to_string(),
+            source_line: line,
+            source_col: col,
+            discriminator: disc,
             inline_stack: Vec::new(),
             asm_indices: Vec::new(),
             attributed_samples: EventCounts::default(),
@@ -1199,6 +1264,28 @@ mod tests {
             operands: String::new(),
             source_line: line,
             source_col: col,
+            discriminator: None,
+            inline_stack: Vec::new(),
+            samples,
+            ir_indices: Vec::new(),
+        }
+    }
+
+    fn make_asm_insn_disc(
+        line: Option<u32>,
+        col: Option<u32>,
+        disc: Option<u32>,
+        mnemonic: &str,
+        samples: EventCounts,
+    ) -> AsmAnnotatedInsn {
+        AsmAnnotatedInsn {
+            addr: Some(0x1000),
+            bytes: Vec::new(),
+            mnemonic: mnemonic.to_string(),
+            operands: String::new(),
+            source_line: line,
+            source_col: col,
+            discriminator: disc,
             inline_stack: Vec::new(),
             samples,
             ir_indices: Vec::new(),
@@ -1829,6 +1916,7 @@ mod tests {
                     source_file: Some("test.rs".to_string()),
                     source_line: Some(10),
                     source_col: Some(5),
+                    discriminator: None,
                     inline_stack: Vec::new(),
                 },
                 ir_parser::IrInstruction {
@@ -1838,6 +1926,7 @@ mod tests {
                     source_file: Some("test.rs".to_string()),
                     source_line: Some(11),
                     source_col: None,
+                    discriminator: None,
                     inline_stack: Vec::new(),
                 },
             ],
@@ -1867,6 +1956,7 @@ mod tests {
                 source_file: Some("test.rs".to_string()),
                 source_line: Some(10),
                 source_col: None,
+                discriminator: None,
                 inline_stack: Vec::new(),
             }],
         }];
@@ -1919,6 +2009,7 @@ mod tests {
                     source_file: Some("test.rs".to_string()),
                     source_line: Some(10),
                     source_col: None,
+                    discriminator: None,
                     inline_stack: Vec::new(),
                 },
             ],
@@ -1959,5 +2050,123 @@ mod tests {
         // line_samples should have both lines attributed
         assert_eq!(func.line_samples[&10].cycles, 1000);
         assert_eq!(func.line_samples[&11].cycles, 500);
+    }
+
+    // ── Discriminator-aware linking (D2) ──────────────────────────────
+
+    #[test]
+    fn links_discriminator_splits_same_line_col() {
+        // Two IR instructions at same (line=10, col=5) but different discriminators
+        // should map to different ASM groups when discriminators are available.
+        let ir = IrLevel {
+            raw: String::new(),
+            instructions: vec![
+                make_ir_insn_disc(Some(10), Some(5), Some(1), "load"),  // if-branch
+                make_ir_insn_disc(Some(10), Some(5), Some(2), "store"), // else-branch
+            ],
+        };
+        let asm = AsmLevel {
+            instructions: vec![
+                make_asm_insn_disc(Some(10), Some(5), Some(1), "mov", ev(0)),
+                make_asm_insn_disc(Some(10), Some(5), Some(2), "add", ev(0)),
+            ],
+        };
+
+        let links = build_links(Some(&ir), Some(&asm), None);
+        // IR[0] (disc=1) → ASM[0] (disc=1) only
+        assert_eq!(links.ir_to_asm[&0], vec![0]);
+        // IR[1] (disc=2) → ASM[1] (disc=2) only
+        assert_eq!(links.ir_to_asm[&1], vec![1]);
+    }
+
+    #[test]
+    fn links_discriminator_fallback_to_col() {
+        // IR has discriminator but ASM does not → fall back to (line, col) tier
+        let ir = IrLevel {
+            raw: String::new(),
+            instructions: vec![
+                make_ir_insn_disc(Some(10), Some(5), Some(1), "load"),
+            ],
+        };
+        let asm = AsmLevel {
+            instructions: vec![
+                make_asm_insn(Some(10), Some(5), "mov", ev(0)), // no discriminator
+            ],
+        };
+
+        let links = build_links(Some(&ir), Some(&asm), None);
+        // Should fall back to (line, col) match
+        assert_eq!(links.ir_to_asm[&0], vec![0]);
+    }
+
+    #[test]
+    fn links_discriminator_fallback_to_line() {
+        // IR has discriminator + col, ASM has neither → fall back to line-only
+        let ir = IrLevel {
+            raw: String::new(),
+            instructions: vec![
+                make_ir_insn_disc(Some(10), Some(5), Some(1), "load"),
+            ],
+        };
+        let asm = AsmLevel {
+            instructions: vec![
+                make_asm_insn(Some(10), None, "mov", ev(0)), // no col, no discriminator
+            ],
+        };
+
+        let links = build_links(Some(&ir), Some(&asm), None);
+        assert_eq!(links.ir_to_asm[&0], vec![0]);
+    }
+
+    #[test]
+    fn links_no_discriminator_backward_compatible() {
+        // When neither side has discriminators, behavior is identical to pre-D2
+        let ir = IrLevel {
+            raw: String::new(),
+            instructions: vec![
+                make_ir_insn(Some(10), Some(5), "load"),
+                make_ir_insn(Some(10), Some(20), "store"),
+            ],
+        };
+        let asm = AsmLevel {
+            instructions: vec![
+                make_asm_insn(Some(10), Some(5), "mov", ev(0)),
+                make_asm_insn(Some(10), Some(20), "add", ev(0)),
+            ],
+        };
+
+        let links = build_links(Some(&ir), Some(&asm), None);
+        assert_eq!(links.ir_to_asm[&0], vec![0]);
+        assert_eq!(links.ir_to_asm[&1], vec![1]);
+    }
+
+    #[test]
+    fn links_discriminator_mixed_availability() {
+        // Some ASM instructions have discriminators, some don't. IR has discriminators.
+        // Tier 1 matches should be precise, others fall through to tier 2/3.
+        let ir = IrLevel {
+            raw: String::new(),
+            instructions: vec![
+                make_ir_insn_disc(Some(10), Some(5), Some(1), "load"),
+                make_ir_insn_disc(Some(10), Some(5), Some(2), "store"),
+                make_ir_insn(Some(11), None, "br"), // no discriminator
+            ],
+        };
+        let asm = AsmLevel {
+            instructions: vec![
+                make_asm_insn_disc(Some(10), Some(5), Some(1), "mov", ev(0)),
+                make_asm_insn_disc(Some(10), Some(5), Some(2), "add", ev(0)),
+                make_asm_insn(Some(10), Some(5), "xor", ev(0)), // no disc, same line+col
+                make_asm_insn(Some(11), None, "jne", ev(0)),
+            ],
+        };
+
+        let links = build_links(Some(&ir), Some(&asm), None);
+        // IR[0] disc=1 → ASM[0] disc=1 (tier 1 exact match)
+        assert_eq!(links.ir_to_asm[&0], vec![0]);
+        // IR[1] disc=2 → ASM[1] disc=2 (tier 1 exact match)
+        assert_eq!(links.ir_to_asm[&1], vec![1]);
+        // IR[2] no disc, line=11 → ASM[3] line=11 (tier 3 line-only)
+        assert_eq!(links.ir_to_asm[&2], vec![3]);
     }
 }

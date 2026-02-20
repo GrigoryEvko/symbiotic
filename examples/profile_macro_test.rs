@@ -2,8 +2,8 @@
 //!
 //! Run with: cargo run --features profiling --example profile_macro_test
 
-use deep_inspector::profile;
-use deep_inspector::region;
+use symbiotic::profile;
+use symbiotic::region;
 
 #[profile]
 fn compute_sum(data: &[f64]) -> f64 {
@@ -57,16 +57,16 @@ fn main() {
 
     // Print the region tree
     println!();
-    deep_inspector::RegionRegistry::global().print_report();
+    symbiotic::RegionRegistry::global().print_report();
 
     // Print raw data
     println!("\n=== Raw Region Tree ===");
-    let merged = deep_inspector::RegionRegistry::global().merged_tree();
+    let merged = symbiotic::RegionRegistry::global().merged_tree();
     print_tree(&merged.children, "");
 }
 
 #[cfg(feature = "profiling")]
-fn print_tree(children: &[deep_inspector::RegionNode], prefix: &str) {
+fn print_tree(children: &[symbiotic::RegionNode], prefix: &str) {
     for (i, node) in children.iter().enumerate() {
         let is_last = i == children.len() - 1;
         let connector = if is_last { "└── " } else { "├── " };

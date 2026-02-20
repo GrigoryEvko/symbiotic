@@ -62,8 +62,8 @@ pub mod dashboard;
 pub mod alloc_tracker;
 
 // Re-export the procedural macros
-pub use deep_inspector_macros::profile_bench;
-pub use deep_inspector_macros::profile;
+pub use symbiotic_macros::profile_bench;
+pub use symbiotic_macros::profile;
 
 // Re-export key types
 pub use layer::ProfilingLayer;
@@ -83,7 +83,7 @@ pub use regions::{RegionGuard, RegionRegistry, RegionCounters, RegionNode};
 /// # Example
 ///
 /// ```rust,no_run
-/// # use deep_inspector::region;
+/// # use symbiotic::region;
 /// fn process(data: &mut [f64]) -> f64 {
 ///     region!("sort", {
 ///         data.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
@@ -128,7 +128,7 @@ macro_rules! region {
 ///
 /// ```rust,ignore
 /// fn main() {
-///     deep_inspector::init();  // ← one call, everything instrumented
+///     symbiotic::init();  // ← one call, everything instrumented
 ///
 ///     region!("my_work", {
 ///         do_stuff();

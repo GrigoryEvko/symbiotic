@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
 /*
- * deep-inspector: Off-CPU analysis via sched_switch tracepoint.
+ * symbiotic: Off-CPU analysis via sched_switch tracepoint.
  *
  * When a thread in our process gets switched OUT (sleeping, blocked,
  * preempted), we record the timestamp and userspace stack trace.

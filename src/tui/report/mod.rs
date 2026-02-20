@@ -209,7 +209,7 @@ pub fn is_interactive() -> bool {
 pub fn run(data: ReportData) -> io::Result<()> {
     if !is_interactive() {
         // Not a real terminal — print compact summary to stderr
-        eprintln!("[deep-inspector] Not a terminal; skipping interactive report. Use a TTY for the full viewer.");
+        eprintln!("[symbiotic] Not a terminal; skipping interactive report. Use a TTY for the full viewer.");
         return Ok(());
     }
 

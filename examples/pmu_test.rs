@@ -1,4 +1,4 @@
-//! Direct PMU counter test — bypasses all deep-inspector machinery
+//! Direct PMU counter test — bypasses all symbiotic machinery
 //! to verify hardware counters work on this system.
 
 #[cfg(feature = "pmu")]

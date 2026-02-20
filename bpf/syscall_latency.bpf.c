@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
 /*
- * deep-inspector: Syscall latency profiling.
+ * symbiotic: Syscall latency profiling.
  *
  * Traces raw_syscalls:sys_enter and raw_syscalls:sys_exit for our
  * target process. Computes per-syscall latency histograms and

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
-/* Common definitions shared across all deep-inspector BPF programs. */
+/* Common definitions shared across all symbiotic BPF programs. */
 
-#ifndef __DEEP_INSPECTOR_COMMON_H
-#define __DEEP_INSPECTOR_COMMON_H
+#ifndef __SYMBIOTIC_COMMON_H
+#define __SYMBIOTIC_COMMON_H
 
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
@@ -174,4 +174,4 @@ static __always_inline __u32 get_tid(void)
     return (__u32)bpf_get_current_pid_tgid();
 }
 
-#endif /* __DEEP_INSPECTOR_COMMON_H */
+#endif /* __SYMBIOTIC_COMMON_H */

@@ -1,13 +1,13 @@
-//! pbprof — CLI tool for deep-inspector profiling
+//! pbprof — CLI tool for symbiotic profiling
 //!
 //! Usage:
 //!   pbprof tui                    — launch interactive TUI dashboard
 //!   pbprof report                 — profile self and print report
 //!   pbprof run -- cargo bench     — profile a command (TODO)
 
-use deep_inspector::bench_integration::BenchProfiler;
+use symbiotic::bench_integration::BenchProfiler;
 #[cfg(feature = "tui")]
-use deep_inspector::ProfilerConfig;
+use symbiotic::ProfilerConfig;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -17,8 +17,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "tui")]
         "tui" => {
             let config = ProfilerConfig::default();
-            let manager = deep_inspector::collectors::CollectorManager::new(&config);
-            deep_inspector::tui::run(manager)?;
+            let manager = symbiotic::collectors::CollectorManager::new(&config);
+            symbiotic::tui::run(manager)?;
         }
 
         "report" => {
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Check for --json or --trace flags
             if let Some(path) = args.get(1) {
                 if path == "--json" {
-                    let out = args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/deep-inspector.json");
+                    let out = args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/symbiotic.json");
                     if let Err(e) = profiler.export_json(std::path::Path::new(out)) {
                         eprintln!("JSON export failed: {}", e);
                     } else {
@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 #[cfg(feature = "profiling")]
                 if path == "--trace" {
-                    let out = args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/deep-inspector-trace.json");
+                    let out = args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/symbiotic-trace.json");
                     if let Err(e) = profiler.export_chrome_trace(std::path::Path::new(out)) {
                         eprintln!("Chrome trace export failed: {}", e);
                     } else {
@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         "help" | "--help" | "-h" | _ => {
-            eprintln!("deep-inspector profiler CLI");
+            eprintln!("symbiotic profiler CLI");
             eprintln!();
             eprintln!("USAGE:");
             eprintln!("  pbprof <COMMAND> [OPTIONS]");

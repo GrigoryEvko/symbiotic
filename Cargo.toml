@@ -1,16 +1,16 @@
 [workspace]
-members = [".", "deep_inspector_macros"]
+members = [".", "symbiotic_macros"]
 
 [package]
-name = "deep_inspector"
+name = "symbiotic"
 version = "0.1.0"
 edition = "2021"
 authors = ["Your Name <your.email@example.com>"]
 license = "MIT OR Apache-2.0"
 description = "High-resolution performance profiling with hardware PMU counters, eBPF, and tracing integration"
-homepage = "https://github.com/yourusername/deep_inspector"
-repository = "https://github.com/yourusername/deep_inspector"
-documentation = "https://docs.rs/deep_inspector"
+homepage = "https://github.com/yourusername/symbiotic"
+repository = "https://github.com/yourusername/symbiotic"
+documentation = "https://docs.rs/symbiotic"
 readme = "README.md"
 keywords = ["profiling", "performance", "ebpf", "pmu", "benchmarking"]
 categories = ["development-tools::profiling", "development-tools::debugging"]
@@ -24,7 +24,7 @@ exclude = [
 
 [dependencies]
 # Macro for benchmark profiling
-deep_inspector_macros = { path = "deep_inspector_macros" }
+symbiotic_macros = { path = "symbiotic_macros" }
 
 # Tracing ecosystem
 tracing = "0.1"

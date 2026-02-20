@@ -212,7 +212,7 @@ where
         // Capture performance-related events
         let metadata = event.metadata();
 
-        if metadata.target().starts_with("deep_inspector") {
+        if metadata.target().starts_with("symbiotic") {
             // Handle our own performance events
             // This could include memory allocations, cache misses, etc.
         }

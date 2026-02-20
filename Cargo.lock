@@ -855,68 +855,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deep_inspector"
-version = "0.1.0"
-dependencies = [
- "axum",
- "aya",
- "aya-log",
- "blazesym",
- "chrono",
- "clap",
- "colored",
- "criterion 0.8.2",
- "crossbeam-channel",
- "crossterm",
- "deep_inspector_macros",
- "dioxus",
- "dioxus-ssr",
- "futures-core",
- "hashbrown 0.16.1",
- "humansize",
- "iced-x86",
- "indexmap",
- "inferno 0.12.4",
- "libc",
- "num-format",
- "num_cpus",
- "object 0.36.7",
- "once_cell",
- "parking_lot",
- "perf-event2",
- "pprof",
- "prettytable-rs",
- "prost",
- "rand 0.10.0",
- "ratatui",
- "rustc-demangle",
- "serde",
- "serde_json",
- "sysinfo",
- "tikv-jemalloc-ctl",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-build",
- "tonic-prost",
- "tonic-prost-build",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "unicode-width 0.2.2",
- "zstd",
-]
-
-[[package]]
-name = "deep_inspector_macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.106",
-]
-
-[[package]]
 name = "deltae"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3097,6 +3035,68 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e72f747606fc19fe81d6c59e491af93ed7dcbcb6aad9d1d18b05129914ec298"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "symbiotic"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "aya",
+ "aya-log",
+ "blazesym",
+ "chrono",
+ "clap",
+ "colored",
+ "criterion 0.8.2",
+ "crossbeam-channel",
+ "crossterm",
+ "dioxus",
+ "dioxus-ssr",
+ "futures-core",
+ "hashbrown 0.16.1",
+ "humansize",
+ "iced-x86",
+ "indexmap",
+ "inferno 0.12.4",
+ "libc",
+ "num-format",
+ "num_cpus",
+ "object 0.36.7",
+ "once_cell",
+ "parking_lot",
+ "perf-event2",
+ "pprof",
+ "prettytable-rs",
+ "prost",
+ "rand 0.10.0",
+ "ratatui",
+ "rustc-demangle",
+ "serde",
+ "serde_json",
+ "symbiotic_macros",
+ "sysinfo",
+ "tikv-jemalloc-ctl",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-width 0.2.2",
+ "zstd",
+]
+
+[[package]]
+name = "symbiotic_macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.106",
 ]
 
 [[package]]

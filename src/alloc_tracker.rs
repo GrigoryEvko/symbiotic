@@ -44,7 +44,7 @@ pub fn snapshot_alloc_counters() -> (u64, u64, u64, u64) {
 /// # Usage
 ///
 /// ```rust,ignore
-/// use deep_inspector::alloc_tracker::TrackingAllocator;
+/// use symbiotic::alloc_tracker::TrackingAllocator;
 ///
 /// #[global_allocator]
 /// static ALLOC: TrackingAllocator<std::alloc::System> =

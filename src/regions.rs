@@ -32,7 +32,7 @@ use hashbrown::HashMap as HbHashMap;
 static SENSE_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Enable sensory capture in all subsequent `RegionGuard` instances.
-/// Called by `deep_inspector::init()` after BPF setup.
+/// Called by `symbiotic::init()` after BPF setup.
 pub fn enable_senses(ptr: *const u8) {
     SENSE_PTR.store(ptr as *mut u8, Ordering::Release);
 }
@@ -395,7 +395,7 @@ impl ThreadRegionState {
                     };
                 }
                 Err(e) => {
-                    eprintln!("[deep-inspector] Region PMU init failed on thread {}: {}", thread_id, e);
+                    eprintln!("[symbiotic] Region PMU init failed on thread {}: {}", thread_id, e);
                     // Fall through to no-PMU state — we still track wall time
                 }
             }
@@ -593,7 +593,7 @@ fn ensure_thread_state() {
 /// # Example
 ///
 /// ```rust,no_run
-/// use deep_inspector::RegionGuard;
+/// use symbiotic::RegionGuard;
 ///
 /// fn my_function() {
 ///     let _guard = RegionGuard::new("my_function");

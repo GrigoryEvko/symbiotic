@@ -1822,7 +1822,7 @@ pub const JS_ASSEMBLY: &str = r#"
 
     var irLvl = fn.ir;
     if (!irLvl || !irLvl.instructions || irLvl.instructions.length === 0) {
-      body.innerHTML = '<div style="padding:16px;color:var(--comment)">No LLVM IR available.<br>Build with <code>RUSTFLAGS="--emit=llvm-ir"</code></div>';
+      body.innerHTML = '<div style="padding:16px;color:var(--comment)">No LLVM IR available.<br>Build with <code>RUSTFLAGS="--emit=llvm-ir"</code><br>Nightly: add <code>-Z debug-info-for-profiling</code> for discriminator-aware correlation</div>';
       return;
     }
 
@@ -2306,7 +2306,7 @@ pub const JS_ASSEMBLY: &str = r#"
   function renderIrPlaceholder() {
     var body = document.getElementById('ml-body-ir');
     if (!body) return;
-    body.innerHTML = '<div style="padding:16px;color:var(--comment)">Build with <code>RUSTFLAGS="--emit=llvm-ir"</code><br>for LLVM IR view with !dbg mappings</div>';
+    body.innerHTML = '<div style="padding:16px;color:var(--comment)">Build with <code>RUSTFLAGS="--emit=llvm-ir"</code><br>Nightly: add <code>-Z debug-info-for-profiling</code> for discriminator-aware correlation</div>';
   }
 
   function renderMirPlaceholder() {

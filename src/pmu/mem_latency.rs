@@ -79,7 +79,7 @@ impl MemLatencyCollector {
             let inner = match Self::try_create() {
                 Ok(inner) => Some(inner),
                 Err(e) => {
-                    eprintln!("[deep-inspector] Memory latency init failed ({}), disabled", e);
+                    eprintln!("[symbiotic] Memory latency init failed ({}), disabled", e);
                     None
                 }
             };

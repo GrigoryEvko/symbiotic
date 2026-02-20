@@ -46,7 +46,7 @@ impl SimdCollector {
             match Self::try_create() {
                 Ok(inner) => Ok(Self { inner: Some(inner) }),
                 Err(e) => {
-                    eprintln!("[deep-inspector] SIMD PMU init failed ({}), SIMD metrics unavailable", e);
+                    eprintln!("[symbiotic] SIMD PMU init failed ({}), SIMD metrics unavailable", e);
                     Ok(Self { inner: None })
                 }
             }

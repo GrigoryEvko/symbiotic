@@ -4,7 +4,7 @@
 
 #[cfg(feature = "profiling")]
 fn main() {
-    use deep_inspector::{RegionGuard, RegionRegistry};
+    use symbiotic::{RegionGuard, RegionRegistry};
 
     println!("=== Region Profiling Test ===\n");
 
@@ -105,7 +105,7 @@ fn main() {
 }
 
 #[cfg(feature = "profiling")]
-fn print_tree(children: &[deep_inspector::RegionNode], prefix: &str) {
+fn print_tree(children: &[symbiotic::RegionNode], prefix: &str) {
     for (i, node) in children.iter().enumerate() {
         let is_last = i == children.len() - 1;
         let connector = if is_last { "└── " } else { "├── " };

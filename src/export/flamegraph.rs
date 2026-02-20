@@ -92,7 +92,7 @@ pub fn generate_svg(tree: &RegionNode, metric: FlamegraphMetric) -> Result<Vec<u
     let folded = generate_folded_stacks(tree, metric);
 
     let mut opts = inferno::flamegraph::Options::default();
-    opts.title = Some(format!("deep-inspector flamegraph ({:?})", metric));
+    opts.title = Some(format!("symbiotic flamegraph ({:?})", metric));
     opts.count_name = match metric {
         FlamegraphMetric::Cycles => "cycles".to_string(),
         FlamegraphMetric::Instructions => "instructions".to_string(),
@@ -174,7 +174,7 @@ pub fn generate_diff_svg(
     let current_folded = generate_folded_stacks(current_tree, metric);
 
     let mut opts = inferno::flamegraph::Options::default();
-    opts.title = Some("deep-inspector differential flamegraph".to_string());
+    opts.title = Some("symbiotic differential flamegraph".to_string());
     opts.count_name = "cycles".to_string();
     opts.min_width = 0.1;
 

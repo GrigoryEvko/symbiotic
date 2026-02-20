@@ -4,7 +4,7 @@
 
 #[cfg(feature = "profiling")]
 fn main() {
-    use deep_inspector::{RegionGuard, RegionRegistry};
+    use symbiotic::{RegionGuard, RegionRegistry};
 
     println!("=== Export Test ===\n");
 
@@ -34,8 +34,8 @@ fn main() {
 
     // Export JSON
     let json_path = std::path::Path::new("/tmp/di-export-test.json");
-    let doc = deep_inspector::export::json::ExportDocument::from_snapshot(
-        deep_inspector::bench_integration::BenchSnapshot {
+    let doc = symbiotic::export::json::ExportDocument::from_snapshot(
+        symbiotic::bench_integration::BenchSnapshot {
             cpu_metrics: None,
             memory_metrics: None,
             thread_metrics: None,
@@ -62,7 +62,7 @@ fn main() {
 
     // Export Chrome Trace
     let trace_path = std::path::Path::new("/tmp/di-export-test-trace.json");
-    match deep_inspector::export::chrome_trace::write_chrome_trace(trace_path, None) {
+    match symbiotic::export::chrome_trace::write_chrome_trace(trace_path, None) {
         Ok(()) => println!("Chrome trace exported to {}", trace_path.display()),
         Err(e) => println!("Chrome trace export failed: {}", e),
     }

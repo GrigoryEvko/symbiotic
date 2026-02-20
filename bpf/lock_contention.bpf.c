@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
 /*
- * deep-inspector: Lock contention profiling via futex tracing.
+ * symbiotic: Lock contention profiling via futex tracing.
  *
  * Traces futex(FUTEX_WAIT) entry/exit to measure exactly how long
  * each thread waits on each lock. Aggregates by (futex_address, stack)

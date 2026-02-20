@@ -1,8 +1,9 @@
 //! Assembly parser — extract functions and source mappings from `.s` files.
 //!
-//! Parses `.s` files emitted by `rustc --emit=asm` (or `RUSTFLAGS="--emit=asm"`).
-//! Extracts function boundaries, per-instruction `.loc` source annotations, and
-//! the `.file` table for resolving file IDs to paths.
+//! Parses `.s` files emitted by `rustc --emit=asm` (or `RUSTFLAGS="--emit=asm"`),
+//! optionally with `-Z debug-info-for-profiling` for DWARF discriminators.
+//! Extracts function boundaries, per-instruction `.loc` source annotations
+//! (including discriminators), and the `.file` table for resolving file IDs to paths.
 //!
 //! The `.loc` directives in the `.s` file come from the same `!dbg` metadata
 //! as the LLVM IR, so they can be correlated via `(file, line, col)`.

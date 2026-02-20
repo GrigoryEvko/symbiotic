@@ -1,4 +1,4 @@
-//! Procedural macros for deep_inspector benchmark profiling
+//! Procedural macros for symbiotic benchmark profiling
 
 use proc_macro::TokenStream;
 use quote::quote;
@@ -17,7 +17,7 @@ use syn::punctuated::Punctuated;
 ///
 /// ```rust
 /// use criterion::{black_box, criterion_group, criterion_main, Criterion};
-/// use deep_inspector::profile_bench;
+/// use symbiotic::profile_bench;
 ///
 /// #[profile_bench]
 /// fn bench_my_function(c: &mut Criterion) {
@@ -46,7 +46,7 @@ pub fn profile_bench(_args: TokenStream, input: TokenStream) -> TokenStream {
         #(#fn_attrs)*
         #fn_vis #fn_sig {
             // Initialize profiler with default aggressive configuration
-            let _profiler = ::deep_inspector::BenchProfiler::new(#fn_name_str);
+            let _profiler = ::symbiotic::BenchProfiler::new(#fn_name_str);
 
             // Execute original function body
             #fn_block
@@ -65,7 +65,7 @@ pub fn profile_bench(_args: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// ```rust
 /// use criterion::{criterion_group, criterion_main, Criterion};
-/// use deep_inspector::profile_group;
+/// use symbiotic::profile_group;
 ///
 /// fn bench_suite(c: &mut Criterion) {
 ///     // Multiple benchmarks
@@ -92,7 +92,7 @@ pub fn profile_group(input: TokenStream) -> TokenStream {
     let wrapper_fn_name = format!("_profiled_{}", fn_name);
 
     let output = quote! {
-        #[::deep_inspector::profile_bench]
+        #[::symbiotic::profile_bench]
         fn #wrapper_fn_name(c: &mut ::criterion::Criterion) {
             #fn_name(c)
         }
@@ -123,7 +123,7 @@ pub fn profile_group(input: TokenStream) -> TokenStream {
 /// # Examples
 ///
 /// ```rust,ignore
-/// use deep_inspector_macros::profile;
+/// use symbiotic_macros::profile;
 ///
 /// #[profile]
 /// fn compute(data: &[f64]) -> f64 {
@@ -183,7 +183,7 @@ pub fn profile(args: TokenStream, input: TokenStream) -> TokenStream {
             {
                 static __SYMBIOT_SRC: ::std::sync::Once = ::std::sync::Once::new();
                 __SYMBIOT_SRC.call_once(|| {
-                    ::deep_inspector::source_registry::register_source(
+                    ::symbiotic::source_registry::register_source(
                         #fn_name_str,
                         file!(),
                         line!(),
@@ -193,7 +193,7 @@ pub fn profile(args: TokenStream, input: TokenStream) -> TokenStream {
             }
 
             #[cfg(feature = "profiling")]
-            let _region_guard = ::deep_inspector::RegionGuard::new(#fn_name_str);
+            let _region_guard = ::symbiotic::RegionGuard::new(#fn_name_str);
 
             #fn_block
         }

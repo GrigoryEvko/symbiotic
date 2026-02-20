@@ -1,7 +1,7 @@
 //! Complex mathematical benchmark with random sampling
 //! Applies the function: 1/x * (sqrt(x) + log(x)) to random samples
 
-use deep_inspector::{init_with_config, ProfilerConfig};
+use symbiotic::{init_with_config, ProfilerConfig};
 use rand::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

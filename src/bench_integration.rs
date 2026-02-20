@@ -523,6 +523,7 @@ impl BenchProfiler {
                                     eprintln!(
                                         "[multi-level] No build artifacts found; \
                                          build with RUSTFLAGS=\"--emit=llvm-ir --emit=asm\" \
+                                         (nightly: add -Z debug-info-for-profiling for discriminators) \
                                          for full multi-level view"
                                     );
                                 }
@@ -570,7 +571,7 @@ impl BenchProfiler {
             }
 
             if let Err(e) = crate::tui::report::run(report_data) {
-                eprintln!("[deep-inspector] TUI report viewer failed: {}", e);
+                eprintln!("[symbiotic] TUI report viewer failed: {}", e);
             }
         }
 
@@ -676,7 +677,7 @@ impl BenchProfiler {
     pub fn export_html(&self, path: &std::path::Path) -> Result<(), String> {
         let snapshot = self.collector.lock().snapshot();
         let config = crate::export::html::HtmlReportConfig {
-            title: format!("{} — deep-inspector report", self.name),
+            title: format!("{} — symbiotic report", self.name),
             flamegraph_svg: self.try_generate_flamegraph_svg(),
         };
 

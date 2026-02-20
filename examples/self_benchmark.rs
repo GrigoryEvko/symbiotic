@@ -22,7 +22,7 @@ fn main() {
     println!("--- Phase 1: /proc Fallback Path (individual senses) ---\n");
 
     let identity_ns = bench_fn(runs, || {
-        std::hint::black_box(deep_inspector::senses::identity::IdentitySense::capture());
+        std::hint::black_box(symbiotic::senses::identity::IdentitySense::capture());
     });
     println!(
         "  Identity (Arc clone):  {:>8} ns  ({:.1} μs)",
@@ -31,7 +31,7 @@ fn main() {
     );
 
     let identity_fast_ns = bench_fn(runs, || {
-        std::hint::black_box(deep_inspector::senses::identity::IdentitySense::capture_fast());
+        std::hint::black_box(symbiotic::senses::identity::IdentitySense::capture_fast());
     });
     println!(
         "  Identity (fast/Arc):   {:>8} ns  ({:.1} μs)",
@@ -40,7 +40,7 @@ fn main() {
     );
 
     let memory_ns = bench_fn(runs, || {
-        std::hint::black_box(deep_inspector::senses::memory::MemorySense::capture());
+        std::hint::black_box(symbiotic::senses::memory::MemorySense::capture());
     });
     println!(
         "  Memory (/proc):        {:>8} ns  ({:.1} μs)",
@@ -49,7 +49,7 @@ fn main() {
     );
 
     let files_ns = bench_fn(runs, || {
-        std::hint::black_box(deep_inspector::senses::files::FileSense::capture());
+        std::hint::black_box(symbiotic::senses::files::FileSense::capture());
     });
     println!(
         "  Files (/proc):         {:>8} ns  ({:.1} μs)",
@@ -58,7 +58,7 @@ fn main() {
     );
 
     let network_ns = bench_fn(runs, || {
-        std::hint::black_box(deep_inspector::senses::network::NetworkSense::capture());
+        std::hint::black_box(symbiotic::senses::network::NetworkSense::capture());
     });
     println!(
         "  Network (/proc):       {:>8} ns  ({:.1} μs)",
@@ -67,7 +67,7 @@ fn main() {
     );
 
     let scheduler_ns = bench_fn(runs, || {
-        std::hint::black_box(deep_inspector::senses::scheduler::SchedulerSense::capture());
+        std::hint::black_box(symbiotic::senses::scheduler::SchedulerSense::capture());
     });
     println!(
         "  Scheduler (/proc):     {:>8} ns  ({:.1} μs)",
@@ -90,7 +90,7 @@ fn main() {
 
         print!("  Initializing BPF sense_hub... ");
         let init_start = Instant::now();
-        let bpf_ok = deep_inspector::senses::init_zero_copy();
+        let bpf_ok = symbiotic::senses::init_zero_copy();
         let init_us = init_start.elapsed().as_micros();
         if bpf_ok {
             println!("OK ({} μs)", init_us);
@@ -104,12 +104,12 @@ fn main() {
 
         // Warm up cache lines
         for _ in 0..100 {
-            std::hint::black_box(deep_inspector::senses::SensorySnapshot::capture());
+            std::hint::black_box(symbiotic::senses::SensorySnapshot::capture());
         }
 
         // Full SensorySnapshot via BPF path
         let zc_full_ns = bench_fn(runs, || {
-            std::hint::black_box(deep_inspector::senses::SensorySnapshot::capture());
+            std::hint::black_box(symbiotic::senses::SensorySnapshot::capture());
         });
         println!(
             "  Full snapshot (BPF):   {:>8} ns  ({:.1} μs)  [Arc<Identity> + mmap read]",
@@ -117,7 +117,7 @@ fn main() {
             zc_full_ns as f64 / 1000.0
         );
 
-        if let Some(zc) = deep_inspector::senses::get_zero_copy_for_bench() {
+        if let Some(zc) = symbiotic::senses::get_zero_copy_for_bench() {
             // ── Read paths ───────────────────────────────────────────
             let raw_ns = bench_fn(runs, || {
                 std::hint::black_box(zc.read());
@@ -352,7 +352,7 @@ fn exercise_all_domains() {
 
 /// Print all 96 counters grouped by domain.
 #[cfg(feature = "ebpf")]
-fn print_all_counters(c: &deep_inspector::senses::zero_copy::SenseCounters) {
+fn print_all_counters(c: &symbiotic::senses::zero_copy::SenseCounters) {
     let domains: &[(&str, &[(&str, u64)])] = &[
         ("Network State", &[
             ("tcp_established", c.tcp_established), ("tcp_listen", c.tcp_listen),

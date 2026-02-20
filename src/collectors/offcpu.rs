@@ -81,7 +81,7 @@ impl OffCpuCollector {
             let inner = match Self::try_create_counter() {
                 Ok(inner) => Some(inner),
                 Err(e) => {
-                    eprintln!("[deep-inspector] Off-CPU counter init failed ({}), will use /proc fallback", e);
+                    eprintln!("[symbiotic] Off-CPU counter init failed ({}), will use /proc fallback", e);
                     None
                 }
             };

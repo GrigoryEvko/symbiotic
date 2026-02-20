@@ -1,4 +1,4 @@
-# Deep Inspector
+# Symbiotic
 
 High-resolution performance profiling for Rust with hardware PMU counters, eBPF, and tracing integration.
 
@@ -16,7 +16,7 @@ High-resolution performance profiling for Rust with hardware PMU counters, eBPF,
 ## Quick Start
 
 ```rust
-use deep_inspector::{Profiler, ProfilerConfig};
+use symbiotic::{Profiler, ProfilerConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = ProfilerConfig::default();
@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```rust
 use criterion::{criterion_group, criterion_main, Criterion};
-use deep_inspector::criterion::DeepProfiler;
+use symbiotic::criterion::DeepProfiler;
 
 fn bench_function(c: &mut Criterion) {
     c.bench_function("example", |b| {

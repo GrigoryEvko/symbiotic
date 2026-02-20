@@ -96,35 +96,35 @@ impl CollectorManager {
 
                 match pipeline::PipelineCollector::new() {
                     Ok(pipe) => pmu.push(Box::new(pipe)),
-                    Err(e) => eprintln!("[deep-inspector] Pipeline PMU: {}", e),
+                    Err(e) => eprintln!("[symbiotic] Pipeline PMU: {}", e),
                 }
                 match cache_hierarchy::CacheHierarchyCollector::new() {
                     Ok(cache) => pmu.push(Box::new(cache)),
-                    Err(e) => eprintln!("[deep-inspector] Cache PMU: {}", e),
+                    Err(e) => eprintln!("[symbiotic] Cache PMU: {}", e),
                 }
                 match simd::SimdCollector::new() {
                     Ok(simd) => pmu.push(Box::new(simd)),
-                    Err(e) => eprintln!("[deep-inspector] SIMD PMU: {}", e),
+                    Err(e) => eprintln!("[symbiotic] SIMD PMU: {}", e),
                 }
 
                 match offcpu::OffCpuCollector::new() {
                     Ok(offcpu) => pmu.push(Box::new(offcpu)),
-                    Err(e) => eprintln!("[deep-inspector] Off-CPU: {}", e),
+                    Err(e) => eprintln!("[symbiotic] Off-CPU: {}", e),
                 }
 
                 match crate::pmu::energy::EnergyCollector::new() {
                     Ok(energy) => pmu.push(Box::new(energy)),
-                    Err(e) => eprintln!("[deep-inspector] Energy RAPL: {}", e),
+                    Err(e) => eprintln!("[symbiotic] Energy RAPL: {}", e),
                 }
 
                 match crate::pmu::bandwidth::BandwidthCollector::new() {
                     Ok(bw) => pmu.push(Box::new(bw)),
-                    Err(e) => eprintln!("[deep-inspector] Bandwidth: {}", e),
+                    Err(e) => eprintln!("[symbiotic] Bandwidth: {}", e),
                 }
 
                 match crate::pmu::mem_latency::MemLatencyCollector::new() {
                     Ok(ml) => pmu.push(Box::new(ml)),
-                    Err(e) => eprintln!("[deep-inspector] Mem Latency: {}", e),
+                    Err(e) => eprintln!("[symbiotic] Mem Latency: {}", e),
                 }
             }
             pmu

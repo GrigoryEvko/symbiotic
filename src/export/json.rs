@@ -33,7 +33,7 @@ impl ExportDocument {
     pub fn from_snapshot(snapshot: crate::bench_integration::BenchSnapshot) -> Self {
         Self {
             version: 1,
-            tool: "deep-inspector".to_string(),
+            tool: "symbiotic".to_string(),
             snapshot: Some(snapshot),
             #[cfg(feature = "profiling")]
             regions: None,

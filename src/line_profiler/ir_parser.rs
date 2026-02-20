@@ -1,8 +1,10 @@
 //! LLVM IR parser — extract functions and source mappings from `.ll` files.
 //!
-//! Parses `.ll` files emitted by `rustc --emit=llvm-ir` (or `RUSTFLAGS="--emit=llvm-ir"`).
-//! Extracts function definitions, per-instruction `!dbg` source mappings, and inline
-//! call chains via `!DILocation` → `inlinedAt` metadata traversal.
+//! Parses `.ll` files emitted by `rustc --emit=llvm-ir` (or `RUSTFLAGS="--emit=llvm-ir"`),
+//! optionally with `-Z debug-info-for-profiling` for DWARF discriminators.
+//! Extracts function definitions, per-instruction `!dbg` source mappings, inline
+//! call chains via `!DILocation` → `inlinedAt` metadata traversal, and discriminators
+//! from `DILexicalBlockFile` scope nodes for same-line branch disambiguation.
 //!
 //! This is a targeted parser (not a full LLVM IR parser) — it extracts the subset
 //! needed for multi-level source correlation at ~90% coverage.
@@ -44,6 +46,11 @@ pub struct IrInstruction {
     pub source_line: Option<u32>,
     /// Source column
     pub source_col: Option<u32>,
+    /// DWARF discriminator (disambiguates same-line branches).
+    /// Present when built with `-Z debug-info-for-profiling` and the scope
+    /// chain passes through a `DILexicalBlockFile` with non-zero discriminator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discriminator: Option<u32>,
     /// Inline call chain (outermost first → innermost last)
     pub inline_stack: Vec<InlineFrame>,
 }
@@ -86,6 +93,9 @@ enum MetadataNode {
         scope_id: u32,
         /// Own file reference (for macro expansions / discriminator blocks)
         file_id: Option<u32>,
+        /// DWARF discriminator for same-line branch disambiguation.
+        /// Set by `-Z debug-info-for-profiling` (LLVM AddDiscriminators pass).
+        discriminator: Option<u32>,
     },
 }
 
@@ -217,6 +227,7 @@ fn parse_di_lexical_block_file(line: &str) -> Option<MetadataNode> {
     Some(MetadataNode::DILexicalBlockFile {
         scope_id: extract_named_ref(content, "scope")?,
         file_id: extract_named_ref(content, "file"),
+        discriminator: extract_named_u32(content, "discriminator"),
     })
 }
 
@@ -602,6 +613,16 @@ fn parse_ir_instruction(
         .map(|id| resolve_full_location(id, metadata))
         .unwrap_or_default();
 
+    // Resolve discriminator from innermost DILocation's scope chain
+    let discriminator = dbg_id.and_then(|id| {
+        match metadata.get(&id)? {
+            MetadataNode::DILocation { scope_id, .. } => {
+                resolve_discriminator_from_scope(*scope_id, metadata)
+            }
+            _ => None,
+        }
+    });
+
     Some(IrInstruction {
         ir_line_num: line_num,
         text: trimmed.to_string(),
@@ -609,6 +630,7 @@ fn parse_ir_instruction(
         source_file,
         source_line,
         source_col,
+        discriminator,
         inline_stack,
     })
 }
@@ -791,6 +813,37 @@ fn resolve_function_name(scope_id: u32, metadata: &HashMap<u32, MetadataNode>) -
     None
 }
 
+/// Walk scope chain to find the first non-zero DWARF discriminator.
+///
+/// `DILexicalBlockFile` nodes may carry a `discriminator` field set by the
+/// LLVM `AddDiscriminators` pass (enabled via `-Z debug-info-for-profiling`).
+/// Returns `Some(d)` for the first `d > 0` found, or `None` if no
+/// discriminator blocks exist in the scope chain.
+fn resolve_discriminator_from_scope(
+    scope_id: u32,
+    metadata: &HashMap<u32, MetadataNode>,
+) -> Option<u32> {
+    let mut current = scope_id;
+    for _ in 0..20 {
+        match metadata.get(&current)? {
+            MetadataNode::DILexicalBlockFile { scope_id, discriminator, .. } => {
+                if let Some(d) = discriminator {
+                    if *d > 0 {
+                        return Some(*d);
+                    }
+                }
+                current = *scope_id;
+            }
+            MetadataNode::DILexicalBlock { scope_id, .. } => {
+                current = *scope_id;
+            }
+            MetadataNode::DISubprogram { .. } => return None,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Walk scope chain to find the source file.
 ///
 /// `DILexicalBlock` may have its own `file:` attribute (macro expansions);
@@ -811,7 +864,7 @@ fn resolve_file_from_scope(scope_id: u32, metadata: &HashMap<u32, MetadataNode>)
                 }
                 current = *scope_id;
             }
-            MetadataNode::DILexicalBlockFile { scope_id, file_id } => {
+            MetadataNode::DILexicalBlockFile { scope_id, file_id, .. } => {
                 // If the block file has its own file, use it directly
                 if let Some(fid) = file_id {
                     if let Some(path) = resolve_file(*fid, metadata) {
@@ -1866,5 +1919,88 @@ define void @second() !dbg !4 {
     #[test]
     fn store_not_label() {
         assert!(!is_label("store i64 %5, ptr %self, align 8, !dbg !27"));
+    }
+
+    // ── Discriminator extraction (D2) ─────────────────────────────────
+
+    #[test]
+    fn discriminator_from_lexical_block_file() {
+        let ir = r#"
+define void @branchy() !dbg !1 {
+  %0 = load i32, ptr null, !dbg !10
+  %1 = add i32 %0, 1, !dbg !11
+  ret void
+}
+!1 = distinct !DISubprogram(name: "branchy", file: !2, line: 1)
+!2 = !DIFile(filename: "test.rs", directory: "/proj")
+!3 = !DILexicalBlock(scope: !1, file: !2, line: 5, column: 5)
+!4 = !DILexicalBlockFile(scope: !3, file: !2, discriminator: 3)
+!5 = !DILexicalBlockFile(scope: !3, file: !2, discriminator: 7)
+!10 = !DILocation(line: 5, column: 10, scope: !4)
+!11 = !DILocation(line: 5, column: 10, scope: !5)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        let f = &funcs[0];
+
+        // Instruction in scope !4 (discriminator=3)
+        let insn0 = &f.instructions[0];
+        assert_eq!(insn0.source_line, Some(5));
+        assert_eq!(insn0.source_col, Some(10));
+        assert_eq!(insn0.discriminator, Some(3));
+
+        // Instruction in scope !5 (discriminator=7)
+        let insn1 = &f.instructions[1];
+        assert_eq!(insn1.source_line, Some(5));
+        assert_eq!(insn1.source_col, Some(10));
+        assert_eq!(insn1.discriminator, Some(7));
+    }
+
+    #[test]
+    fn discriminator_zero_treated_as_none() {
+        // discriminator: 0 is the default — should NOT surface as Some(0)
+        let ir = r#"
+define void @foo() !dbg !1 {
+  %0 = load i32, ptr null, !dbg !5
+  ret void
+}
+!1 = distinct !DISubprogram(name: "foo", file: !2, line: 1)
+!2 = !DIFile(filename: "test.rs", directory: "/proj")
+!3 = !DILexicalBlock(scope: !1, file: !2, line: 10, column: 1)
+!4 = !DILexicalBlockFile(scope: !3, file: !2, discriminator: 0)
+!5 = !DILocation(line: 10, column: 5, scope: !4)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        let insn = &funcs[0].instructions[0];
+        assert_eq!(insn.discriminator, None, "discriminator 0 should be treated as None");
+    }
+
+    #[test]
+    fn no_discriminator_without_block_file() {
+        // When scope chain has no DILexicalBlockFile, discriminator should be None
+        let ir = r#"
+define void @plain() !dbg !1 {
+  %0 = add i32 1, 2, !dbg !3
+  ret void
+}
+!1 = distinct !DISubprogram(name: "plain", file: !2, line: 1)
+!2 = !DIFile(filename: "test.rs", directory: "/proj")
+!3 = !DILocation(line: 5, column: 3, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs[0].instructions[0].discriminator, None);
+    }
+
+    #[test]
+    fn existing_test_ir_discriminator_zero() {
+        // The main TEST_IR has !15 = !DILexicalBlockFile(scope: !14, file: !3, discriminator: 0)
+        // Instructions scoped through !15 should have discriminator=None (0 is treated as absent)
+        let funcs = parse_test();
+        let hot = find_func(&funcs, "hot_function");
+        // All instructions in hot_function should have None discriminator
+        // (the only DILexicalBlockFile has discriminator: 0)
+        for insn in &hot.instructions {
+            assert_eq!(insn.discriminator, None,
+                "insn '{}' should have no discriminator (0 = absent)", insn.opcode);
+        }
     }
 }

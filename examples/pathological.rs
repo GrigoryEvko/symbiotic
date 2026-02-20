@@ -14,7 +14,7 @@
 //!   curl localhost:9876/regions
 //!   curl localhost:9876/senses
 
-use deep_inspector::{BenchProfiler, region};
+use symbiotic::{BenchProfiler, region};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Barrier;

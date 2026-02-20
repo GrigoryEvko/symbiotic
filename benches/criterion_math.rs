@@ -3,7 +3,7 @@
 //! This demonstrates how to use the profile_bench attribute for zero-effort profiling.
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId};
-use deep_inspector::profile_bench;
+use symbiotic::profile_bench;
 use rand::prelude::*;
 use std::time::Duration;
 

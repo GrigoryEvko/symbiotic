@@ -69,7 +69,7 @@ impl EnergyCollector {
             let inner = match Self::try_create() {
                 Ok(inner) => Some(inner),
                 Err(e) => {
-                    eprintln!("[deep-inspector] RAPL energy init failed ({}), energy metrics disabled", e);
+                    eprintln!("[symbiotic] RAPL energy init failed ({}), energy metrics disabled", e);
                     None
                 }
             };

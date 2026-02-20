@@ -44,7 +44,7 @@ impl PipelineCollector {
             match Self::try_create_group() {
                 Ok(inner) => Ok(Self { inner: Some(inner) }),
                 Err(e) => {
-                    eprintln!("[deep-inspector] Pipeline PMU init failed ({}), will skip pipeline metrics", e);
+                    eprintln!("[symbiotic] Pipeline PMU init failed ({}), will skip pipeline metrics", e);
                     Ok(Self { inner: None })
                 }
             }

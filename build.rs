@@ -1,4 +1,4 @@
-/// Build script for deep-inspector.
+/// Build script for symbiotic.
 ///
 /// When the `ebpf` feature is enabled, compiles BPF C programs with clang
 /// and places the object files where the Rust code can embed them via
