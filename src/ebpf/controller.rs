@@ -115,7 +115,49 @@ impl LoadedPrograms {
         Some(bpf)
     }
 
+    /// Load syscall latency: try BTF tracepoints first, fall back to legacy.
     fn load_syscall(pid: u32) -> Option<Ebpf> {
+        if let Some(bpf) = Self::load_syscall_tp_btf(pid) {
+            return Some(bpf);
+        }
+        Self::load_syscall_tracepoint(pid)
+    }
+
+    fn load_syscall_tp_btf(pid: u32) -> Option<Ebpf> {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/syscall_tp_btf.bpf.o"));
+        let mut bpf = match EbpfLoader::new()
+            .override_global("target_tgid", &pid, true)
+            .load(bytes)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[symbiot] syscall tp_btf load failed: {e} — trying legacy tracepoint");
+                return None;
+            }
+        };
+
+        let btf = match Btf::from_sys_fs() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[symbiot] BTF not available: {e} — trying legacy tracepoint");
+                return None;
+            }
+        };
+
+        if let Err(e) = attach_btf_tracepoint(&mut bpf, "handle_sys_enter_btf", "sys_enter", &btf) {
+            eprintln!("[symbiot] syscall tp_btf sys_enter attach failed: {e} — trying legacy");
+            return None;
+        }
+        if let Err(e) = attach_btf_tracepoint(&mut bpf, "handle_sys_exit_btf", "sys_exit", &btf) {
+            eprintln!("[symbiot] syscall tp_btf sys_exit attach failed: {e} — trying legacy");
+            return None;
+        }
+
+        eprintln!("[symbiot] syscall_latency: attached via tp_btf (lower overhead)");
+        Some(bpf)
+    }
+
+    fn load_syscall_tracepoint(pid: u32) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/syscall_latency.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
@@ -138,7 +180,7 @@ impl LoadedPrograms {
             return None;
         }
 
-        eprintln!("[symbiot] syscall_latency: attached (syscall profiling active)");
+        eprintln!("[symbiot] syscall_latency: attached via tracepoint (legacy path)");
         Some(bpf)
     }
 

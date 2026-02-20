@@ -29,7 +29,7 @@ fn compile_bpf_programs() {
     let bpf_dir = Path::new(&manifest_dir).join("bpf");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    let programs = ["sched_switch", "sched_tp_btf", "syscall_latency", "lock_contention", "sense_hub", "pmu_sample"];
+    let programs = ["sched_switch", "sched_tp_btf", "syscall_latency", "syscall_tp_btf", "lock_contention", "sense_hub", "pmu_sample"];
 
     // Determine target arch flag
     let arch_flag = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
