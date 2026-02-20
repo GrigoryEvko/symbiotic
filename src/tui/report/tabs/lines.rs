@@ -1,8 +1,8 @@
 //! Lines tab — per-line hardware profiling with annotated source.
 //!
 //! Shows the hottest source lines from `.symbiot` trace data, organized by
-//! function. Each line displays cycle%, L1D miss, LLC miss, branch miss counts
-//! alongside the actual source code.
+//! function.  Each line displays cycle% plus adaptive event columns (only
+//! events with non-zero totals) alongside the actual source code.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -36,6 +36,8 @@ pub fn build(data: &ReportData, _width: u16) -> Vec<Line<'static>> {
 
 #[cfg(feature = "line-profiler")]
 fn build_inner(data: &ReportData, lines: &mut Vec<Line<'static>>) {
+    use crate::line_profiler::symbiot::EventCounts;
+
     let trace = match data.line_trace.as_ref() {
         Some(t) => t,
         None => {
@@ -50,41 +52,55 @@ fn build_inner(data: &ReportData, lines: &mut Vec<Line<'static>>) {
     };
 
     let total_cy = trace.total_samples.cycles.max(1) as f64;
-    let total_samples = trace.total_samples.cycles
-        + trace.total_samples.l1d_misses
-        + trace.total_samples.llc_misses
-        + trace.total_samples.branch_misses
-        + trace.total_samples.dtlb_misses;
+    let total_all = trace.total_samples.total();
+
+    // ── Adaptive event columns (show only events with non-zero totals) ──
+    struct EvCol {
+        label: &'static str,
+        short: &'static str,
+        color: Color,
+        get: fn(&EventCounts) -> u64,
+    }
+
+    let all_cols: &[EvCol] = &[
+        EvCol { label: "L1D",         short: "L1D",  color: Color::Yellow,       get: |c| c.l1d_misses },
+        EvCol { label: "LLC",         short: "LLC",  color: Color::Red,          get: |c| c.llc_misses },
+        EvCol { label: "Branch",      short: "br",   color: Color::Magenta,      get: |c| c.branch_misses },
+        EvCol { label: "DTLB",        short: "dtlb", color: Color::Cyan,         get: |c| c.dtlb_misses },
+        EvCol { label: "IBS",         short: "ibs",  color: Color::Green,        get: |c| c.ibs_op + c.ibs_fetch },
+        EvCol { label: "Page faults", short: "pgf",  color: Color::LightYellow,  get: |c| c.page_fault_maj },
+        EvCol { label: "Migrations",  short: "mig",  color: Color::LightMagenta, get: |c| c.cpu_migration },
+        EvCol { label: "Alignment",   short: "aln",  color: Color::White,        get: |c| c.alignment_fault },
+    ];
+
+    let active: Vec<&EvCol> = all_cols
+        .iter()
+        .filter(|col| (col.get)(&trace.total_samples) > 0)
+        .collect();
 
     // ── Header ─────────────────────────────────────────────────
     lines.push(Line::styled("  PER-LINE HARDWARE PROFILING", header_style()));
     lines.push(Line::raw(""));
 
-    lines.push(Line::from(vec![
+    let mut hdr = vec![
         Span::styled("  Total samples: ", label_style()),
-        Span::styled(
-            format!("{}", total_samples),
-            value_style(),
-        ),
+        Span::styled(format!("{}", total_all), value_style()),
         Span::raw("  "),
         Span::styled("Cycles: ", label_style()),
         Span::styled(format!("{}", trace.total_samples.cycles), value_style()),
-        Span::raw("  "),
-        Span::styled("L1D: ", label_style()),
-        Span::styled(format!("{}", trace.total_samples.l1d_misses), value_style()),
-        Span::raw("  "),
-        Span::styled("LLC: ", label_style()),
-        Span::styled(format!("{}", trace.total_samples.llc_misses), value_style()),
-        Span::raw("  "),
-        Span::styled("Branch: ", label_style()),
-        Span::styled(
-            format!("{}", trace.total_samples.branch_misses),
+    ];
+    for col in &active {
+        hdr.push(Span::raw("  "));
+        hdr.push(Span::styled(format!("{}: ", col.label), label_style()));
+        hdr.push(Span::styled(
+            format!("{}", (col.get)(&trace.total_samples)),
             value_style(),
-        ),
-    ]));
+        ));
+    }
+    lines.push(Line::from(hdr));
 
     if trace.unresolved_samples > 0 {
-        let total = total_samples + trace.unresolved_samples;
+        let total = total_all + trace.unresolved_samples;
         let pct = trace.unresolved_samples as f64 / total as f64 * 100.0;
         lines.push(Line::from(vec![
             Span::styled("  Unresolved: ", warn_style()),
@@ -110,64 +126,46 @@ fn build_inner(data: &ReportData, lines: &mut Vec<Line<'static>>) {
         ));
         lines.push(Line::raw(""));
 
+        let hdr_sty = Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD);
+        let sep_sty = Style::default().fg(Color::DarkGray);
+
         // Column header
-        lines.push(Line::from(vec![
-            Span::styled("   cy%  ", Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD)),
-            Span::styled(" L1D  ", Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD)),
-            Span::styled(" LLC  ", Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD)),
-            Span::styled(" br   ", Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD)),
-            Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-            Span::styled("function", Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD)),
-            Span::styled(" @ ", Style::default().fg(Color::DarkGray)),
-            Span::styled("file:line", Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD)),
-        ]));
+        let mut col_hdr = vec![Span::styled("   cy%  ", hdr_sty)];
+        for col in &active {
+            col_hdr.push(Span::styled(format!(" {:4} ", col.short), hdr_sty));
+        }
+        col_hdr.push(Span::styled("│ ", sep_sty));
+        col_hdr.push(Span::styled("function", hdr_sty));
+        col_hdr.push(Span::styled(" @ ", sep_sty));
+        col_hdr.push(Span::styled("file:line", hdr_sty));
+        lines.push(Line::from(col_hdr));
 
         for hot in trace.hottest_lines.iter().take(30) {
-            let cy_style = heat_style(hot.cycle_pct);
-
-            // Shorten file path: show last 2 components
             let short_file = shorten_path(&hot.file);
 
-            lines.push(Line::from(vec![
-                Span::styled(format!("{:6.1}%", hot.cycle_pct), cy_style),
+            let mut row = vec![
+                Span::styled(format!("{:6.1}%", hot.cycle_pct), heat_style(hot.cycle_pct)),
                 Span::raw(" "),
-                Span::styled(
-                    format!("{:5}", hot.metrics.l1d_misses),
-                    if hot.metrics.l1d_misses > 0 {
-                        Style::default().fg(Color::Yellow)
-                    } else {
-                        dim_style()
-                    },
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    format!("{:5}", hot.metrics.llc_misses),
-                    if hot.metrics.llc_misses > 0 {
-                        Style::default().fg(Color::Red)
-                    } else {
-                        dim_style()
-                    },
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    format!("{:5}", hot.metrics.branch_misses),
-                    if hot.metrics.branch_misses > 0 {
-                        Style::default().fg(Color::Magenta)
-                    } else {
-                        dim_style()
-                    },
-                ),
-                Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    truncate_name(&hot.function, 30),
-                    Style::default().fg(Color::Cyan),
-                ),
-                Span::styled(" @ ", dim_style()),
-                Span::styled(
-                    format!("{}:{}", short_file, hot.line),
-                    dim_style(),
-                ),
-            ]));
+            ];
+            for col in &active {
+                let val = (col.get)(&hot.metrics);
+                row.push(Span::styled(
+                    format!("{:5}", val),
+                    if val > 0 { Style::default().fg(col.color) } else { dim_style() },
+                ));
+                row.push(Span::raw(" "));
+            }
+            row.push(Span::styled("│ ", sep_sty));
+            row.push(Span::styled(
+                truncate_name(&hot.function, 30),
+                Style::default().fg(Color::Cyan),
+            ));
+            row.push(Span::styled(" @ ", dim_style()));
+            row.push(Span::styled(
+                format!("{}:{}", short_file, hot.line),
+                dim_style(),
+            ));
+            lines.push(Line::from(row));
         }
         lines.push(Line::raw(""));
     }
@@ -218,12 +216,11 @@ fn build_inner(data: &ReportData, lines: &mut Vec<Line<'static>>) {
                     ),
                 ]));
 
-                // Find line range: from function start, show lines with data ± 2 context
+                // Find line range: from function start, show lines with data ± context
                 let hot_lines: Vec<u32> = file_trace
                     .lines
                     .range(func.start_line..)
                     .take_while(|(&line_no, _)| {
-                        // Heuristic: assume function spans ~100 lines max from start
                         line_no < func.start_line + 100
                     })
                     .filter(|(_, counts)| counts.cycles > 0)
@@ -246,6 +243,10 @@ fn build_inner(data: &ReportData, lines: &mut Vec<Line<'static>>) {
                     show_lines.insert(hl + 1);
                 }
 
+                // Gap indicator width matches gutter: cy%(7) + 5*cols + line_no(6)
+                let gap_pad = 7 + 5 * active.len() + 6;
+                let gap_str: String = format!("{:>w$}···", "", w = gap_pad);
+
                 let mut prev_line: Option<u32> = None;
                 for &line_no in &show_lines {
                     let idx = (line_no as usize).saturating_sub(1);
@@ -256,10 +257,7 @@ fn build_inner(data: &ReportData, lines: &mut Vec<Line<'static>>) {
                     // Show "..." gap indicator
                     if let Some(prev) = prev_line {
                         if line_no > prev + 1 {
-                            lines.push(Line::styled(
-                                "                          ···",
-                                dim_style(),
-                            ));
+                            lines.push(Line::styled(gap_str.clone(), dim_style()));
                         }
                     }
                     prev_line = Some(line_no);
@@ -269,49 +267,41 @@ fn build_inner(data: &ReportData, lines: &mut Vec<Line<'static>>) {
 
                     if let Some(counts) = counts {
                         let cy_pct = counts.cycles as f64 / total_cy * 100.0;
-                        let cy_style = heat_style(cy_pct);
 
-                        lines.push(Line::from(vec![
-                            Span::styled(format!("{:6.1}%", cy_pct), cy_style),
-                            Span::raw(" "),
-                            Span::styled(
-                                format!("{:4}", counts.l1d_misses),
-                                if counts.l1d_misses > 0 {
-                                    Style::default().fg(Color::Yellow)
-                                } else {
-                                    dim_style()
-                                },
-                            ),
-                            Span::raw(" "),
-                            Span::styled(
-                                format!("{:4}", counts.llc_misses),
-                                if counts.llc_misses > 0 {
-                                    Style::default().fg(Color::Red)
-                                } else {
-                                    dim_style()
-                                },
-                            ),
-                            Span::styled(
-                                format!(" {:4}│", line_no),
-                                Style::default().fg(Color::DarkGray),
-                            ),
-                            Span::raw(format!(" {}", truncate_source(src_text, 80))),
-                        ]));
+                        let mut row = vec![
+                            Span::styled(format!("{:6.1}%", cy_pct), heat_style(cy_pct)),
+                        ];
+                        for col in &active {
+                            let val = (col.get)(counts);
+                            row.push(Span::raw(" "));
+                            row.push(Span::styled(
+                                format!("{:4}", val),
+                                if val > 0 { Style::default().fg(col.color) } else { dim_style() },
+                            ));
+                        }
+                        row.push(Span::styled(
+                            format!(" {:4}│", line_no),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                        row.push(Span::raw(format!(" {}", truncate_source(src_text, 80))));
+                        lines.push(Line::from(row));
                     } else {
-                        // Context line (no samples)
-                        lines.push(Line::from(vec![
-                            Span::styled("       ", dim_style()),
-                            Span::styled("     ", dim_style()),
-                            Span::styled("     ", dim_style()),
-                            Span::styled(
-                                format!(" {:4}│", line_no),
-                                Style::default().fg(Color::DarkGray),
-                            ),
-                            Span::styled(
-                                format!(" {}", truncate_source(src_text, 80)),
-                                dim_style(),
-                            ),
-                        ]));
+                        // Context line (no samples) — blank gutter matching column widths
+                        let mut row = vec![
+                            Span::styled("       ", dim_style()), // 7 spaces for cy%
+                        ];
+                        for _ in &active {
+                            row.push(Span::styled("     ", dim_style())); // 5 spaces per col
+                        }
+                        row.push(Span::styled(
+                            format!(" {:4}│", line_no),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                        row.push(Span::styled(
+                            format!(" {}", truncate_source(src_text, 80)),
+                            dim_style(),
+                        ));
+                        lines.push(Line::from(row));
                     }
                 }
                 lines.push(Line::raw(""));
@@ -322,18 +312,19 @@ fn build_inner(data: &ReportData, lines: &mut Vec<Line<'static>>) {
                 dim_style(),
             ));
 
-            // Show just the raw line numbers and metrics
+            // Show raw line numbers with all active metrics
             for (&line_no, counts) in file_trace.lines.iter().take(20) {
                 let cy_pct = counts.cycles as f64 / total_cy * 100.0;
+                let mut detail = String::new();
+                for col in &active {
+                    let val = (col.get)(counts);
+                    if val > 0 {
+                        detail.push_str(&format!("  {}:{}", col.short, val));
+                    }
+                }
                 lines.push(Line::from(vec![
                     Span::styled(format!("{:6.1}%", cy_pct), heat_style(cy_pct)),
-                    Span::raw(format!(
-                        "  L1D:{:4}  LLC:{:4}  br:{:4}  │ line {}",
-                        counts.l1d_misses,
-                        counts.llc_misses,
-                        counts.branch_misses,
-                        line_no,
-                    )),
+                    Span::raw(format!("{}  │ line {}", detail, line_no)),
                 ]));
             }
             lines.push(Line::raw(""));

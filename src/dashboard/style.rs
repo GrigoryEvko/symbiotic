@@ -307,6 +307,13 @@ body {
   margin-right: 4px;
 }
 
+/* Event badges (colored dots for non-cycle PMU events) */
+.ev-badge {
+  font-size: 8px;
+  margin-left: 1px;
+  cursor: default;
+}
+
 /* Code column — no overflow:hidden so long lines scroll via #editor-content */
 .code-table .code {
   padding-left: 16px;

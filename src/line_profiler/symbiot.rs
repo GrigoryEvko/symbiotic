@@ -95,6 +95,20 @@ impl EventCounts {
     pub fn is_zero(&self) -> bool {
         self.total() == 0
     }
+
+    /// Add all fields from `other` into `self`.
+    pub fn accumulate(&mut self, other: &EventCounts) {
+        self.cycles += other.cycles;
+        self.l1d_misses += other.l1d_misses;
+        self.llc_misses += other.llc_misses;
+        self.branch_misses += other.branch_misses;
+        self.dtlb_misses += other.dtlb_misses;
+        self.ibs_op += other.ibs_op;
+        self.ibs_fetch += other.ibs_fetch;
+        self.page_fault_maj += other.page_fault_maj;
+        self.cpu_migration += other.cpu_migration;
+        self.alignment_fault += other.alignment_fault;
+    }
 }
 
 /// Per-file profiling data.
@@ -196,17 +210,9 @@ pub(crate) fn build_trace(
     for (path, lines) in &per_line {
         let mut file_totals = EventCounts::default();
         for counts in lines.values() {
-            file_totals.cycles += counts.cycles;
-            file_totals.l1d_misses += counts.l1d_misses;
-            file_totals.llc_misses += counts.llc_misses;
-            file_totals.branch_misses += counts.branch_misses;
-            file_totals.dtlb_misses += counts.dtlb_misses;
+            file_totals.accumulate(counts);
         }
-        total_samples.cycles += file_totals.cycles;
-        total_samples.l1d_misses += file_totals.l1d_misses;
-        total_samples.llc_misses += file_totals.llc_misses;
-        total_samples.branch_misses += file_totals.branch_misses;
-        total_samples.dtlb_misses += file_totals.dtlb_misses;
+        total_samples.accumulate(&file_totals);
 
         files.push(FileTrace {
             path: path.clone(),
@@ -282,11 +288,7 @@ pub(crate) fn build_trace(
         for (&line_no, counts) in &ft.lines {
             if let Some(func_name) = line_to_func.get(&line_no) {
                 if let Some(entry) = file_funcs.get_mut(func_name) {
-                    entry.1.cycles += counts.cycles;
-                    entry.1.l1d_misses += counts.l1d_misses;
-                    entry.1.llc_misses += counts.llc_misses;
-                    entry.1.branch_misses += counts.branch_misses;
-                    entry.1.dtlb_misses += counts.dtlb_misses;
+                    entry.1.accumulate(counts);
                 }
             }
         }

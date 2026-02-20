@@ -337,9 +337,19 @@ pub const JS_BASE: &str = r#"
         var estCycles = m.cycles * sampleConfig.cycles;
         var cls = heat >= 4 ? 'prof hot' : heat >= 2 ? 'prof warm' : 'prof';
         var barW = Math.max(2, Math.min(40, (m.cycles / maxCycles) * 40));
+        var badges = '';
+        if (m.llc_misses)       badges += '<span class="ev-badge" style="color:#ff6188" title="LLC:'+m.llc_misses+'">●</span>';
+        if (m.branch_misses)    badges += '<span class="ev-badge" style="color:#fc9867" title="br:'+m.branch_misses+'">●</span>';
+        if (m.dtlb_misses)      badges += '<span class="ev-badge" style="color:#78dce8" title="DTLB:'+m.dtlb_misses+'">●</span>';
+        if (m.ibs_op)           badges += '<span class="ev-badge" style="color:#a9dc76" title="IBS-Op:'+m.ibs_op+'">●</span>';
+        if (m.ibs_fetch)        badges += '<span class="ev-badge" style="color:#c0e880" title="IBS-Fetch:'+m.ibs_fetch+'">●</span>';
+        if (m.page_fault_maj)   badges += '<span class="ev-badge" style="color:#ffd866" title="pgf:'+m.page_fault_maj+'">●</span>';
+        if (m.cpu_migration)    badges += '<span class="ev-badge" style="color:#ab9df2" title="mig:'+m.cpu_migration+'">●</span>';
+        if (m.alignment_fault)  badges += '<span class="ev-badge" style="color:#f8f8f2" title="aln:'+m.alignment_fault+'">●</span>';
         html += '<td class="' + cls + '" data-line="' + lineNum + '" data-fidx="' + idx + '">'
           + '<span class="heat-bar" style="width:' + barW + 'px;background:' + heatColors[Math.min(heat+1,5)] + '"></span>'
           + fmtNum(estCycles)
+          + badges
           + '</td>';
       } else {
         html += '<td class="prof"></td>';
@@ -1178,6 +1188,12 @@ pub const JS_TIMELINE: &str = r#"
     PmuSample: '#ab9df2'
   };
 
+  // Per-event-type colors and names for PMU sample differentiation
+  var PMU_COL = {0:'#ab9df2',1:'#fc9867',2:'#ff6188',3:'#fc9867',4:'#78dce8',
+                 5:'#a9dc76',6:'#c0e880',7:'#ffd866',8:'#ab9df2',9:'#f8f8f2'};
+  var PMU_NAME = {0:'cycles',1:'L1D-miss',2:'LLC-miss',3:'branch-miss',4:'DTLB-miss',
+                  5:'IBS-Op',6:'IBS-Fetch',7:'pgfault',8:'cpu-migrate',9:'align-fault'};
+
   var ctx = canvas.getContext('2d');
   var ovCtx = overview.getContext('2d');
 
@@ -1293,13 +1309,14 @@ pub const JS_TIMELINE: &str = r#"
       var eH = ROW_H - 4;
       var typ = ev.kind.type;
 
-      ctx.fillStyle = COL[typ] || '#fff';
-
       if (typ === 'PmuSample') {
+        var et = ev.kind.event_type || 0;
+        ctx.fillStyle = PMU_COL[et] || '#ab9df2';
         ctx.globalAlpha = 0.7;
         ctx.fillRect(x1 - 1, ey + eH / 2 - 1, 3, 3);
         ctx.globalAlpha = 1;
       } else {
+        ctx.fillStyle = COL[typ] || '#fff';
         var rw = Math.max(1, x2 - x1);
         ctx.globalAlpha = 0.8;
         ctx.fillRect(x1, ey, rw, eH);
@@ -1342,7 +1359,11 @@ pub const JS_TIMELINE: &str = r#"
       var ev = events[i];
       var x = (ev.ts_ns - T0) / totalDur * w;
       var x2 = Math.max(x + 0.5, (ev.end_ns - T0) / totalDur * w);
-      ovCtx.fillStyle = COL[ev.kind.type] || '#fff';
+      if (ev.kind.type === 'PmuSample') {
+        ovCtx.fillStyle = PMU_COL[ev.kind.event_type || 0] || '#ab9df2';
+      } else {
+        ovCtx.fillStyle = COL[ev.kind.type] || '#fff';
+      }
       ovCtx.globalAlpha = 0.4;
       ovCtx.fillRect(x, 0, Math.max(0.5, x2 - x), h);
     }
@@ -1442,6 +1463,11 @@ pub const JS_TIMELINE: &str = r#"
     if (typ === 'Syscall') h += '<br>Syscall: ' + esc(hit.kind.name || '#' + hit.kind.nr);
     if (typ === 'Lock')    h += '<br>Wait: ' + fmtNs(hit.kind.wait_ns || 0);
     if (typ === 'OffCpu')  h += '<br>Off-CPU: ' + fmtNs(hit.kind.off_cpu_ns || 0);
+    if (typ === 'PmuSample') {
+      var et = hit.kind.event_type || 0;
+      h += '<br>Event: ' + (PMU_NAME[et] || 'pmu-' + et);
+      h += '<br>IP: 0x' + (hit.kind.ip || 0).toString(16);
+    }
 
     ttip.innerHTML = h;
     ttip.style.display = 'block';
