@@ -357,7 +357,7 @@ impl BenchProfiler {
                 }
                 #[cfg(not(feature = "ebpf"))]
                 {
-                    (hashbrown::HashMap::new(), Vec::new())
+                    (hashbrown::HashMap::new(), Vec::<crate::line_profiler::TimestampedSample>::new())
                 }
             };
 
@@ -385,7 +385,7 @@ impl BenchProfiler {
                     }
                     (Some(result.trace), result.ip_histograms, result.timestamped_samples)
                 }
-                None => (None, hashbrown::HashMap::new(), Vec::new()),
+                None => (None, hashbrown::HashMap::new(), Vec::<crate::line_profiler::TimestampedSample>::new()),
             }
         };
 
