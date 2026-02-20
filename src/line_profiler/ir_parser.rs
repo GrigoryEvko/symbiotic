@@ -66,6 +66,8 @@ enum MetadataNode {
     },
     DISubprogram {
         name: String,
+        /// Mangled/linkage name for cross-level matching
+        linkage_name: Option<String>,
         file_id: Option<u32>,
         line: u32,
     },
@@ -77,6 +79,8 @@ enum MetadataNode {
     },
     DILexicalBlock {
         scope_id: u32,
+        /// Own file reference (for macro expansions across files)
+        file_id: Option<u32>,
     },
     DILexicalBlockFile {
         scope_id: u32,
@@ -182,23 +186,26 @@ fn parse_di_file(line: &str) -> Option<MetadataNode> {
     })
 }
 
-/// Parse `!DISubprogram(name: "N", ...file: !F...line: L)`.
+/// Parse `!DISubprogram(name: "N", linkageName: "M", ...file: !F...line: L)`.
 fn parse_di_subprogram(line: &str) -> Option<MetadataNode> {
     let content = extract_parens(line, "!DISubprogram(")?;
     Some(MetadataNode::DISubprogram {
         name: extract_named_string(content, "name")
             .unwrap_or_default()
             .to_string(),
+        linkage_name: extract_named_string(content, "linkageName")
+            .map(|s| s.to_string()),
         file_id: extract_named_ref(content, "file"),
         line: extract_named_u32(content, "line").unwrap_or(0),
     })
 }
 
-/// Parse `!DILexicalBlock(...scope: !S...)`.
+/// Parse `!DILexicalBlock(...scope: !S...[, file: !F])`.
 fn parse_di_lexical_block(line: &str) -> Option<MetadataNode> {
     let content = extract_parens(line, "!DILexicalBlock(")?;
     Some(MetadataNode::DILexicalBlock {
         scope_id: extract_named_ref(content, "scope")?,
+        file_id: extract_named_ref(content, "file"),
     })
 }
 
@@ -247,34 +254,75 @@ fn extract_named_u32(content: &str, key: &str) -> Option<u32> {
 }
 
 /// Extract `key: !N` where N is a metadata reference.
+///
+/// Word-boundary-aware to avoid matching partial key names
+/// (e.g., `"scope"` must not match inside `"originalScope"`).
 fn extract_named_ref(content: &str, key: &str) -> Option<u32> {
     let pattern = format!("{}: !", key);
-    let start = content.find(&pattern)? + pattern.len();
-    let rest = &content[start..];
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    if end == 0 {
-        return None;
+    let mut search_from = 0;
+    while let Some(rel_pos) = content[search_from..].find(&pattern) {
+        let abs_pos = search_from + rel_pos;
+        let at_boundary = abs_pos == 0 || {
+            let prev = content.as_bytes()[abs_pos - 1];
+            !prev.is_ascii_alphanumeric() && prev != b'_'
+        };
+        if at_boundary {
+            let rest = &content[abs_pos + pattern.len()..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if end > 0 {
+                return rest[..end].parse().ok();
+            }
+        }
+        search_from = abs_pos + 1;
     }
-    rest[..end].parse().ok()
+    None
 }
 
 /// Extract `key: "value"` returning the unquoted string.
+///
+/// Word-boundary-aware: `"name"` must not match inside `"linkageName"`.
 fn extract_named_string<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     let pattern = format!("{}: \"", key);
-    let start = content.find(&pattern)? + pattern.len();
-    let rest = &content[start..];
-    // Handle LLVM's escaped quotes (\22 = ")
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+    let mut search_from = 0;
+    while let Some(rel_pos) = content[search_from..].find(&pattern) {
+        let abs_pos = search_from + rel_pos;
+        let at_boundary = abs_pos == 0 || {
+            let prev = content.as_bytes()[abs_pos - 1];
+            !prev.is_ascii_alphanumeric() && prev != b'_'
+        };
+        if at_boundary {
+            let rest = &content[abs_pos + pattern.len()..];
+            let end = rest.find('"')?;
+            return Some(&rest[..end]);
+        }
+        search_from = abs_pos + 1;
+    }
+    None
 }
 
-/// Find `key: ` and return the start of the value.
+/// Find `key: ` and return the byte offset of the value start.
+///
+/// Word-boundary-aware: `"name"` must not match inside `"linkageName"`,
+/// and `"line"` must not match inside `"scopeLine"`. The key must be
+/// at position 0 or preceded by a non-alphanumeric, non-underscore byte
+/// (comma, space, open paren, etc.).
 fn find_key(content: &str, key: &str) -> Option<usize> {
     let pattern = format!("{}: ", key);
-    let pos = content.find(&pattern)?;
-    Some(pos + pattern.len())
+    let mut search_from = 0;
+    while let Some(rel_pos) = content[search_from..].find(&pattern) {
+        let abs_pos = search_from + rel_pos;
+        let at_boundary = abs_pos == 0 || {
+            let prev = content.as_bytes()[abs_pos - 1];
+            !prev.is_ascii_alphanumeric() && prev != b'_'
+        };
+        if at_boundary {
+            return Some(abs_pos + pattern.len());
+        }
+        search_from = abs_pos + 1;
+    }
+    None
 }
 
 // ─── Function extraction ──────────────────────────────────────────────────────
@@ -299,6 +347,46 @@ fn extract_functions(lines: &[&str], metadata: &HashMap<u32, MetadataNode>) -> V
     functions
 }
 
+/// Check if a line is a continuation of a multi-line instruction.
+///
+/// LLVM IR splits long instructions across lines. Common patterns:
+/// - `invoke ... \n to label %bb1 unwind label %cleanup`
+/// - `landingpad { ptr, i32 } \n catch ptr null`
+/// - `switch i32 %val, label %default [ \n i32 0, label %bb0 \n ... ]`
+///
+/// A continuation line starts with a keyword that cannot begin a new instruction.
+fn is_continuation_line(trimmed: &str) -> bool {
+    const CONTINUATION_KEYWORDS: &[&str] = &[
+        "to ", "unwind ", "catch ", "filter ", "cleanup",
+    ];
+
+    // If it starts with a `%var = ...`, it's a new instruction
+    if trimmed.starts_with('%') && trimmed.contains(" = ") {
+        return false;
+    }
+
+    // Check for known continuation keywords
+    for kw in CONTINUATION_KEYWORDS {
+        if trimmed.starts_with(kw) {
+            return true;
+        }
+    }
+
+    // Switch case entries: `i32 N, label %bbN` or `i64 N, label %bbN`
+    if (trimmed.starts_with("i32 ") || trimmed.starts_with("i64 ") || trimmed.starts_with("i8 "))
+        && trimmed.contains(", label ")
+    {
+        return true;
+    }
+
+    // Closing bracket for switch/phi (rare on its own line)
+    if trimmed == "]" || trimmed == "]," {
+        return true;
+    }
+
+    false
+}
+
 fn parse_function_block(
     lines: &[&str],
     pos: &mut usize,
@@ -307,18 +395,25 @@ fn parse_function_block(
     let def_line = lines[*pos];
 
     // Extract mangled name: everything between @ and (
+    // Handles both `@name(` and `@"quoted name"(`
     let at_pos = def_line.find('@')?;
     let rest = &def_line[at_pos + 1..];
-    let name_end = rest.find('(')?;
-    let mangled_name = rest[..name_end].to_string();
+    let mangled_name = if rest.starts_with('"') {
+        // Quoted name: find closing quote, then skip to `(`
+        let close_quote = rest[1..].find('"').map(|p| p + 1)?;
+        // Strip the quotes for the mangled name
+        rest[1..close_quote].to_string()
+    } else {
+        let name_end = rest.find('(')?;
+        rest[..name_end].to_string()
+    };
 
     // Extract !dbg reference on the define line
     let def_dbg_id = extract_dbg_ref(def_line);
 
-    // Collect function body until closing `}`
+    // Phase 1: Collect function body lines until closing `}`
     let func_start = *pos;
     let mut body_lines = Vec::new();
-    let mut instructions = Vec::new();
     let mut brace_depth = 0;
 
     loop {
@@ -328,8 +423,12 @@ fn parse_function_block(
         let line = lines[*pos];
         body_lines.push(line);
 
-        // Track brace depth
-        for ch in line.chars() {
+        // Track brace depth, ignoring braces inside comments (after `;`)
+        let code_part = match line.find(';') {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+        for ch in code_part.chars() {
             match ch {
                 '{' => brace_depth += 1,
                 '}' => brace_depth -= 1,
@@ -337,23 +436,52 @@ fn parse_function_block(
             }
         }
 
-        // Parse instructions inside the function body (skip first line = define)
-        if *pos > func_start {
-            let trimmed = line.trim();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with('}')
-                && !trimmed.starts_with(';')
-            {
-                if let Some(insn) = parse_ir_instruction(trimmed, *pos as u32 + 1, metadata) {
-                    instructions.push(insn);
-                }
-            }
-        }
-
         *pos += 1;
 
         if brace_depth == 0 {
             break;
+        }
+    }
+
+    // Phase 2: Join continuation lines (e.g., `invoke` with `to ... unwind ...` on next line)
+    // then parse each logical instruction.
+    let mut instructions = Vec::new();
+    let mut joined = String::new();
+    let mut joined_line_num: u32 = func_start as u32 + 2; // 1-indexed, skip define line
+
+    for (offset, &line) in body_lines.iter().enumerate().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('}') || trimmed.starts_with(';') {
+            // Flush any pending joined instruction first
+            if !joined.is_empty() {
+                if let Some(insn) = parse_ir_instruction(&joined, joined_line_num, metadata) {
+                    instructions.push(insn);
+                }
+                joined.clear();
+            }
+            continue;
+        }
+
+        if is_continuation_line(trimmed) && !joined.is_empty() {
+            // Append to previous instruction
+            joined.push(' ');
+            joined.push_str(trimmed);
+        } else {
+            // Flush previous joined instruction
+            if !joined.is_empty() {
+                if let Some(insn) = parse_ir_instruction(&joined, joined_line_num, metadata) {
+                    instructions.push(insn);
+                }
+            }
+            // Start new instruction
+            joined = trimmed.to_string();
+            joined_line_num = (func_start + offset) as u32 + 1; // 1-indexed
+        }
+    }
+    // Flush final instruction
+    if !joined.is_empty() {
+        if let Some(insn) = parse_ir_instruction(&joined, joined_line_num, metadata) {
+            instructions.push(insn);
         }
     }
 
@@ -378,13 +506,57 @@ fn parse_function_block(
     })
 }
 
+/// Check if a line is a basic block label.
+///
+/// Labels in LLVM IR are: `entry:`, `bb2:`, `bb1(cleanup):`, or
+/// `bb3:                                    ; preds = %start`.
+/// The key pattern: first token ends with `:`, and it's not an assignment
+/// or instruction with metadata.
+fn is_label(trimmed: &str) -> bool {
+    // Strip trailing comment: everything after `;`
+    let code = match trimmed.find(';') {
+        Some(pos) => trimmed[..pos].trim_end(),
+        None => trimmed,
+    };
+
+    // A label's code portion is just `<name>:` (possibly with parens like `cleanup`)
+    if !code.ends_with(':') {
+        return false;
+    }
+
+    // Must not contain `=` (that would be an assignment like `%x = ...`)
+    if code.contains('=') {
+        return false;
+    }
+
+    // Must not contain `!dbg` (instructions have metadata, labels don't)
+    if code.contains("!dbg") {
+        return false;
+    }
+
+    // The label name part (before the colon) should be a simple identifier,
+    // possibly with a paren suffix. No commas or spaces in the name.
+    let name = &code[..code.len() - 1]; // strip trailing ':'
+    // Allow optional paren suffix like `bb1(cleanup)` or `bb1(unwind)`
+    let name = if let Some(paren) = name.find('(') {
+        &name[..paren]
+    } else {
+        name
+    };
+
+    // Label names are alphanumeric + underscore + dots + hyphens, no spaces
+    !name.is_empty() && !name.contains(' ') && !name.contains('\t')
+}
+
 fn parse_ir_instruction(
     trimmed: &str,
     line_num: u32,
     metadata: &HashMap<u32, MetadataNode>,
 ) -> Option<IrInstruction> {
-    // Skip labels (e.g., `entry:`, `bb2:`)
-    if trimmed.ends_with(':') && !trimmed.contains('=') && !trimmed.contains(',') {
+    // Skip labels: `entry:`, `bb2:`, `bb1(cleanup):`, `bb3: ; preds = %start`
+    // A label is a line whose first token (before whitespace/comment) ends with `:`,
+    // does not contain `=`, and is not an instruction.
+    if is_label(trimmed) {
         return None;
     }
 
@@ -424,7 +596,15 @@ fn extract_dbg_ref(line: &str) -> Option<u32> {
     rest[..end].parse().ok()
 }
 
+/// LLVM IR instruction prefixes that appear before the real opcode.
+const INSTRUCTION_PREFIXES: &[&str] = &[
+    "tail", "musttail", "notail",
+];
+
 /// Extract the LLVM opcode from an instruction line.
+///
+/// Handles assignment form (`%var = <opcode>`) and bare form (`<opcode> ...`).
+/// Skips known prefixes like `tail`/`musttail`/`notail` before `call`/`invoke`.
 fn extract_opcode(line: &str) -> Option<String> {
     let text = if let Some(eq_pos) = line.find(" = ") {
         // `%var = <opcode> ...`
@@ -433,10 +613,18 @@ fn extract_opcode(line: &str) -> Option<String> {
         line
     };
 
-    // First word is the opcode
-    let word = text.split_whitespace().next()?;
+    let mut words = text.split_whitespace();
+    let mut word = words.next()?;
 
-    // Filter out things that aren't opcodes
+    // Skip known prefixes (e.g., `tail call` -> opcode is `call`)
+    if INSTRUCTION_PREFIXES.contains(&word) {
+        if let Some(next) = words.next() {
+            word = next;
+        }
+    }
+
+    // Filter out non-opcodes: labels end with ':', metadata starts with '!',
+    // comments start with ';'
     let word = word.trim_end_matches(':');
     if word.is_empty() || word.starts_with('!') || word.starts_with(';') {
         return None;
@@ -474,17 +662,21 @@ fn resolve_source_location(
 }
 
 /// Resolve a metadata ID to full location including inline stack.
+///
+/// Walks the `inlinedAt` chain from innermost to outermost. Every frame
+/// in the chain is recorded, including the outermost caller (which has
+/// no `inlinedAt`). The first DILocation (innermost) becomes the
+/// primary source location (`top_file/line/col`). Only non-inlined
+/// instructions (no `inlinedAt` at all) produce an empty `inline_stack`.
 fn resolve_full_location(
     id: u32,
     metadata: &HashMap<u32, MetadataNode>,
 ) -> (Option<String>, Option<u32>, Option<u32>, Vec<InlineFrame>) {
-    let mut inline_stack = Vec::new();
+    // First pass: collect all frames in the chain (innermost first)
+    let mut frames = Vec::new();
     let mut current_id = Some(id);
-    let mut top_file = None;
-    let mut top_line = None;
-    let mut top_col = None;
+    let mut has_inline = false;
 
-    // Walk the inlinedAt chain (innermost → outermost)
     while let Some(cid) = current_id {
         let Some(node) = metadata.get(&cid) else {
             break;
@@ -496,27 +688,21 @@ fn resolve_full_location(
                 scope_id,
                 inlined_at,
             } => {
-                // Get function name from scope
                 let func_name = resolve_function_name(*scope_id, metadata)
                     .unwrap_or_default();
                 let file = resolve_file_from_scope(*scope_id, metadata)
                     .unwrap_or_default();
 
-                if top_file.is_none() {
-                    top_file = Some(file.clone());
-                    top_line = Some(*line);
-                    top_col = Some(*column);
+                if inlined_at.is_some() {
+                    has_inline = true;
                 }
 
-                if inlined_at.is_some() {
-                    // This is an inlined frame — record it
-                    inline_stack.push(InlineFrame {
-                        function: func_name,
-                        file,
-                        line: *line,
-                        col: *column,
-                    });
-                }
+                frames.push(InlineFrame {
+                    function: func_name,
+                    file,
+                    line: *line,
+                    col: *column,
+                });
 
                 current_id = *inlined_at;
             }
@@ -524,22 +710,45 @@ fn resolve_full_location(
         }
     }
 
-    // Reverse so outermost is first (matches user expectation)
-    inline_stack.reverse();
+    // Extract primary location from innermost frame
+    let (top_file, top_line, top_col) = frames
+        .first()
+        .map(|f| (Some(f.file.clone()), Some(f.line), Some(f.col)))
+        .unwrap_or_default();
+
+    // Build inline stack only when inlining actually occurred.
+    // For non-inlined code (single frame, no inlinedAt), stack is empty.
+    let inline_stack = if has_inline {
+        // Reverse so outermost caller is first, innermost is last
+        frames.reverse();
+        frames
+    } else {
+        Vec::new()
+    };
 
     (top_file, top_line, top_col, inline_stack)
 }
 
 /// Walk scope chain to find the enclosing function name.
+///
+/// Prefers the demangled `linkageName` (full path like `my_crate::module::func`)
+/// over the short `name` field (just `func`), because the full path is more
+/// useful for inline stack display and cross-level matching.
 fn resolve_function_name(scope_id: u32, metadata: &HashMap<u32, MetadataNode>) -> Option<String> {
     let mut current = scope_id;
     for _ in 0..20 {
-        // depth limit to prevent infinite loops
         match metadata.get(&current)? {
-            MetadataNode::DISubprogram { name, .. } => {
+            MetadataNode::DISubprogram { name, linkage_name, .. } => {
+                // Prefer demangled linkageName for full qualified path
+                if let Some(ref ln) = linkage_name {
+                    let demangled = demangle_rust(ln);
+                    if demangled != *ln || name.is_empty() {
+                        return Some(demangled);
+                    }
+                }
                 return Some(name.clone());
             }
-            MetadataNode::DILexicalBlock { scope_id } => {
+            MetadataNode::DILexicalBlock { scope_id, .. } => {
                 current = *scope_id;
             }
             MetadataNode::DILexicalBlockFile { scope_id } => {
@@ -552,6 +761,9 @@ fn resolve_function_name(scope_id: u32, metadata: &HashMap<u32, MetadataNode>) -
 }
 
 /// Walk scope chain to find the source file.
+///
+/// `DILexicalBlock` may have its own `file:` attribute (macro expansions);
+/// if present, use it instead of walking further up the scope chain.
 fn resolve_file_from_scope(scope_id: u32, metadata: &HashMap<u32, MetadataNode>) -> Option<String> {
     let mut current = scope_id;
     for _ in 0..20 {
@@ -559,7 +771,13 @@ fn resolve_file_from_scope(scope_id: u32, metadata: &HashMap<u32, MetadataNode>)
             MetadataNode::DISubprogram { file_id, .. } => {
                 return file_id.and_then(|fid| resolve_file(fid, metadata));
             }
-            MetadataNode::DILexicalBlock { scope_id } => {
+            MetadataNode::DILexicalBlock { scope_id, file_id } => {
+                // If the block has its own file, use it directly
+                if let Some(fid) = file_id {
+                    if let Some(path) = resolve_file(*fid, metadata) {
+                        return Some(path);
+                    }
+                }
                 current = *scope_id;
             }
             MetadataNode::DILexicalBlockFile { scope_id } => {
@@ -613,4 +831,543 @@ pub fn index_by_source_line(func: &IrFunction) -> BTreeMap<u32, Vec<usize>> {
         }
     }
     index
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── Minimal IR fixture with all critical patterns ─────────────────────
+
+    const TEST_IR: &str = r#"; ModuleID = 'test_crate.abc123def-cgu.0'
+source_filename = "test_crate.abc123def-cgu.0"
+target triple = "x86_64-unknown-linux-gnu"
+
+define internal fastcc void @_ZN10test_crate12hot_function17h8a3b2c1d0e9f6754E(ptr %_1) unnamed_addr #0 !dbg !10 {
+start:
+  %self = alloca [8 x i8], align 8, !dbg !20
+  %0 = load i64, ptr %_1, align 8, !dbg !21, !noundef !22
+  %1 = getelementptr inbounds i8, ptr %_1, i64 8, !dbg !23
+  %3 = icmp eq i64 %0, 0, !dbg !24
+  br i1 %3, label %bb2, label %bb1, !dbg !24
+
+bb1:                                              ; preds = %start
+  %4 = add nuw i64 %0, 1, !dbg !25
+  %5 = tail call fastcc i64 @_ZN4core3ops8function6FnOnce9call_once17habcdef0123456789E(ptr %0, i64 %4), !dbg !26
+  store i64 %5, ptr %self, align 8, !dbg !27
+  br label %bb2, !dbg !28
+
+bb2:
+  %6 = phi i64 [ 0, %start ], [ %5, %bb1 ], !dbg !29
+  ret void, !dbg !30
+}
+
+define dso_local i32 @main(i32 %0, ptr %1) unnamed_addr #1 !dbg !31 {
+entry:
+  %_0 = call i32 @_ZN10test_crate4main17hdeadbeefcafe1234E(i64 %0, ptr %1), !dbg !35
+  ret i32 %_0, !dbg !36
+}
+
+define void @_ZN10test_crate7try_ops17hcafe123456789abcE() personality ptr @rust_eh_personality !dbg !40 {
+start:
+  %0 = invoke ptr @_ZN5alloc3vec3new17h0000000000000001E()
+    to label %bb1 unwind label %cleanup, !dbg !41
+
+bb1:
+  ret void, !dbg !42
+
+cleanup:
+  %1 = landingpad { ptr, i32 }
+    catch ptr null, !dbg !43
+  resume { ptr, i32 } %1, !dbg !45
+}
+
+; Comdat function with dollar signs in name
+$_ZN4core3fmt3num3fmt17hXXXXE = comdat any
+
+define void @"_ZN4core3fmt3num3fmt17hXXXXE"() comdat !dbg !50 {
+start:
+  ret void, !dbg !51
+}
+
+declare i32 @_ZN10test_crate4main17hdeadbeefcafe1234E(i64, ptr)
+declare ptr @_ZN5alloc3vec3new17h0000000000000001E()
+declare i32 @rust_eh_personality(i32, i32, i64, ptr, ptr)
+
+!llvm.module.flags = !{!0, !1}
+!llvm.dbg.cu = !{!2}
+
+!0 = !{i32 8, !"PIC Level", i32 2}
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+!2 = distinct !DICompileUnit(language: DW_LANG_Rust, file: !3, producer: "rustc", isOptimized: true, emissionKind: FullDebug)
+!3 = !DIFile(filename: "src/lib.rs", directory: "/home/user/test_crate")
+
+!10 = distinct !DISubprogram(name: "hot_function", linkageName: "_ZN10test_crate12hot_function17h8a3b2c1d0e9f6754E", scope: !11, file: !3, line: 10, type: !12, scopeLine: 10, unit: !2)
+!11 = !DINamespace(name: "test_crate", scope: null)
+!12 = !DISubroutineType(types: !13)
+!13 = !{}
+!14 = !DILexicalBlock(scope: !10, file: !3, line: 15, column: 5)
+!15 = !DILexicalBlockFile(scope: !14, file: !3, discriminator: 0)
+
+!20 = !DILocation(line: 11, column: 9, scope: !10)
+!21 = !DILocation(line: 12, column: 13, scope: !14)
+!22 = !{}
+!23 = !DILocation(line: 12, column: 20, scope: !14)
+!24 = !DILocation(line: 13, column: 5, scope: !10)
+!25 = !DILocation(line: 14, column: 9, scope: !14)
+!26 = !DILocation(line: 14, column: 9, scope: !14, inlinedAt: !60)
+!27 = !DILocation(line: 15, column: 9, scope: !14)
+!28 = !DILocation(line: 16, column: 5, scope: !10)
+!29 = !DILocation(line: 17, column: 5, scope: !10)
+!30 = !DILocation(line: 18, column: 1, scope: !10)
+
+!31 = distinct !DISubprogram(name: "main", scope: !11, file: !3, line: 20, type: !12, scopeLine: 20, unit: !2)
+!35 = !DILocation(line: 21, column: 5, scope: !31)
+!36 = !DILocation(line: 22, column: 1, scope: !31)
+
+!40 = distinct !DISubprogram(name: "try_ops", scope: !11, file: !3, line: 30, type: !12, scopeLine: 30, unit: !2)
+!41 = !DILocation(line: 31, column: 5, scope: !40)
+!42 = !DILocation(line: 32, column: 1, scope: !40)
+!43 = !DILocation(line: 33, column: 5, scope: !40)
+!45 = !DILocation(line: 35, column: 5, scope: !40)
+
+!50 = distinct !DISubprogram(name: "fmt", scope: !11, file: !3, line: 50, type: !12, scopeLine: 50, unit: !2)
+!51 = !DILocation(line: 51, column: 1, scope: !50)
+
+; Inline chain: !26 scope=!14 -> hot_function, inlinedAt=!60
+!60 = !DILocation(line: 100, column: 10, scope: !61)
+!61 = distinct !DISubprogram(name: "caller_func", scope: !11, file: !62, line: 98, type: !12, scopeLine: 98, unit: !2)
+!62 = !DIFile(filename: "src/caller.rs", directory: "/home/user/test_crate")
+"#;
+
+    // ── Helpers ───────────────────────────────────────────────────────────
+
+    fn parse_test() -> Vec<IrFunction> {
+        parse_llvm_ir(TEST_IR)
+    }
+
+    fn find_func<'a>(funcs: &'a [IrFunction], needle: &str) -> &'a IrFunction {
+        funcs
+            .iter()
+            .find(|f| f.mangled_name.contains(needle) || f.demangled_name.contains(needle))
+            .unwrap_or_else(|| panic!("function containing '{}' not found", needle))
+    }
+
+    // ── Function discovery ────────────────────────────────────────────────
+
+    #[test]
+    fn parses_all_defined_functions() {
+        let funcs = parse_test();
+        // 4 `define` blocks: hot_function, main, try_ops, fmt (comdat)
+        assert_eq!(funcs.len(), 4, "expected 4 functions, got {}: {:?}",
+            funcs.len(), funcs.iter().map(|f| &f.mangled_name).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn extracts_mangled_name() {
+        let funcs = parse_test();
+        let hot = find_func(&funcs, "hot_function");
+        assert_eq!(hot.mangled_name, "_ZN10test_crate12hot_function17h8a3b2c1d0e9f6754E");
+    }
+
+    #[test]
+    fn extracts_quoted_function_name() {
+        let funcs = parse_test();
+        let fmt = find_func(&funcs, "fmt");
+        assert_eq!(fmt.mangled_name, "_ZN4core3fmt3num3fmt17hXXXXE");
+    }
+
+    #[test]
+    fn resolves_function_source_location() {
+        let funcs = parse_test();
+        let hot = find_func(&funcs, "hot_function");
+        assert_eq!(hot.source_file.as_deref(), Some("/home/user/test_crate/src/lib.rs"));
+        assert_eq!(hot.start_line, Some(10));
+    }
+
+    // ── Label filtering ───────────────────────────────────────────────────
+
+    #[test]
+    fn label_simple() {
+        assert!(is_label("start:"));
+        assert!(is_label("bb2:"));
+        assert!(is_label("entry:"));
+    }
+
+    #[test]
+    fn label_with_comment() {
+        assert!(is_label("bb1:                                              ; preds = %start"));
+    }
+
+    #[test]
+    fn label_with_paren_suffix() {
+        assert!(is_label("cleanup:"));
+        // Labels with paren qualifier as used in LLVM exception handling
+        assert!(is_label("bb1(cleanup):"));
+    }
+
+    #[test]
+    fn instruction_not_label() {
+        // Instructions should NOT be classified as labels
+        assert!(!is_label("ret void, !dbg !30"));
+        assert!(!is_label("%0 = load i64, ptr %_1, align 8, !dbg !21"));
+        assert!(!is_label("br i1 %3, label %bb2, label %bb1, !dbg !24"));
+        assert!(!is_label("store i64 %5, ptr %self, align 8, !dbg !27"));
+    }
+
+    // ── Opcode extraction ─────────────────────────────────────────────────
+
+    #[test]
+    fn opcode_bare_instruction() {
+        assert_eq!(extract_opcode("ret void, !dbg !30").unwrap(), "ret");
+        assert_eq!(extract_opcode("br label %bb2, !dbg !28").unwrap(), "br");
+        assert_eq!(extract_opcode("store i64 %5, ptr %self, align 8").unwrap(), "store");
+    }
+
+    #[test]
+    fn opcode_assignment_form() {
+        assert_eq!(extract_opcode("%0 = load i64, ptr %_1, align 8").unwrap(), "load");
+        assert_eq!(extract_opcode("%3 = icmp eq i64 %0, 0").unwrap(), "icmp");
+        assert_eq!(extract_opcode("%4 = add nuw i64 %0, 1").unwrap(), "add");
+        assert_eq!(extract_opcode("%self = alloca [8 x i8], align 8").unwrap(), "alloca");
+    }
+
+    #[test]
+    fn opcode_tail_call_prefix() {
+        assert_eq!(extract_opcode("tail call fastcc i64 @foo(ptr %0)").unwrap(), "call");
+        assert_eq!(extract_opcode("%5 = tail call fastcc i64 @foo()").unwrap(), "call");
+    }
+
+    #[test]
+    fn opcode_musttail_notail_prefix() {
+        assert_eq!(extract_opcode("musttail call void @bar()").unwrap(), "call");
+        assert_eq!(extract_opcode("notail call void @bar()").unwrap(), "call");
+    }
+
+    #[test]
+    fn opcode_invoke() {
+        assert_eq!(
+            extract_opcode("%0 = invoke ptr @_ZN5alloc3vec3new17h1E() to label %bb1 unwind label %cleanup").unwrap(),
+            "invoke"
+        );
+    }
+
+    #[test]
+    fn opcode_phi() {
+        assert_eq!(
+            extract_opcode("%6 = phi i64 [ 0, %start ], [ %5, %bb1 ]").unwrap(),
+            "phi"
+        );
+    }
+
+    #[test]
+    fn opcode_landingpad() {
+        assert_eq!(
+            extract_opcode("landingpad { ptr, i32 }").unwrap(),
+            "landingpad"
+        );
+    }
+
+    #[test]
+    fn opcode_gep() {
+        assert_eq!(
+            extract_opcode("%1 = getelementptr inbounds i8, ptr %_1, i64 8").unwrap(),
+            "getelementptr"
+        );
+    }
+
+    #[test]
+    fn opcode_rejects_metadata() {
+        assert!(extract_opcode("!22 = !{}").is_none());
+        assert!(extract_opcode("; comment line").is_none());
+    }
+
+    // ── !dbg extraction ───────────────────────────────────────────────────
+
+    #[test]
+    fn dbg_ref_simple() {
+        assert_eq!(extract_dbg_ref("store i64 %5, ptr %self, !dbg !27"), Some(27));
+    }
+
+    #[test]
+    fn dbg_ref_multiple_metadata() {
+        // When multiple metadata attachments exist, we want the !dbg one
+        assert_eq!(extract_dbg_ref("%0 = load i64, ptr %_1, align 8, !dbg !21, !noundef !22"), Some(21));
+    }
+
+    #[test]
+    fn dbg_ref_none() {
+        assert_eq!(extract_dbg_ref("ret void"), None);
+    }
+
+    // ── Metadata key extraction (word boundary) ───────────────────────────
+
+    #[test]
+    fn find_key_no_false_match_in_longer_key() {
+        // `name` must not match inside `linkageName`
+        let content = r#"linkageName: "_ZN3foo", name: "bar", file: !3"#;
+        assert_eq!(find_key(content, "name"), Some(content.find("name: ").unwrap() + 6));
+        let val = extract_named_string(content, "name");
+        assert_eq!(val, Some("bar"));
+    }
+
+    #[test]
+    fn find_key_scope_not_in_scopeline() {
+        // `line` must not match inside `scopeLine`
+        let content = "scopeLine: 99, line: 42, column: 7";
+        let val = extract_named_u32(content, "line");
+        assert_eq!(val, Some(42));
+    }
+
+    #[test]
+    fn named_ref_boundary() {
+        let content = "originalScope: !99, scope: !5, inlinedAt: !10";
+        let val = extract_named_ref(content, "scope");
+        assert_eq!(val, Some(5));
+    }
+
+    // ── Source location resolution ────────────────────────────────────────
+
+    #[test]
+    fn instruction_source_line_preserved() {
+        let funcs = parse_test();
+        let hot = find_func(&funcs, "hot_function");
+
+        // alloca at !dbg !20 -> line 11, col 9
+        let alloca = hot.instructions.iter().find(|i| i.opcode == "alloca").unwrap();
+        assert_eq!(alloca.source_line, Some(11));
+        assert_eq!(alloca.source_col, Some(9));
+        assert_eq!(alloca.source_file.as_deref(), Some("/home/user/test_crate/src/lib.rs"));
+    }
+
+    #[test]
+    fn instruction_through_lexical_block() {
+        let funcs = parse_test();
+        let hot = find_func(&funcs, "hot_function");
+
+        // load at !dbg !21 -> scope !14 (lexical block) -> file from parent scope !10
+        let load = hot.instructions.iter().find(|i| i.opcode == "load").unwrap();
+        assert_eq!(load.source_line, Some(12));
+        assert_eq!(load.source_col, Some(13));
+        assert_eq!(load.source_file.as_deref(), Some("/home/user/test_crate/src/lib.rs"));
+    }
+
+    #[test]
+    fn column_info_preserved() {
+        let funcs = parse_test();
+        let hot = find_func(&funcs, "hot_function");
+
+        // Check that different columns on the same line are preserved
+        let insns_line12: Vec<_> = hot.instructions.iter()
+            .filter(|i| i.source_line == Some(12))
+            .collect();
+        // load at col 13, gep at col 20
+        let cols: Vec<_> = insns_line12.iter().filter_map(|i| i.source_col).collect();
+        assert!(cols.contains(&13), "expected col 13 in {:?}", cols);
+        assert!(cols.contains(&20), "expected col 20 in {:?}", cols);
+    }
+
+    // ── Inline chain resolution ───────────────────────────────────────────
+
+    #[test]
+    fn inline_stack_complete_chain() {
+        let funcs = parse_test();
+        let hot = find_func(&funcs, "hot_function");
+
+        // The tail call at !dbg !26 has inlinedAt: !60
+        // !26 = scope !14 -> hot_function, line 14, col 9
+        // !60 = scope !61 -> caller_func, line 100, col 10
+        let inlined_call = hot.instructions.iter()
+            .find(|i| i.opcode == "call" && i.inline_stack.len() > 0)
+            .expect("should find an inlined call instruction");
+
+        assert_eq!(inlined_call.inline_stack.len(), 2,
+            "inline stack should have 2 frames (outer + inner), got {:?}", inlined_call.inline_stack);
+
+        // Outermost first (may be fully demangled when disasm feature is active)
+        let outer = &inlined_call.inline_stack[0];
+        assert!(outer.function.contains("caller_func"),
+            "outer function should contain 'caller_func', got: {}", outer.function);
+        assert_eq!(outer.line, 100);
+        assert_eq!(outer.col, 10);
+        assert!(outer.file.contains("caller.rs"));
+
+        // Innermost last
+        let inner = &inlined_call.inline_stack[1];
+        assert!(inner.function.contains("hot_function"),
+            "inner function should contain 'hot_function', got: {}", inner.function);
+        assert_eq!(inner.line, 14);
+        assert_eq!(inner.col, 9);
+    }
+
+    #[test]
+    fn non_inlined_has_empty_stack() {
+        let funcs = parse_test();
+        let hot = find_func(&funcs, "hot_function");
+
+        // alloca at !dbg !20 has no inlinedAt -> empty inline_stack
+        let alloca = hot.instructions.iter().find(|i| i.opcode == "alloca").unwrap();
+        assert!(alloca.inline_stack.is_empty());
+    }
+
+    // ── Landing pad / exception handling ──────────────────────────────────
+
+    #[test]
+    fn landing_pad_instructions_parsed() {
+        let funcs = parse_test();
+        let try_fn = find_func(&funcs, "try_ops");
+
+        let opcodes: Vec<&str> = try_fn.instructions.iter().map(|i| i.opcode.as_str()).collect();
+        assert!(opcodes.contains(&"invoke"), "should parse invoke: {:?}", opcodes);
+        assert!(opcodes.contains(&"landingpad"), "should parse landingpad: {:?}", opcodes);
+        assert!(opcodes.contains(&"resume"), "should parse resume: {:?}", opcodes);
+    }
+
+    #[test]
+    fn landing_pad_source_lines() {
+        let funcs = parse_test();
+        let try_fn = find_func(&funcs, "try_ops");
+
+        let invoke = try_fn.instructions.iter().find(|i| i.opcode == "invoke").unwrap();
+        assert_eq!(invoke.source_line, Some(31));
+
+        let resume = try_fn.instructions.iter().find(|i| i.opcode == "resume").unwrap();
+        assert_eq!(resume.source_line, Some(35));
+    }
+
+    // ── Phi nodes ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn phi_node_parsed_with_source() {
+        let funcs = parse_test();
+        let hot = find_func(&funcs, "hot_function");
+
+        let phi = hot.instructions.iter().find(|i| i.opcode == "phi").unwrap();
+        assert_eq!(phi.source_line, Some(17));
+    }
+
+    // ── Index by source line ──────────────────────────────────────────────
+
+    #[test]
+    fn index_groups_by_source_line() {
+        let funcs = parse_test();
+        let hot = find_func(&funcs, "hot_function");
+
+        let idx = index_by_source_line(hot);
+        // Line 12 should have multiple instructions (load + gep)
+        assert!(idx.get(&12).map(|v| v.len()).unwrap_or(0) >= 2,
+            "line 12 should have >= 2 instructions: {:?}", idx.get(&12));
+    }
+
+    // ── Metadata ID extraction ────────────────────────────────────────────
+
+    #[test]
+    fn extract_metadata_id_valid() {
+        assert_eq!(extract_metadata_id("!42 = distinct !DISubprogram(...)"), Some(42));
+        assert_eq!(extract_metadata_id("!0 = !{i32 8}"), Some(0));
+        assert_eq!(extract_metadata_id("!999 = !DILocation(...)"), Some(999));
+    }
+
+    #[test]
+    fn extract_metadata_id_invalid() {
+        assert_eq!(extract_metadata_id("!DILocation(...)"), None); // no `= `, no number
+        assert_eq!(extract_metadata_id("define void @foo()"), None);
+        assert_eq!(extract_metadata_id(""), None);
+    }
+
+    // ── DIFile parsing ────────────────────────────────────────────────────
+
+    #[test]
+    fn resolve_absolute_path() {
+        let ir = r#"
+define void @foo() !dbg !1 {
+  ret void, !dbg !3
+}
+!1 = distinct !DISubprogram(name: "foo", file: !2, line: 1)
+!2 = !DIFile(filename: "/absolute/path.rs", directory: "")
+!3 = !DILocation(line: 2, column: 1, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs[0].source_file.as_deref(), Some("/absolute/path.rs"));
+    }
+
+    #[test]
+    fn resolve_relative_path_with_directory() {
+        let ir = r#"
+define void @foo() !dbg !1 {
+  ret void, !dbg !3
+}
+!1 = distinct !DISubprogram(name: "foo", file: !2, line: 1)
+!2 = !DIFile(filename: "src/main.rs", directory: "/home/user/project")
+!3 = !DILocation(line: 2, column: 1, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs[0].source_file.as_deref(), Some("/home/user/project/src/main.rs"));
+    }
+
+    // ── Brace counting ignores comments ───────────────────────────────────
+
+    #[test]
+    fn brace_in_comment_does_not_confuse_parser() {
+        let ir = r#"define void @foo() !dbg !1 {
+entry:
+  ; This comment has {braces} in it
+  ret void, !dbg !3
+}
+!1 = distinct !DISubprogram(name: "foo", file: !2, line: 1)
+!2 = !DIFile(filename: "test.rs", directory: "/tmp")
+!3 = !DILocation(line: 2, column: 1, scope: !1)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs.len(), 1);
+        // Verify the function body was captured correctly (not truncated)
+        assert!(funcs[0].raw_ir.contains("ret void"));
+    }
+
+    // ── Empty function ────────────────────────────────────────────────────
+
+    #[test]
+    fn empty_function_no_crash() {
+        let ir = r#"define void @empty() {
+}
+"#;
+        let funcs = parse_llvm_ir(ir);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].mangled_name, "empty");
+        assert!(funcs[0].instructions.is_empty());
+    }
+
+    // ── Personality clause ────────────────────────────────────────────────
+
+    #[test]
+    fn function_with_personality_clause() {
+        let funcs = parse_test();
+        let try_fn = find_func(&funcs, "try_ops");
+        assert_eq!(try_fn.source_file.as_deref(), Some("/home/user/test_crate/src/lib.rs"));
+        assert_eq!(try_fn.start_line, Some(30));
+    }
+
+    // ── DILexicalBlock with file ──────────────────────────────────────────
+
+    #[test]
+    fn lexical_block_with_own_file() {
+        let ir = r#"
+define void @foo() !dbg !1 {
+  %0 = load i32, ptr null, !dbg !5
+  ret void
+}
+!1 = distinct !DISubprogram(name: "foo", file: !2, line: 1)
+!2 = !DIFile(filename: "src/main.rs", directory: "/proj")
+!3 = !DIFile(filename: "src/macro_expansion.rs", directory: "/proj")
+!4 = !DILexicalBlock(scope: !1, file: !3, line: 50, column: 1)
+!5 = !DILocation(line: 55, column: 10, scope: !4)
+"#;
+        let funcs = parse_llvm_ir(ir);
+        let insn = &funcs[0].instructions[0];
+        // The load's scope is !4 (lexical block) which has file: !3 (macro_expansion.rs)
+        assert_eq!(insn.source_file.as_deref(), Some("/proj/src/macro_expansion.rs"));
+        assert_eq!(insn.source_line, Some(55));
+    }
 }
