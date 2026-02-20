@@ -215,6 +215,18 @@ fn render_region_children(
             ipc_class,
             ipc_str,
         );
+        if node.counters.l1d_misses > 0 {
+            let _ = write!(html, "<span class=\"stat\" style=\"color:#fc9867\">{} L1D</span>",
+                format_number(node.counters.l1d_misses));
+        }
+        if node.counters.llc_misses > 0 {
+            let _ = write!(html, "<span class=\"stat\" style=\"color:#ff6188\">{} LLC</span>",
+                format_number(node.counters.llc_misses));
+        }
+        if node.counters.branch_misses > 0 {
+            let _ = write!(html, "<span class=\"stat\" style=\"color:#ab9df2\">{} br</span>",
+                format_number(node.counters.branch_misses));
+        }
 
         html.push_str("</div>\n");
 

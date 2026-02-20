@@ -30,11 +30,11 @@ pub fn build(data: &ReportData, _width: u16) -> Vec<Line<'static>> {
 
         // Table header
         lines.push(Line::styled(
-            format!("  {:<36} {:>6} {:>10} {:>10} {:>5} {:>7} {:>6} {:>5}",
-                "Region", "Calls", "Cycles", "Instns", "IPC", "L1Dmiss", "L3miss", "Alloc"),
+            format!("  {:<36} {:>6} {:>10} {:>10} {:>5} {:>7} {:>6} {:>6} {:>5}",
+                "Region", "Calls", "Cycles", "Instns", "IPC", "L1Dmiss", "L3miss", "BrMiss", "Alloc"),
             value_style()));
         lines.push(Line::styled(
-            format!("  {}", "─".repeat(90)),
+            format!("  {}", "─".repeat(97)),
             dim_style()));
 
         build_tree_nodes(&mut lines, &tree.children, "");
@@ -96,9 +96,10 @@ fn build_tree_nodes(lines: &mut Vec<Line<'static>>, children: &[crate::regions::
                 format_number(node.counters.cycles),
                 format_number(node.counters.instructions))),
             ipc_span,
-            Span::raw(format!(" {:>7} {:>6} {:>5}",
+            Span::raw(format!(" {:>7} {:>6} {:>6} {:>5}",
                 format_number(node.counters.l1d_misses),
                 format_number(node.counters.llc_misses),
+                format_number(node.counters.branch_misses),
                 alloc_str)),
         ]));
 

@@ -343,13 +343,24 @@ fn tab_cpu(
     #[cfg(feature = "line-profiler")]
     if !hot_lines.is_empty() {
         let top_n = 10;
+        // Determine which extra event columns have data
+        let has_dtlb = hot_lines.iter().any(|hl| hl.metrics.dtlb_misses > 0);
+        let has_ibs = hot_lines.iter().any(|hl| hl.metrics.ibs_op + hl.metrics.ibs_fetch > 0);
+        let has_pgf = hot_lines.iter().any(|hl| hl.metrics.page_fault_maj > 0);
+        let has_mig = hot_lines.iter().any(|hl| hl.metrics.cpu_migration > 0);
+        let has_aln = hot_lines.iter().any(|hl| hl.metrics.alignment_fault > 0);
+
         h.push_str(&section("Hot Lines (line profiler)"));
         h.push_str("<table class=\"data-tbl\"><thead><tr>");
         h.push_str("<th>File:Line</th><th>Function</th><th class=\"r\">Cycles%</th>");
-        h.push_str("<th class=\"r\">Cycles</th><th class=\"r\">L1D Miss</th><th class=\"r\">LLC Miss</th><th class=\"r\">Br Miss</th>");
+        h.push_str("<th class=\"r\">Cycles</th><th class=\"r\">L1D</th><th class=\"r\">LLC</th><th class=\"r\">Br</th>");
+        if has_dtlb { h.push_str("<th class=\"r\">DTLB</th>"); }
+        if has_ibs  { h.push_str("<th class=\"r\">IBS</th>"); }
+        if has_pgf  { h.push_str("<th class=\"r\">PgF</th>"); }
+        if has_mig  { h.push_str("<th class=\"r\">Mig</th>"); }
+        if has_aln  { h.push_str("<th class=\"r\">Aln</th>"); }
         h.push_str("</tr></thead><tbody>");
         for hl in hot_lines.iter().take(top_n) {
-            // Extract just the filename from the full path
             let filename = std::path::Path::new(&hl.file)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -358,7 +369,9 @@ fn tab_cpu(
             let func_name = truncate_safe(&hl.function, 30);
             let pct_cls = if hl.cycle_pct > 10.0 { "bad" } else if hl.cycle_pct > 3.0 { "warn" } else { "" };
             h.push_str(&format!(
-                "<tr><td class=\"mono\"><a href=\"#\" data-file=\"{}\" data-line=\"{}\" class=\"hot-line-link\">{}</a></td><td class=\"mono\">{}</td><td class=\"r mc-value {}\">{:.1}%</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
+                "<tr><td class=\"mono\"><a href=\"#\" data-file=\"{}\" data-line=\"{}\" class=\"hot-line-link\">{}</a></td>\
+                 <td class=\"mono\">{}</td><td class=\"r mc-value {}\">{:.1}%</td>\
+                 <td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td>",
                 escape_html(&hl.file), hl.line,
                 escape_html(&loc), escape_html(&func_name),
                 pct_cls, hl.cycle_pct,
@@ -367,6 +380,12 @@ fn tab_cpu(
                 format_number(hl.metrics.llc_misses),
                 format_number(hl.metrics.branch_misses),
             ));
+            if has_dtlb { h.push_str(&format!("<td class=\"r\">{}</td>", format_number(hl.metrics.dtlb_misses))); }
+            if has_ibs  { h.push_str(&format!("<td class=\"r\">{}</td>", format_number(hl.metrics.ibs_op + hl.metrics.ibs_fetch))); }
+            if has_pgf  { h.push_str(&format!("<td class=\"r\">{}</td>", format_number(hl.metrics.page_fault_maj))); }
+            if has_mig  { h.push_str(&format!("<td class=\"r\">{}</td>", format_number(hl.metrics.cpu_migration))); }
+            if has_aln  { h.push_str(&format!("<td class=\"r\">{}</td>", format_number(hl.metrics.alignment_fault))); }
+            h.push_str("</tr>");
         }
         h.push_str("</tbody></table>");
     }
@@ -782,6 +801,9 @@ fn render_region_node(h: &mut String, node: &crate::regions::RegionNode, total_c
     }
     if node.counters.llc_misses > 0 {
         h.push_str(&format!(" &bull; LLC miss: {}", format_number(node.counters.llc_misses)));
+    }
+    if node.counters.branch_misses > 0 {
+        h.push_str(&format!(" &bull; Br miss: {}", format_number(node.counters.branch_misses)));
     }
     if node.counters.alloc_count > 0 {
         h.push_str(&format!(" &bull; Allocs: {} ({})", format_number(node.counters.alloc_count), format_bytes(node.counters.alloc_bytes)));

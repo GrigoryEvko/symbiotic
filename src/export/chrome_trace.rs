@@ -50,6 +50,8 @@ struct TraceArgs {
     #[serde(skip_serializing_if = "Option::is_none")]
     llc_misses: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    branch_misses: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     alloc_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     alloc_bytes: Option<u64>,
@@ -282,6 +284,11 @@ fn flatten_tree(
                 },
                 llc_misses: if node.counters.llc_misses > 0 {
                     Some(node.counters.llc_misses)
+                } else {
+                    None
+                },
+                branch_misses: if node.counters.branch_misses > 0 {
+                    Some(node.counters.branch_misses)
                 } else {
                     None
                 },
