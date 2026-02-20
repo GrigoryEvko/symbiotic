@@ -33,9 +33,11 @@ pub fn embed_bundle_into_binary(
         io::Error::new(io::ErrorKind::Other, format!("zstd compress: {}", e))
     })?;
 
-    // Write compressed data to a temporary file
-    let tmp_dir = std::env::temp_dir();
-    let tmp_path = tmp_dir.join("symbiot_ml_bundle.zst");
+    // Write compressed data to a unique temporary file (avoid races with parallel builds)
+    let tmp_path = std::env::temp_dir().join(format!(
+        "symbiot_ml_bundle_{}.zst",
+        std::process::id()
+    ));
     std::fs::write(&tmp_path, &compressed)?;
 
     // Use objcopy to add the section
@@ -95,6 +97,7 @@ pub fn write_sidecar(binary_path: &Path, bundle: &MultiLevelBundle) -> io::Resul
 /// Read the `.symbiot_ml` section from `/proc/self/exe`.
 ///
 /// Returns `None` if section doesn't exist (no build-time embedding).
+/// Logs diagnostics when decompression or deserialization fails.
 pub fn read_embedded_bundle() -> Option<MultiLevelBundle> {
     let data = std::fs::read("/proc/self/exe").ok()?;
 
@@ -104,25 +107,83 @@ pub fn read_embedded_bundle() -> Option<MultiLevelBundle> {
 
     let elf = ElfFile64::<object::LittleEndian>::parse(&*data).ok()?;
     let section = elf.section_by_name(".symbiot_ml")?;
-    let section_data = section.data().ok()?;
+    let section_data = match section.data() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[symbiot] .symbiot_ml section read failed: {}", e);
+            return None;
+        }
+    };
+
+    if section_data.is_empty() {
+        eprintln!("[symbiot] .symbiot_ml section is empty");
+        return None;
+    }
 
     // Decompress
-    let json = zstd::decode_all(section_data).ok()?;
+    let json = match zstd::decode_all(section_data) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!(
+                "[symbiot] .symbiot_ml zstd decompression failed ({} bytes): {}",
+                section_data.len(), e
+            );
+            return None;
+        }
+    };
 
     // Deserialize
-    serde_json::from_slice(&json).ok()
+    match serde_json::from_slice(&json) {
+        Ok(bundle) => Some(bundle),
+        Err(e) => {
+            eprintln!(
+                "[symbiot] .symbiot_ml JSON deserialization failed ({} bytes): {}",
+                json.len(), e
+            );
+            None
+        }
+    }
 }
 
 /// Read a sidecar `.symbiot` file.
+///
+/// Returns `None` if the file doesn't exist.
+/// Logs diagnostics when decompression or deserialization fails.
 pub fn read_sidecar(binary_path: &Path) -> Option<MultiLevelBundle> {
     let sidecar_path = binary_path.with_extension("symbiot");
     if !sidecar_path.exists() {
         return None;
     }
 
-    let data = std::fs::read(&sidecar_path).ok()?;
-    let json = zstd::decode_all(data.as_slice()).ok()?;
-    serde_json::from_slice(&json).ok()
+    let data = match std::fs::read(&sidecar_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[symbiot] Failed to read sidecar {}: {}", sidecar_path.display(), e);
+            return None;
+        }
+    };
+
+    let json = match zstd::decode_all(data.as_slice()) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!(
+                "[symbiot] Sidecar zstd decompression failed ({} bytes): {}",
+                data.len(), e
+            );
+            return None;
+        }
+    };
+
+    match serde_json::from_slice(&json) {
+        Ok(bundle) => Some(bundle),
+        Err(e) => {
+            eprintln!(
+                "[symbiot] Sidecar JSON deserialization failed ({} bytes): {}",
+                json.len(), e
+            );
+            None
+        }
+    }
 }
 
 /// Try all sources in priority order.

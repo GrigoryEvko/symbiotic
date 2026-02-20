@@ -64,6 +64,12 @@ pub struct MirAnnotatedStmt {
     pub text: String,
     pub source_line: Option<u32>,
     pub source_col: Option<u32>,
+    /// Source end line (MIR has full span info, unlike DWARF)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_end_line: Option<u32>,
+    /// Source end column
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_end_col: Option<u32>,
     /// Indices into `IrLevel.instructions` this MIR statement maps to
     pub ir_indices: Vec<usize>,
 }
@@ -192,10 +198,12 @@ impl MultiLevelBundle {
         let mut functions = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
-        // Iterate over all known function names across all levels
+        // Iterate over all known function names across ALL levels (not just IR + runtime).
+        // Include .s ASM functions to catch functions that only appear in assembly output.
         let all_names: Vec<&str> = ir_by_name
             .keys()
             .chain(runtime_by_name.keys())
+            .chain(asm_s_by_name.keys())
             .copied()
             .collect();
 
@@ -206,7 +214,13 @@ impl MultiLevelBundle {
 
             let ir_func = ir_by_name.get(name).copied();
             let asm_s_func = asm_s_by_name.get(name).copied();
-            let mir_func = mir_by_name.get(name).copied();
+            // MIR uses demangled names, so try both mangled and demangled lookups.
+            // Also try the IR function's demangled name if available.
+            let mir_func = mir_by_name.get(name).copied().or_else(|| {
+                ir_func
+                    .map(|f| f.demangled_name.as_str())
+                    .and_then(|dn| mir_by_name.get(dn).copied())
+            });
             let rt_asm = runtime_by_name.get(name).copied();
 
             // Build each level
@@ -222,6 +236,43 @@ impl MultiLevelBundle {
                 asm_level.as_ref(),
                 mir_level.as_ref(),
             );
+
+            // Populate per-instruction cross-references and attributed samples.
+            // The links map contains the bidirectional indices; we also write them
+            // into the per-instruction structs so the dashboard JS can use them
+            // without a separate lookup.
+            let mut ir_level = ir_level;
+            let mut asm_level = asm_level;
+            if let (Some(ref mut ir), Some(ref mut asm)) = (&mut ir_level, &mut asm_level) {
+                // IR → ASM: populate asm_indices on each IR insn + accumulate samples
+                for (&ir_idx, asm_idxs) in &links.ir_to_asm {
+                    if ir_idx < ir.instructions.len() {
+                        ir.instructions[ir_idx].asm_indices = asm_idxs.clone();
+                        for &asm_idx in asm_idxs {
+                            if asm_idx < asm.instructions.len() {
+                                let samples = &asm.instructions[asm_idx].samples;
+                                ir.instructions[ir_idx].attributed_samples.accumulate(samples);
+                            }
+                        }
+                    }
+                }
+                // ASM → IR: populate ir_indices on each ASM insn
+                for (&asm_idx, ir_idxs) in &links.asm_to_ir {
+                    if asm_idx < asm.instructions.len() {
+                        asm.instructions[asm_idx].ir_indices = ir_idxs.clone();
+                    }
+                }
+            }
+
+            // MIR → IR: populate ir_indices on each MIR statement
+            let mut mir_level = mir_level;
+            if let Some(ref mut mir) = mir_level {
+                for (&mir_idx, ir_idxs) in &links.mir_to_ir {
+                    if mir_idx < mir.statements.len() {
+                        mir.statements[mir_idx].ir_indices = ir_idxs.clone();
+                    }
+                }
+            }
 
             // Attribute samples bottom-up through inline chains (D3)
             let line_samples = attribute_samples(
@@ -273,28 +324,30 @@ impl MultiLevelBundle {
             sb.cmp(&sa)
         });
 
-        let total_ir = functions
+        let total_ir: usize = functions
             .iter()
             .flat_map(|f| f.ir.as_ref())
             .map(|ir| ir.instructions.len())
             .sum();
-        let total_asm = functions
+        let total_asm: usize = functions
             .iter()
             .flat_map(|f| f.asm.as_ref())
             .map(|asm| asm.instructions.len())
             .sum();
 
+        let metadata = BundleMetadata {
+            has_mir: !mir_functions.is_empty(),
+            has_ir: !ir_functions.is_empty(),
+            has_asm: !asm_s_functions.is_empty() || !runtime_asm.is_empty(),
+            total_functions: functions.len(),
+            total_ir_insns: total_ir,
+            total_asm_insns: total_asm,
+        };
+
         Self {
             version: 1,
-            functions: functions.clone(),
-            metadata: BundleMetadata {
-                has_mir: !mir_functions.is_empty(),
-                has_ir: !ir_functions.is_empty(),
-                has_asm: !asm_s_functions.is_empty() || !runtime_asm.is_empty(),
-                total_functions: functions.len(),
-                total_ir_insns: total_ir,
-                total_asm_insns: total_asm,
-            },
+            functions,
+            metadata,
         }
     }
 }
@@ -352,12 +405,15 @@ fn build_asm_level(
         let instructions = s_func
             .instructions
             .iter()
-            .filter(|insn| insn.kind == AsmLineKind::Instruction)
+            .filter(|insn| {
+                insn.kind == AsmLineKind::Instruction
+                    || insn.kind == AsmLineKind::LabelledInstruction
+            })
             .map(|insn| AsmAnnotatedInsn {
                 addr: None,
                 bytes: Vec::new(),
                 mnemonic: insn.mnemonic.clone(),
-                operands: insn.text.clone(),
+                operands: insn.operands.clone(),
                 source_line: insn.source_line,
                 source_col: insn.source_col,
                 inline_stack: Vec::new(),
@@ -435,6 +491,8 @@ fn build_mir_level(func: &MirFunction) -> MirLevel {
                 text: stmt.text.clone(),
                 source_line: stmt.source_line,
                 source_col: stmt.source_col,
+                source_end_line: stmt.source_end_line,
+                source_end_col: stmt.source_end_col,
                 ir_indices: Vec::new(),
             });
         }
@@ -443,6 +501,8 @@ fn build_mir_level(func: &MirFunction) -> MirLevel {
                 text: term.text.clone(),
                 source_line: term.source_line,
                 source_col: term.source_col,
+                source_end_line: term.source_end_line,
+                source_end_col: term.source_end_col,
                 ir_indices: Vec::new(),
             });
         }
@@ -544,9 +604,9 @@ fn build_links(
     // Step 5: MIR ↔ IR — scope-range-aware (X2)
     //
     // MIR scope annotations include both start AND end positions, giving us
-    // range matching: IR insn at (39,12) falls within MIR span [39:5, 39:16].
-    // This is more precise than line-only matching when multiple statements
-    // share the same source line.
+    // range matching: IR insn at (39,12) falls within MIR span [39:5, 43:2].
+    // This handles multi-line spans and is more precise than line-only matching
+    // when multiple statements share the same source line.
     if let Some(mir) = mir {
         if let Some(ir) = ir {
             let mut ir_by_line: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -557,30 +617,39 @@ fn build_links(
             }
 
             for (k, stmt) in mir.statements.iter().enumerate() {
-                if let Some(line) = stmt.source_line {
-                    if let Some(ir_indices) = ir_by_line.get(&line) {
-                        // X2: filter by column range when MIR has column info
-                        let filtered: Vec<usize> = if stmt.source_col.is_some() {
-                            ir_indices
-                                .iter()
-                                .copied()
-                                .filter(|&i| {
-                                    mir_range_contains_ir(stmt, &ir.instructions[i])
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
+                let Some(start_line) = stmt.source_line else { continue };
+                let end_line = stmt.source_end_line.unwrap_or(start_line);
 
-                        // Use filtered if non-empty, else fall back to all on same line
-                        let indices = if filtered.is_empty() {
-                            ir_indices.clone()
-                        } else {
-                            filtered
-                        };
-                        links.mir_to_ir.insert(k, indices);
+                // Collect IR instructions across all lines in the MIR span
+                let mut candidates: Vec<usize> = Vec::new();
+                for line in start_line..=end_line {
+                    if let Some(ir_indices) = ir_by_line.get(&line) {
+                        candidates.extend(ir_indices);
                     }
                 }
+
+                if candidates.is_empty() {
+                    continue;
+                }
+
+                // When MIR has column info, filter by exact span containment
+                let filtered: Vec<usize> = if stmt.source_col.is_some() {
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|&i| mir_range_contains_ir(stmt, &ir.instructions[i]))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                // Use span-filtered if non-empty, else fall back to all candidates
+                let indices = if filtered.is_empty() {
+                    candidates
+                } else {
+                    filtered
+                };
+                links.mir_to_ir.insert(k, indices);
             }
         }
     }
@@ -589,18 +658,34 @@ fn build_links(
 }
 
 /// Check if an IR instruction's location falls within a MIR statement's source span.
+///
+/// Uses the MIR's full source span (start_line:start_col .. end_line:end_col)
+/// when available. Falls back to start-column-only proximity when end info
+/// is missing.
 fn mir_range_contains_ir(mir: &MirAnnotatedStmt, ir: &IrAnnotatedInsn) -> bool {
+    let Some(ir_line) = ir.source_line else {
+        return true; // No line info on IR → accept
+    };
     let Some(ir_col) = ir.source_col else {
         return true; // No column info on IR → accept (line match is sufficient)
     };
-    let Some(mir_col) = mir.source_col else {
+    let Some(mir_start_col) = mir.source_col else {
         return true; // No column info on MIR → accept
     };
-    // MIR only has start column in our parsed data, so just check proximity:
-    // if the IR column is within a reasonable range of the MIR column, match.
-    // With full end_col, we'd do: mir_col <= ir_col <= mir_end_col.
-    // For now: accept if within 30 columns (heuristic for typical line widths).
-    ir_col >= mir_col && ir_col <= mir_col + 30
+    let mir_start_line = mir.source_line.unwrap_or(0);
+
+    // Use full span when MIR end position is available
+    if let (Some(mir_end_line), Some(mir_end_col)) = (mir.source_end_line, mir.source_end_col) {
+        // Multi-line span check: (start_line:start_col) <= (ir_line:ir_col) <= (end_line:end_col)
+        let after_start = ir_line > mir_start_line
+            || (ir_line == mir_start_line && ir_col >= mir_start_col);
+        let before_end = ir_line < mir_end_line
+            || (ir_line == mir_end_line && ir_col <= mir_end_col);
+        return after_start && before_end;
+    }
+
+    // Fallback: single-line proximity heuristic (start column + 40 chars max)
+    ir_col >= mir_start_col && ir_col <= mir_start_col + 40
 }
 
 // ─── Inline-aware sample attribution (D3) ─────────────────────────────────────
@@ -625,11 +710,14 @@ fn attribute_samples(
             continue;
         }
 
-        // Try inline chain first: find outermost user-code frame
+        // Try inline chain first: find outermost user-code frame.
+        // Use path-suffix matching to avoid false positives: "lib.rs" matching
+        // "stdlib.rs". We check if the frame file ends with "/<user_file>" or
+        // equals it exactly.
         let mut attributed = false;
         if let Some(user_file) = user_file {
             for frame in insn.inline_stack.iter().rev() {
-                if frame.file.contains(user_file) {
+                if file_path_matches(&frame.file, user_file) {
                     add_samples(&mut result, frame.line, &insn.samples);
                     attributed = true;
                     break;
@@ -654,11 +742,26 @@ fn add_samples(
     samples: &EventCounts,
 ) {
     let entry = map.entry(line).or_default();
-    entry.cycles += samples.cycles;
-    entry.l1d_misses += samples.l1d_misses;
-    entry.llc_misses += samples.llc_misses;
-    entry.branch_misses += samples.branch_misses;
-    entry.dtlb_misses += samples.dtlb_misses;
+    entry.accumulate(samples);
+}
+
+/// Check if `candidate` path matches `target` using path-suffix semantics.
+///
+/// Returns true if `candidate` ends with `target` at a path boundary (preceded
+/// by `/` or at the start). This prevents "lib.rs" from matching "stdlib.rs".
+fn file_path_matches(candidate: &str, target: &str) -> bool {
+    if candidate == target {
+        return true;
+    }
+    // Check if candidate ends with /target
+    if let Some(prefix_end) = candidate.len().checked_sub(target.len()) {
+        if candidate[prefix_end..] == *target {
+            // Must be at a path boundary
+            return prefix_end == 0
+                || candidate.as_bytes().get(prefix_end - 1) == Some(&b'/');
+        }
+    }
+    false
 }
 
 // ─── Monomorphization deduplication (X3) ──────────────────────────────────────
@@ -666,11 +769,15 @@ fn add_samples(
 /// Strip the Rust hash suffix from a demangled name to get the base generic name.
 ///
 /// `core::slice::<impl [T]>::iter::h1234abcd` → `core::slice::<impl [T]>::iter`
+///
+/// The hash suffix is exactly 16 lowercase hex characters preceded by `::h`.
+/// We require the suffix to be exactly at the end of the name and be
+/// 16 chars long to avoid stripping legitimate `::hash_*` methods.
 fn base_name(name: &str) -> &str {
-    // Demangled Rust names end with ::hXXXX (16 hex digits)
     if let Some(pos) = name.rfind("::h") {
         let suffix = &name[pos + 3..];
-        if suffix.len() >= 8 && suffix.chars().all(|c| c.is_ascii_hexdigit()) {
+        // Rust's codegen hash is exactly 16 lowercase hex digits at the end
+        if suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
             return &name[..pos];
         }
     }
@@ -748,9 +855,10 @@ fn dedup_monomorphizations(functions: Vec<MultiLevelFunction>) -> Vec<MultiLevel
 ///
 /// Priority:
 /// 1. `$SYMBIOT_IR_DIR` env var
-/// 2. `./target/release/deps/`
-/// 3. `./target/profiling/deps/`
-/// 4. `./target/debug/deps/`
+/// 2. `./target/deep-profiling/deps/`  (recommended profile)
+/// 3. `./target/release/deps/`
+/// 4. `./target/profiling/deps/`
+/// 5. `./target/debug/deps/`
 pub fn discover_artifacts() -> DiscoveredArtifacts {
     let mut result = DiscoveredArtifacts::default();
 
@@ -760,6 +868,7 @@ pub fn discover_artifacts() -> DiscoveredArtifacts {
         .into_iter()
         .chain(
             [
+                "target/deep-profiling/deps",
                 "target/release/deps",
                 "target/profiling/deps",
                 "target/debug/deps",

@@ -97,11 +97,13 @@ pub fn disassemble_hot_functions(
         return Vec::new();
     }
 
-    // 2b. PIE/ASLR: ELF symbol addresses are image-relative, but PMU sample IPs
-    // are absolute virtual addresses. Lift all ELF addresses into runtime space
-    // so everything (function ranges, decoded insn addrs, sample IPs, blazesym)
-    // operates in the same address domain.
-    let base_addr = exe_base_address();
+    // 2b. PIE/ASLR: For PIE binaries (ET_DYN), ELF symbol addresses are
+    // image-relative, but PMU sample IPs are absolute virtual addresses.
+    // Lift all ELF addresses into runtime space so everything (function
+    // ranges, decoded insn addrs, sample IPs, blazesym) operates in the
+    // same address domain.
+    // For non-PIE (ET_EXEC), symbols are already absolute — no lifting needed.
+    let base_addr = exe_base_address(&elf_data);
     if base_addr > 0 {
         eprintln!("[disasm] PIE base=0x{:x}, lifting {} symbols to runtime space",
             base_addr, functions.len());
@@ -164,11 +166,7 @@ pub fn disassemble_hot_functions(
             .map(|(addr, bytes, mnemonic, operands)| {
                 // Look up sample counts for this address
                 let samples = count_samples_at(*addr, ip_histograms);
-                total_samples.cycles += samples.cycles;
-                total_samples.l1d_misses += samples.l1d_misses;
-                total_samples.llc_misses += samples.llc_misses;
-                total_samples.branch_misses += samples.branch_misses;
-                total_samples.dtlb_misses += samples.dtlb_misses;
+                total_samples.accumulate(&samples);
 
                 // Look up source location
                 let (source_file, source_line) = resolution
@@ -314,8 +312,17 @@ fn decode_function(start_addr: u64, bytes: &[u8]) -> Vec<(u64, Vec<u8>, String, 
     while decoder.can_decode() {
         let insn = decoder.decode();
         let addr = insn.ip();
-        let insn_bytes = &bytes[(addr - start_addr) as usize
-            ..(addr - start_addr) as usize + insn.len()];
+
+        // Bounds-check the instruction byte range within the input buffer
+        let offset = match addr.checked_sub(start_addr) {
+            Some(o) => o as usize,
+            None => break, // Underflow: decoder produced IP before start
+        };
+        let end = offset + insn.len();
+        if end > bytes.len() {
+            break; // Instruction extends past buffer (truncated function)
+        }
+        let insn_bytes = &bytes[offset..end];
 
         output.clear();
         formatter.format(&insn, &mut output);
@@ -356,27 +363,48 @@ fn count_samples_at(addr: u64, histograms: &HashMap<EventKind, HashMap<u64, u64>
 }
 
 /// Rank functions by total sample count across all event types.
+///
+/// Uses a sorted function-start index for O(n log n) IP-to-function mapping
+/// instead of brute-force O(functions * IPs) scanning.
 fn rank_functions<'a>(
     functions: &'a [ElfFunction],
     histograms: &HashMap<EventKind, HashMap<u64, u64>>,
 ) -> Vec<&'a ElfFunction> {
+    if functions.is_empty() {
+        return Vec::new();
+    }
+
+    // Build sorted index of (start_addr, index) for binary search
+    let mut sorted_idx: Vec<(u64, usize)> = functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.addr, i))
+        .collect();
+    sorted_idx.sort_by_key(|&(addr, _)| addr);
+
+    let mut scores = vec![0u64; functions.len()];
+
+    // For each sampled IP, binary search for the containing function
+    for hist in histograms.values() {
+        for (&ip, &count) in hist {
+            // Find the last function whose start_addr <= ip
+            let pos = sorted_idx.partition_point(|&(addr, _)| addr <= ip);
+            if pos == 0 {
+                continue;
+            }
+            let (start, idx) = sorted_idx[pos - 1];
+            let func = &functions[idx];
+            if ip >= start && ip < start + func.size {
+                scores[idx] += count;
+            }
+        }
+    }
+
     let mut scored: Vec<(&ElfFunction, u64)> = functions
         .iter()
-        .filter_map(|func| {
-            let mut total = 0u64;
-            for hist in histograms.values() {
-                for (&ip, &count) in hist {
-                    if ip >= func.addr && ip < func.addr + func.size {
-                        total += count;
-                    }
-                }
-            }
-            if total > 0 {
-                Some((func, total))
-            } else {
-                None
-            }
-        })
+        .zip(scores.iter())
+        .filter(|(_, &score)| score > 0)
+        .map(|(f, &score)| (f, score))
         .collect();
 
     scored.sort_by(|a, b| b.1.cmp(&a.1));
@@ -385,14 +413,31 @@ fn rank_functions<'a>(
 
 // ─── PIE / ASLR base address ─────────────────────────────────────────────
 
-/// Read the executable's load base address from `/proc/self/maps`.
+/// Read the executable's ASLR load offset from `/proc/self/maps`.
 ///
-/// For PIE binaries, the kernel applies ASLR, loading the image at a random
-/// base. We need this offset to convert ELF-relative addresses to the runtime
-/// virtual addresses seen by PMU sampling.
+/// For PIE binaries (ET_DYN), ELF symbol addresses are image-relative (starting
+/// near 0), and the kernel loads them at a random base via ASLR. We need this
+/// offset to lift ELF addresses into the runtime virtual address space that PMU
+/// samples use.
 ///
-/// Returns 0 for non-PIE binaries or if the base cannot be determined.
-fn exe_base_address() -> u64 {
+/// For non-PIE binaries (ET_EXEC), ELF symbol addresses are already absolute
+/// virtual addresses matching the process address space, so returns 0.
+///
+/// Returns 0 if ELF type cannot be determined or for non-PIE binaries.
+fn exe_base_address(elf_data: &[u8]) -> u64 {
+    // Check ELF type: only PIE (ET_DYN) needs base address lifting.
+    // ET_EXEC (non-PIE) symbols are already absolute virtual addresses.
+    if elf_data.len() < 18 {
+        return 0;
+    }
+    let e_type = u16::from_le_bytes(
+        elf_data[16..18].try_into().unwrap_or_default(),
+    );
+    // ET_DYN = 3 (shared object / PIE), ET_EXEC = 2 (non-PIE)
+    if e_type != 3 {
+        return 0;
+    }
+
     let maps = match std::fs::read_to_string("/proc/self/maps") {
         Ok(s) => s,
         Err(_) => return 0,
@@ -402,9 +447,13 @@ fn exe_base_address() -> u64 {
         Err(_) => return 0,
     };
 
+    // Strip " (deleted)" suffix that appears when binary was recompiled while running
+    let exe_path_clean = exe_path.trim_end_matches(" (deleted)");
+
     // Find the first mapping of our executable (lowest address = load base)
     for line in maps.lines() {
-        if !line.contains(&exe_path) {
+        // Match against both the full path and the cleaned path
+        if !line.contains(exe_path_clean) {
             continue;
         }
         // Format: "start-end perms offset dev inode pathname"
