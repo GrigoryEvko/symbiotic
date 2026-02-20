@@ -42,7 +42,7 @@ const KERNEL_ADDR_MIN: u64 = 0xFFFF_0000_0000_0000;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const KERNEL_ADDR_MIN: u64 = 0xFFFF_0000_0000_0000;
 
-/// Which hardware event to sample.
+/// Which hardware/software event to sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventKind {
     Cycles,
@@ -54,11 +54,17 @@ pub enum EventKind {
     IbsOp,
     /// AMD IBS-Fetch: instruction fetch sample (I-cache, I-TLB).
     IbsFetch,
+    /// Major page fault: IP of the faulting load/store instruction.
+    PageFaultMaj,
+    /// CPU migration: IP where the task was running when moved to another core.
+    CpuMigration,
+    /// Alignment fault: IP of the misaligned memory access.
+    AlignmentFault,
 }
 
 impl EventKind {
-    /// All 7 event types (used for IP histogram merging).
-    pub const ALL: [EventKind; 7] = [
+    /// All event types (used for IP histogram merging).
+    pub const ALL: [EventKind; 10] = [
         EventKind::Cycles,
         EventKind::L1dMiss,
         EventKind::LlcMiss,
@@ -66,6 +72,9 @@ impl EventKind {
         EventKind::DtlbMiss,
         EventKind::IbsOp,
         EventKind::IbsFetch,
+        EventKind::PageFaultMaj,
+        EventKind::CpuMigration,
+        EventKind::AlignmentFault,
     ];
 
     /// Events handled by the perf_event ring buffer path.
@@ -83,6 +92,9 @@ impl EventKind {
             EventKind::DtlbMiss => "DTLB-miss",
             EventKind::IbsOp => "IBS-Op",
             EventKind::IbsFetch => "IBS-Fetch",
+            EventKind::PageFaultMaj => "major-pagefault",
+            EventKind::CpuMigration => "cpu-migration",
+            EventKind::AlignmentFault => "alignment-fault",
         }
     }
 
@@ -96,6 +108,9 @@ impl EventKind {
             4 => Some(EventKind::DtlbMiss),
             5 => Some(EventKind::IbsOp),
             6 => Some(EventKind::IbsFetch),
+            7 => Some(EventKind::PageFaultMaj),
+            8 => Some(EventKind::CpuMigration),
+            9 => Some(EventKind::AlignmentFault),
             _ => None,
         }
     }
@@ -110,6 +125,9 @@ impl EventKind {
             EventKind::DtlbMiss => 4,
             EventKind::IbsOp => 5,
             EventKind::IbsFetch => 6,
+            EventKind::PageFaultMaj => 7,
+            EventKind::CpuMigration => 8,
+            EventKind::AlignmentFault => 9,
         }
     }
 }
@@ -201,10 +219,12 @@ impl SamplerConfig {
         match kind {
             EventKind::Cycles => self.cycles_period,
             EventKind::L1dMiss => self.l1d_period,
-            // BPF path events (period=1, every single event)
+            // BPF path: rare hardware events (period=1, every single event)
             EventKind::LlcMiss | EventKind::BranchMiss | EventKind::DtlbMiss => 1,
             // AMD IBS (BPF path, period=100K dispatched ops/fetches)
             EventKind::IbsOp | EventKind::IbsFetch => 100_000,
+            // Software events (period=1, every single event)
+            EventKind::PageFaultMaj | EventKind::CpuMigration | EventKind::AlignmentFault => 1,
         }
     }
 }

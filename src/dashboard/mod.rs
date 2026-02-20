@@ -37,7 +37,7 @@ pub struct SourceFile {
     pub functions: Vec<FunctionSummary>,
 }
 
-/// Per-line hardware event sample counts (mirrors SymbiotTrace EventCounts).
+/// Per-line hardware/software event sample counts (mirrors SymbiotTrace EventCounts).
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct LineMetrics {
     pub cycles: u64,
@@ -49,6 +49,12 @@ pub struct LineMetrics {
     pub ibs_op: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub ibs_fetch: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub page_fault_maj: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cpu_migration: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub alignment_fault: u64,
 }
 
 fn is_zero(v: &u64) -> bool { *v == 0 }
@@ -160,6 +166,9 @@ impl DashboardData {
                             dtlb_misses: ec.dtlb_misses,
                             ibs_op: ec.ibs_op,
                             ibs_fetch: ec.ibs_fetch,
+                            page_fault_maj: ec.page_fault_maj,
+                            cpu_migration: ec.cpu_migration,
+                            alignment_fault: ec.alignment_fault,
                         }))
                         .collect();
                     let functions = ft.functions.iter()

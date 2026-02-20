@@ -145,7 +145,7 @@ pub const PMU_SAMPLE_CAPACITY: usize = 32768;
 pub const PMU_SAMPLE_MASK: u64 = (PMU_SAMPLE_CAPACITY as u64) - 1;
 
 /// PMU sample event captured by BPF perf_event program.
-/// event_type: 0=cycles, 1=L1D, 2=LLC, 3=branch, 4=DTLB, 5=IBS-Op, 6=IBS-Fetch
+/// event_type: 0=cycles, 1=L1D, 2=LLC, 3=branch, 4=DTLB, 5=IBS-Op, 6=IBS-Fetch, 7=pgfault, 8=migrate, 9=align
 /// `ts_ns` written last by BPF (non-zero = complete).
 /// Layout matches `struct pmu_sample_event` in bpf/common.h.
 #[repr(C)]

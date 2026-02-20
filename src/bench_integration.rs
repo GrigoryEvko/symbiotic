@@ -720,7 +720,7 @@ fn drain_bpf_pmu_samples(
         return (histograms, timestamped);
     }
 
-    let mut per_event_counts = [0u64; 7]; // indexed by event_type (0..=6)
+    let mut per_event_counts = [0u64; 10]; // indexed by event_type (0..=9)
 
     for sample in &samples {
         let kind = match EventKind::from_bpf_type(sample.event_type) {
@@ -747,13 +747,11 @@ fn drain_bpf_pmu_samples(
     }
 
     eprintln!(
-        "[bpf-pmu] Drained {} samples from zero-copy buffer (LLC:{}, branch:{}, DTLB:{}, IBS-Op:{}, IBS-Fetch:{})",
+        "[bpf-pmu] Drained {} samples (LLC:{}, branch:{}, DTLB:{}, IBS-Op:{}, IBS-Fetch:{}, pgfault:{}, migrate:{}, align:{})",
         samples.len(),
-        per_event_counts[2],
-        per_event_counts[3],
-        per_event_counts[4],
-        per_event_counts[5],
-        per_event_counts[6],
+        per_event_counts[2], per_event_counts[3], per_event_counts[4],
+        per_event_counts[5], per_event_counts[6],
+        per_event_counts[7], per_event_counts[8], per_event_counts[9],
     );
 
     (histograms, timestamped)

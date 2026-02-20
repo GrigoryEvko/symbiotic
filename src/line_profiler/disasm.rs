@@ -347,6 +347,9 @@ fn count_samples_at(addr: u64, histograms: &HashMap<EventKind, HashMap<u64, u64>
             EventKind::DtlbMiss => counts.dtlb_misses = n,
             EventKind::IbsOp => counts.ibs_op = n,
             EventKind::IbsFetch => counts.ibs_fetch = n,
+            EventKind::PageFaultMaj => counts.page_fault_maj = n,
+            EventKind::CpuMigration => counts.cpu_migration = n,
+            EventKind::AlignmentFault => counts.alignment_fault = n,
         }
     }
     counts

@@ -161,4 +161,31 @@ int pmu_ibs_fetch(struct bpf_perf_event_data *ctx)
     return emit_pmu_sample(ctx, 6);  /* IBS-Fetch: instruction fetch sample */
 }
 
+/*
+ * Software event entry points.
+ *
+ * Attached via PerfEventConfig::Software — fire on kernel software events.
+ * ctx->regs.ip gives the instruction pointer at the point the event occurred:
+ *   - Major page fault: IP of the faulting load/store (memory-mapping hotspot)
+ *   - CPU migration: IP where the task was running when moved to another core
+ *   - Alignment fault: IP of the misaligned memory access
+ */
+SEC("perf_event")
+int pmu_sw_pagefault_maj(struct bpf_perf_event_data *ctx)
+{
+    return emit_pmu_sample(ctx, 7);  /* Major page fault */
+}
+
+SEC("perf_event")
+int pmu_sw_cpu_migration(struct bpf_perf_event_data *ctx)
+{
+    return emit_pmu_sample(ctx, 8);  /* CPU migration */
+}
+
+SEC("perf_event")
+int pmu_sw_alignment_fault(struct bpf_perf_event_data *ctx)
+{
+    return emit_pmu_sample(ctx, 9);  /* Alignment fault */
+}
+
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

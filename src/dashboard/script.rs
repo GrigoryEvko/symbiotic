@@ -392,6 +392,9 @@ pub const JS_BASE: &str = r#"
     if (m.dtlb_misses) html += ttRow('DTLB misses (est)', fmtNum(m.dtlb_misses * sc.dtlb_miss));
     if (m.ibs_op) html += ttRow('IBS-Op samples', fmtNum(m.ibs_op) + ' (precise)');
     if (m.ibs_fetch) html += ttRow('IBS-Fetch samples', fmtNum(m.ibs_fetch) + ' (precise)');
+    if (m.page_fault_maj) html += ttRow('Major page faults', fmtNum(m.page_fault_maj));
+    if (m.cpu_migration) html += ttRow('CPU migrations', fmtNum(m.cpu_migration));
+    if (m.alignment_fault) html += ttRow('Alignment faults', fmtNum(m.alignment_fault));
     var total = f.total_cycles || 1;
     html += ttRow('File share', fmtPct(m.cycles / total * 100));
     return html;

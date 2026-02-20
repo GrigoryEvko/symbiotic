@@ -143,6 +143,9 @@ pub fn generate_chrome_trace_from_timeline(
                     4 => "DTLB-miss",
                     5 => "IBS-Op",
                     6 => "IBS-Fetch",
+                    7 => "major-pagefault",
+                    8 => "cpu-migration",
+                    9 => "alignment-fault",
                     _ => "pmu",
                 };
                 let mut args = TraceArgs::default();

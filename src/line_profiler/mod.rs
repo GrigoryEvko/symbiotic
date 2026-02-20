@@ -192,6 +192,9 @@ impl LineProfiler {
                         EventKind::DtlbMiss => entry.dtlb_misses += count,
                         EventKind::IbsOp => entry.ibs_op += count,
                         EventKind::IbsFetch => entry.ibs_fetch += count,
+                        EventKind::PageFaultMaj => entry.page_fault_maj += count,
+                        EventKind::CpuMigration => entry.cpu_migration += count,
+                        EventKind::AlignmentFault => entry.alignment_fault += count,
                     }
                 }
             }

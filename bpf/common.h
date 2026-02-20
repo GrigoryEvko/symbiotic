@@ -143,7 +143,8 @@ struct lock_timeline {
 /*
  * PMU sample event — one per hardware counter overflow.
  * event_type: 0=cycles, 1=L1D-miss, 2=LLC-miss, 3=branch-miss, 4=DTLB-miss,
- *             5=IBS-Op (AMD precise micro-op), 6=IBS-Fetch (AMD instruction fetch)
+ *             5=IBS-Op (AMD precise micro-op), 6=IBS-Fetch (AMD instruction fetch),
+ *             7=major-pagefault, 8=cpu-migration, 9=alignment-fault
  * Write ts_ns LAST as completion marker (same protocol as timeline events).
  */
 struct pmu_sample_event {

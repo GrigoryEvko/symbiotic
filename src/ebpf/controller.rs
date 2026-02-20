@@ -318,6 +318,32 @@ impl LoadedPrograms {
             }
         }
 
+        // ── Software events: page faults, migrations, alignment ─────────
+        // These fire on kernel software events and capture the IP at the
+        // point of the event. Period=1 for rare events (every single one).
+        let sw_events: &[(&str, PerfEventConfig)] = &[
+            ("pmu_sw_pagefault_maj", PerfEventConfig::Software(SoftwareEvent::PageFaultsMaj)),
+            ("pmu_sw_cpu_migration", PerfEventConfig::Software(SoftwareEvent::CpuMigrations)),
+            ("pmu_sw_alignment_fault", PerfEventConfig::Software(SoftwareEvent::AlignmentFaults)),
+        ];
+
+        for &(prog_name, cfg) in sw_events {
+            let cfgs = [cfg];
+            match attach_perf_event(&mut bpf, prog_name, &cfgs, &online_cpus) {
+                Ok(n) => {
+                    total_attached += n;
+                    eprintln!(
+                        "[symbiot] pmu_sample: {} attached to {} CPUs (period=1, every event)",
+                        prog_name, n
+                    );
+                }
+                Err(e) => {
+                    // Software events may not be supported on all kernels/configs
+                    eprintln!("[symbiot] pmu_sample: {} attach failed: {e}", prog_name);
+                }
+            }
+        }
+
         if total_attached == 0 {
             eprintln!("[symbiot] pmu_sample: no events attached — PMU BPF path disabled");
             return None;
@@ -357,7 +383,7 @@ impl LoadedPrograms {
 
 #[cfg(feature = "ebpf")]
 use aya::programs::perf_event::{
-    PerfEventConfig, HardwareEvent, HwCacheEvent, HwCacheOp, HwCacheResult,
+    PerfEventConfig, HardwareEvent, HwCacheEvent, HwCacheOp, HwCacheResult, SoftwareEvent,
 };
 
 // ─── AMD IBS (Instruction-Based Sampling) detection ─────────────────────
