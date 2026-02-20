@@ -85,12 +85,12 @@ impl LoadedPrograms {
     fn load_sched_tp_btf(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sched_tp_btf.bpf.o"));
         let mut bpf = match EbpfLoader::new()
-            .override_global("target_tgid", &pid, true)
-            .map_max_entries("switch_start", map_cfg.hash_map_entries)
-            .map_max_entries("switch_stack", map_cfg.hash_map_entries)
-            .map_max_entries("offcpu", map_cfg.hash_map_entries)
-            .map_max_entries("our_tids", map_cfg.hash_map_entries)
-            .map_max_entries("stacks", map_cfg.stack_trace_entries)
+            .set_global("target_tgid", &pid, true)
+            .set_max_entries("switch_start", map_cfg.hash_map_entries)
+            .set_max_entries("switch_stack", map_cfg.hash_map_entries)
+            .set_max_entries("offcpu", map_cfg.hash_map_entries)
+            .set_max_entries("our_tids", map_cfg.hash_map_entries)
+            .set_max_entries("stacks", map_cfg.stack_trace_entries)
             .load(bytes)
         {
             Ok(b) => b,
@@ -125,12 +125,12 @@ impl LoadedPrograms {
     fn load_sched_tracepoint(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sched_switch.bpf.o"));
         let mut bpf = match EbpfLoader::new()
-            .override_global("target_tgid", &pid, true)
-            .map_max_entries("switch_start", map_cfg.hash_map_entries)
-            .map_max_entries("switch_stack", map_cfg.hash_map_entries)
-            .map_max_entries("offcpu", map_cfg.hash_map_entries)
-            .map_max_entries("our_tids", map_cfg.hash_map_entries)
-            .map_max_entries("stacks", map_cfg.stack_trace_entries)
+            .set_global("target_tgid", &pid, true)
+            .set_max_entries("switch_start", map_cfg.hash_map_entries)
+            .set_max_entries("switch_stack", map_cfg.hash_map_entries)
+            .set_max_entries("offcpu", map_cfg.hash_map_entries)
+            .set_max_entries("our_tids", map_cfg.hash_map_entries)
+            .set_max_entries("stacks", map_cfg.stack_trace_entries)
             .load(bytes)
         {
             Ok(b) => b,
@@ -165,8 +165,8 @@ impl LoadedPrograms {
     fn load_syscall_tp_btf(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/syscall_tp_btf.bpf.o"));
         let mut bpf = match EbpfLoader::new()
-            .override_global("target_tgid", &pid, true)
-            .map_max_entries("syscall_start", map_cfg.hash_map_entries)
+            .set_global("target_tgid", &pid, true)
+            .set_max_entries("syscall_start", map_cfg.hash_map_entries)
             .load(bytes)
         {
             Ok(b) => b,
@@ -200,8 +200,8 @@ impl LoadedPrograms {
     fn load_syscall_tracepoint(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/syscall_latency.bpf.o"));
         let mut bpf = match EbpfLoader::new()
-            .override_global("target_tgid", &pid, true)
-            .map_max_entries("syscall_start", map_cfg.hash_map_entries)
+            .set_global("target_tgid", &pid, true)
+            .set_max_entries("syscall_start", map_cfg.hash_map_entries)
             .load(bytes)
         {
             Ok(b) => b,
@@ -228,10 +228,10 @@ impl LoadedPrograms {
     fn load_lock(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/lock_contention.bpf.o"));
         let mut bpf = match EbpfLoader::new()
-            .override_global("target_tgid", &pid, true)
-            .map_max_entries("wait_start", map_cfg.hash_map_entries)
-            .map_max_entries("contention", map_cfg.hash_map_entries)
-            .map_max_entries("lock_stacks", map_cfg.stack_trace_entries)
+            .set_global("target_tgid", &pid, true)
+            .set_max_entries("wait_start", map_cfg.hash_map_entries)
+            .set_max_entries("contention", map_cfg.hash_map_entries)
+            .set_max_entries("lock_stacks", map_cfg.stack_trace_entries)
             .load(bytes)
         {
             Ok(b) => b,
@@ -273,7 +273,7 @@ impl LoadedPrograms {
     fn load_pmu(pid: u32) -> Option<Ebpf> {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/pmu_sample.bpf.o"));
         let mut bpf = match EbpfLoader::new()
-            .override_global("target_tgid", &pid, true)
+            .set_global("target_tgid", &pid, true)
             .load(bytes)
         {
             Ok(b) => b,
@@ -299,7 +299,7 @@ impl LoadedPrograms {
         let llc = llc_miss_configs();
         let branch = branch_miss_configs();
         let dtlb = dtlb_miss_configs();
-        let pmu_configs: &[(&str, &[PerfEventConfig])] = &[
+        let pmu_configs: &[(&str, &[PmuConfig])] = &[
             ("pmu_llc", &llc),
             ("pmu_branch", &branch),
             ("pmu_dtlb", &dtlb),
@@ -328,7 +328,10 @@ impl LoadedPrograms {
             // IBS-Op: samples completed micro-ops (config=0 = dispatched ops mode)
             // Period=100_000: sample every 100K dispatched ops (~10-50K samples/sec)
             if let Some(ibs_op_type) = detect_ibs_op_type() {
-                let ibs_op_cfg = [PerfEventConfig::Pmu { pmu_type: ibs_op_type, config: 0 }];
+                // IBS uses dynamic PMU type from sysfs — aya 0.13 PerfTypeId has no Custom variant.
+                // Transmute the sysfs type ID into PerfTypeId (repr(u32) enum, kernel treats it as raw u32).
+                let ibs_perf_type: PerfTypeId = unsafe { std::mem::transmute(ibs_op_type) };
+                let ibs_op_cfg: [PmuConfig; 1] = [(ibs_perf_type, 0)];
                 match attach_perf_event_with_period(&mut bpf, "pmu_ibs_op", &ibs_op_cfg, &online_cpus, 100_000) {
                     Ok(n) => {
                         total_attached += n;
@@ -346,7 +349,8 @@ impl LoadedPrograms {
             // IBS-Fetch: samples instruction fetches (I-cache, I-TLB analysis)
             // Period=100_000: same rate as IBS-Op
             if let Some(ibs_fetch_type) = detect_ibs_fetch_type() {
-                let ibs_fetch_cfg = [PerfEventConfig::Pmu { pmu_type: ibs_fetch_type, config: 0 }];
+                let ibs_fetch_perf_type: PerfTypeId = unsafe { std::mem::transmute(ibs_fetch_type) };
+                let ibs_fetch_cfg: [PmuConfig; 1] = [(ibs_fetch_perf_type, 0)];
                 match attach_perf_event_with_period(&mut bpf, "pmu_ibs_fetch", &ibs_fetch_cfg, &online_cpus, 100_000) {
                     Ok(n) => {
                         total_attached += n;
@@ -365,14 +369,19 @@ impl LoadedPrograms {
         // ── Software events: page faults, migrations, alignment ─────────
         // These fire on kernel software events and capture the IP at the
         // point of the event. Period=1 for rare events (every single one).
-        let sw_events: &[(&str, PerfEventConfig)] = &[
-            ("pmu_sw_pagefault_maj", PerfEventConfig::Software(SoftwareEvent::PageFaultsMaj)),
-            ("pmu_sw_cpu_migration", PerfEventConfig::Software(SoftwareEvent::CpuMigrations)),
-            ("pmu_sw_alignment_fault", PerfEventConfig::Software(SoftwareEvent::AlignmentFaults)),
+        // Software event raw config IDs (from linux/perf_event.h)
+        const SW_PAGE_FAULTS_MAJ: u64 = 6;
+        const SW_CPU_MIGRATIONS: u64 = 4;
+        const SW_ALIGNMENT_FAULTS: u64 = 7;
+
+        let sw_events: &[(&str, PmuConfig)] = &[
+            ("pmu_sw_pagefault_maj", (PerfTypeId::Software, SW_PAGE_FAULTS_MAJ)),
+            ("pmu_sw_cpu_migration", (PerfTypeId::Software, SW_CPU_MIGRATIONS)),
+            ("pmu_sw_alignment_fault", (PerfTypeId::Software, SW_ALIGNMENT_FAULTS)),
         ];
 
-        for &(prog_name, cfg) in sw_events {
-            let cfgs = [cfg];
+        for (prog_name, cfg) in sw_events {
+            let cfgs = [(cfg.0.clone(), cfg.1)];
             match attach_perf_event(&mut bpf, prog_name, &cfgs, &online_cpus) {
                 Ok(n) => {
                     total_attached += n;
@@ -422,13 +431,36 @@ impl LoadedPrograms {
 
 // ─── PMU event configuration ────────────────────────────────────────────
 //
-// aya trunk provides typed PerfEventConfig — no more raw u64 configs or
-// PerfTypeId transmutes. Each config variant is self-describing.
+// aya 0.13 uses PerfTypeId + raw u64 config (kernel ABI).
+// We define PmuConfig as (PerfTypeId, u64) for the fallback chain.
 
 #[cfg(feature = "ebpf")]
-use aya::programs::perf_event::{
-    PerfEventConfig, HardwareEvent, HwCacheEvent, HwCacheOp, HwCacheResult, SoftwareEvent,
-};
+use aya::programs::perf_event::PerfTypeId;
+
+/// PMU event config: (perf_type, raw config u64).
+///
+/// aya 0.13 uses the raw kernel ABI: `PerfTypeId` discriminator + u64 config.
+/// For PERF_TYPE_HW_CACHE, config = (cache_id) | (op << 8) | (result << 16).
+#[cfg(feature = "ebpf")]
+type PmuConfig = (PerfTypeId, u64);
+
+// libc perf_hw_id constants
+#[cfg(feature = "ebpf")]
+const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
+
+// libc perf_hw_cache_id / op / result constants for composing HW_CACHE configs
+#[cfg(feature = "ebpf")]
+const fn hw_cache_config(cache_id: u64, op: u64, result: u64) -> u64 {
+    cache_id | (op << 8) | (result << 16)
+}
+#[cfg(feature = "ebpf")]
+const PERF_COUNT_HW_CACHE_LL: u64 = 2;
+#[cfg(feature = "ebpf")]
+const PERF_COUNT_HW_CACHE_DTLB: u64 = 3;
+#[cfg(feature = "ebpf")]
+const PERF_COUNT_HW_CACHE_OP_READ: u64 = 0;
+#[cfg(feature = "ebpf")]
+const PERF_COUNT_HW_CACHE_RESULT_MISS: u64 = 1;
 
 // ─── AMD IBS (Instruction-Based Sampling) detection ─────────────────────
 //
@@ -459,32 +491,30 @@ fn detect_ibs_fetch_type() -> Option<u32> {
 
 /// LLC miss: AMD raw (L2 miss from DC) → generic HW_CACHE LL|READ|MISS.
 #[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
-fn llc_miss_configs() -> [PerfEventConfig; 2] {
+fn llc_miss_configs() -> [PmuConfig; 2] {
     [
-        PerfEventConfig::Raw { event_id: 0x0164 },                          // AMD Zen: L2 miss
-        PerfEventConfig::HwCache {                                           // LL READ MISS
-            event: HwCacheEvent::Ll, operation: HwCacheOp::Read, result: HwCacheResult::Miss,
-        },
+        (PerfTypeId::Raw, 0x0164),                                            // AMD Zen: L2 miss
+        (PerfTypeId::HwCache, hw_cache_config(                                // LL READ MISS
+            PERF_COUNT_HW_CACHE_LL, PERF_COUNT_HW_CACHE_OP_READ, PERF_COUNT_HW_CACHE_RESULT_MISS)),
     ]
 }
 
 /// Branch miss: AMD raw → generic PERF_COUNT_HW_BRANCH_MISSES.
 #[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
-fn branch_miss_configs() -> [PerfEventConfig; 2] {
+fn branch_miss_configs() -> [PmuConfig; 2] {
     [
-        PerfEventConfig::Raw { event_id: 0x00C3 },                          // AMD: BR_MISP_RETIRED
-        PerfEventConfig::Hardware(HardwareEvent::BranchMisses),
+        (PerfTypeId::Raw, 0x00C3),                                            // AMD: BR_MISP_RETIRED
+        (PerfTypeId::Hardware, PERF_COUNT_HW_BRANCH_MISSES),
     ]
 }
 
 /// DTLB miss: AMD raw → generic HW_CACHE DTLB|READ|MISS.
 #[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
-fn dtlb_miss_configs() -> [PerfEventConfig; 2] {
+fn dtlb_miss_configs() -> [PmuConfig; 2] {
     [
-        PerfEventConfig::Raw { event_id: 0xFF45 },                          // AMD: DTLB miss
-        PerfEventConfig::HwCache {                                           // DTLB READ MISS
-            event: HwCacheEvent::Dtlb, operation: HwCacheOp::Read, result: HwCacheResult::Miss,
-        },
+        (PerfTypeId::Raw, 0xFF45),                                            // AMD: DTLB miss
+        (PerfTypeId::HwCache, hw_cache_config(                                // DTLB READ MISS
+            PERF_COUNT_HW_CACHE_DTLB, PERF_COUNT_HW_CACHE_OP_READ, PERF_COUNT_HW_CACHE_RESULT_MISS)),
     ]
 }
 
@@ -504,32 +534,30 @@ fn dtlb_miss_configs() -> [PerfEventConfig; 2] {
 
 /// LLC miss: generic HW_CACHE LL|READ|MISS → ARM raw L2D_CACHE_REFILL.
 #[cfg(all(feature = "ebpf", target_arch = "aarch64"))]
-fn llc_miss_configs() -> [PerfEventConfig; 2] {
+fn llc_miss_configs() -> [PmuConfig; 2] {
     [
-        PerfEventConfig::HwCache {                                           // LL READ MISS
-            event: HwCacheEvent::Ll, operation: HwCacheOp::Read, result: HwCacheResult::Miss,
-        },
-        PerfEventConfig::Raw { event_id: 0x0017 },                          // L2D_CACHE_REFILL
+        (PerfTypeId::HwCache, hw_cache_config(                                // LL READ MISS
+            PERF_COUNT_HW_CACHE_LL, PERF_COUNT_HW_CACHE_OP_READ, PERF_COUNT_HW_CACHE_RESULT_MISS)),
+        (PerfTypeId::Raw, 0x0017),                                            // L2D_CACHE_REFILL
     ]
 }
 
 /// Branch miss: generic PERF_COUNT_HW_BRANCH_MISSES → ARM raw BR_MIS_PRED.
 #[cfg(all(feature = "ebpf", target_arch = "aarch64"))]
-fn branch_miss_configs() -> [PerfEventConfig; 2] {
+fn branch_miss_configs() -> [PmuConfig; 2] {
     [
-        PerfEventConfig::Hardware(HardwareEvent::BranchMisses),
-        PerfEventConfig::Raw { event_id: 0x0010 },                          // BR_MIS_PRED
+        (PerfTypeId::Hardware, PERF_COUNT_HW_BRANCH_MISSES),
+        (PerfTypeId::Raw, 0x0010),                                            // BR_MIS_PRED
     ]
 }
 
 /// DTLB miss: generic HW_CACHE DTLB|READ|MISS → ARM raw L1D_TLB_REFILL.
 #[cfg(all(feature = "ebpf", target_arch = "aarch64"))]
-fn dtlb_miss_configs() -> [PerfEventConfig; 2] {
+fn dtlb_miss_configs() -> [PmuConfig; 2] {
     [
-        PerfEventConfig::HwCache {                                           // DTLB READ MISS
-            event: HwCacheEvent::Dtlb, operation: HwCacheOp::Read, result: HwCacheResult::Miss,
-        },
-        PerfEventConfig::Raw { event_id: 0x0005 },                          // L1D_TLB_REFILL
+        (PerfTypeId::HwCache, hw_cache_config(                                // DTLB READ MISS
+            PERF_COUNT_HW_CACHE_DTLB, PERF_COUNT_HW_CACHE_OP_READ, PERF_COUNT_HW_CACHE_RESULT_MISS)),
+        (PerfTypeId::Raw, 0x0005),                                            // L1D_TLB_REFILL
     ]
 }
 
@@ -547,7 +575,7 @@ fn dtlb_miss_configs() -> [PerfEventConfig; 2] {
 fn attach_perf_event(
     bpf: &mut Ebpf,
     prog_name: &str,
-    configs: &[PerfEventConfig],
+    configs: &[PmuConfig],
     online_cpus: &[u32],
 ) -> Result<usize, String> {
     attach_perf_event_with_period(bpf, prog_name, configs, online_cpus, 1)
@@ -558,7 +586,7 @@ fn attach_perf_event(
 fn attach_perf_event_with_period(
     bpf: &mut Ebpf,
     prog_name: &str,
-    configs: &[PerfEventConfig],
+    configs: &[PmuConfig],
     online_cpus: &[u32],
     period: u64,
 ) -> Result<usize, String> {
@@ -576,9 +604,10 @@ fn attach_perf_event_with_period(
     let first_cpu = online_cpus.first().copied().unwrap_or(0);
     let mut working_idx = None;
 
-    for (i, cfg) in configs.iter().enumerate() {
+    for (i, &(ref perf_type, config)) in configs.iter().enumerate() {
         let result = prog.attach(
-            *cfg,
+            perf_type.clone(),
+            config,
             PerfEventScope::AllProcessesOneCpu { cpu: first_cpu },
             SamplePolicy::Period(period),
             false,
@@ -594,10 +623,12 @@ fn attach_perf_event_with_period(
     })?;
 
     // Attach to remaining CPUs with the working config
+    let (ref perf_type, config) = configs[idx];
     let mut attached = 1; // first CPU already attached above
     for &cpu in &online_cpus[1..] {
         if prog.attach(
-            configs[idx],
+            perf_type.clone(),
+            config,
             PerfEventScope::AllProcessesOneCpu { cpu },
             SamplePolicy::Period(period),
             false,

@@ -5,11 +5,11 @@ members = [".", "symbiotic_macros"]
 name = "symbiotic"
 version = "0.1.0"
 edition = "2021"
-authors = ["Your Name <your.email@example.com>"]
+authors = ["Grigory Evko <grigory@evko.io>"]
 license = "MIT OR Apache-2.0"
 description = "High-resolution performance profiling with hardware PMU counters, eBPF, and tracing integration"
-homepage = "https://github.com/yourusername/symbiotic"
-repository = "https://github.com/yourusername/symbiotic"
+homepage = "https://github.com/GrigoryEvko/symbiotic"
+repository = "https://github.com/GrigoryEvko/symbiotic"
 documentation = "https://docs.rs/symbiotic"
 readme = "README.md"
 keywords = ["profiling", "performance", "ebpf", "pmu", "benchmarking"]
@@ -24,7 +24,7 @@ exclude = [
 
 [dependencies]
 # Macro for benchmark profiling
-symbiotic_macros = { path = "symbiotic_macros" }
+symbiotic_macros = { version = "0.1.0", path = "symbiotic_macros" }
 
 # Tracing ecosystem
 tracing = "0.1"
@@ -79,8 +79,8 @@ optional = true
 # Optional: Hardware PMU counters (Linux only)
 [target.'cfg(target_os = "linux")'.dependencies]
 perf-event2 = { version = "0.7", optional = true }
-aya = { git = "https://github.com/aya-rs/aya", optional = true }
-aya-log = { git = "https://github.com/aya-rs/aya", optional = true }
+aya = { version = "0.13.1", optional = true }
+aya-log = { version = "0.2.1", optional = true }
 blazesym = { version = "0.2", optional = true, features = ["apk", "dwarf", "gsym", "zlib", "zstd", "xz"] }
 zstd = { version = "0.13", optional = true }
 
