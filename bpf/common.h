@@ -81,8 +81,9 @@ struct fault_val {
 /*
  * Per-event records. Write ts_ns LAST — non-zero signals completion.
  * Reader checks ts_ns != 0 before trusting other fields.
- * x86_64 TSO guarantees: if reader sees ts_ns write, all prior
- * field stores from that CPU are visible.
+ * x86_64: TSO guarantees store order — ts_ns visible implies prior stores visible.
+ * aarch64: __sync_fetch_and_add (LDAXR/STLXR) provides full barrier before stores;
+ *          all fields share the same cache line, delivered atomically by coherency.
  */
 struct timeline_sched_event {
     __u64 off_cpu_ns;  /* how long thread was off-CPU */

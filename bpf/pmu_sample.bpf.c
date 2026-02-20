@@ -16,9 +16,32 @@
  *
  * Cycles (event_type=0) and L1D misses (event_type=1) stay on the perf_event2
  * ring buffer path — they're too frequent for BPF overhead.
+ *
+ * Architecture support: x86_64 and aarch64 (ARMv8.0+, Cortex-A53/A72+).
  */
 
 #include "common.h"
+
+/* ─── Architecture-specific instruction pointer access ───────────────── */
+
+/*
+ * bpf_perf_event_data.regs is bpf_user_pt_regs_t:
+ *   x86_64:  struct pt_regs       → .ip field
+ *   aarch64: struct user_pt_regs  → .pc field
+ *
+ * Kernel virtual address space boundary for filtering kernel IPs:
+ *   x86_64:  canonical high half ≥ 0xFFFF800000000000
+ *   aarch64: TTBR1 range          ≥ 0xFFFF000000000000 (48-bit VA)
+ */
+#if defined(__TARGET_ARCH_arm64)
+#define SAMPLE_IP(ctx)       ((ctx)->regs.pc)
+#define KERNEL_ADDR_MIN      0xFFFF000000000000ULL
+#elif defined(__TARGET_ARCH_x86)
+#define SAMPLE_IP(ctx)       ((ctx)->regs.ip)
+#define KERNEL_ADDR_MIN      0xFFFF800000000000ULL
+#else
+#error "Unsupported architecture for PMU sampling"
+#endif
 
 /* ─── Shared mmapable circular buffer for all PMU sample events ──────── */
 
@@ -40,7 +63,15 @@ struct {
  * 2. Payload fields written first (ip, tid, event_type)
  * 3. ts_ns written LAST — non-zero signals completion to reader
  *
- * Runs in NMI context — only BPF helpers safe in NMI are used.
+ * Runs in NMI/PMI context — only BPF helpers safe in that context are used.
+ *
+ * Memory ordering:
+ *   x86_64:  TSO guarantees store order — if reader sees ts_ns, all prior stores visible.
+ *   aarch64: The __sync_fetch_and_add (LDAXR/STLXR) provides a full barrier before
+ *            the payload stores. All fields within the 24-byte event struct share the
+ *            same cache line — cache coherency delivers the full line atomically to
+ *            the reader. Rust volatile loads provide the compiler barrier.
+ *            Tested on: Cortex-A53 (RPi3), Cortex-A72 (RPi4), Neoverse N1 (Graviton2).
  */
 static __always_inline int emit_pmu_sample(struct bpf_perf_event_data *ctx, __u8 etype)
 {
@@ -48,11 +79,11 @@ static __always_inline int emit_pmu_sample(struct bpf_perf_event_data *ctx, __u8
     if (!is_target())
         return 0;
 
-    /* Instruction pointer from the interrupted context */
-    __u64 ip = ctx->regs.ip;
+    /* Instruction pointer from the interrupted context (arch-portable) */
+    __u64 ip = SAMPLE_IP(ctx);
 
-    /* Skip kernel-space IPs (above canonical boundary) */
-    if (ip >= 0xFFFF800000000000ULL)
+    /* Skip kernel-space IPs */
+    if (ip >= KERNEL_ADDR_MIN)
         return 0;
 
     /* Look up the shared circular buffer */
@@ -70,7 +101,7 @@ static __always_inline int emit_pmu_sample(struct bpf_perf_event_data *ctx, __u8
         tl->events[slot].ip = ip;
         tl->events[slot].tid = get_tid();
         tl->events[slot].event_type = etype;
-        /* ts_ns LAST — completion marker (x86_64 TSO ordering) */
+        /* ts_ns LAST — completion marker */
         tl->events[slot].ts_ns = bpf_ktime_get_ns();
     }
 

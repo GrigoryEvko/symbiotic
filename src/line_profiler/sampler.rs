@@ -29,8 +29,18 @@ use perf_event::events::{Cache, CacheId, CacheOp, CacheResult, Hardware, Raw};
 use perf_event::{Builder, SampleFlag};
 use std::io;
 
-/// x86_64 page size (used for ring buffer mmap sizing).
+/// Page size (4KB on both x86_64 and aarch64 with 4K pages).
 const PAGE_SIZE: usize = 4096;
+
+/// Kernel virtual address space boundary — IPs above this are kernel-space.
+/// x86_64:  canonical high half starts at 0xFFFF800000000000
+/// aarch64: TTBR1 (kernel) range starts at 0xFFFF000000000000 (48-bit VA)
+#[cfg(target_arch = "x86_64")]
+const KERNEL_ADDR_MIN: u64 = 0xFFFF_8000_0000_0000;
+#[cfg(target_arch = "aarch64")]
+const KERNEL_ADDR_MIN: u64 = 0xFFFF_0000_0000_0000;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const KERNEL_ADDR_MIN: u64 = 0xFFFF_0000_0000_0000;
 
 /// Which hardware event to sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,15 +195,24 @@ impl SamplerConfig {
     }
 }
 
-// AMD Zen raw event codes for cache events.
-// Generic PERF_COUNT_HW_CACHE_* events return ENOENT on AMD.
-mod amd_raw {
+// ─── Architecture-specific raw PMU event codes ─────────────────────────
+
+/// AMD Zen raw event codes (generic PERF_COUNT_HW_CACHE_* returns ENOENT).
+#[cfg(target_arch = "x86_64")]
+mod raw_events {
     /// L1 Data Cache Misses (PMC event 0x41, unit mask 0x01)
     pub const L1D_MISS: u64 = 0x0141;
 }
 
+/// ARM PMUv3 architectural event codes (ARMv8.0+, Cortex-A53/A72+).
+#[cfg(target_arch = "aarch64")]
+mod raw_events {
+    /// L1D_CACHE_REFILL — L1 data cache refill (miss)
+    pub const L1D_MISS: u64 = 0x0003;
+}
+
 /// Try to build a sampler for the given event on the given CPU.
-/// Attempts the generic perf event first, then falls back to AMD raw events.
+/// Attempts the generic perf event first, then falls back to arch-specific raw events.
 fn open_one(
     kind: EventKind,
     period: u64,
@@ -204,8 +223,8 @@ fn open_one(
     if let Ok(s) = try_open(build_generic(kind, period), cpu, ring_buffer_bytes) {
         return Ok(s);
     }
-    // Fallback: AMD raw event (for L1D cache events that fail with ENOENT on Zen)
-    if let Some(raw_code) = amd_fallback(kind) {
+    // Fallback: architecture-specific raw event
+    if let Some(raw_code) = raw_fallback(kind) {
         if let Ok(s) = try_open(build_raw(raw_code, period), cpu, ring_buffer_bytes) {
             return Ok(s);
         }
@@ -258,12 +277,13 @@ fn build_raw(code: u64, period: u64) -> Builder<'static> {
     b
 }
 
-/// Return the AMD raw event code fallback for a given event kind.
-fn amd_fallback(kind: EventKind) -> Option<u64> {
+/// Return architecture-specific raw event code fallback.
+/// x86_64: AMD Zen raw codes. aarch64: ARM PMUv3 architectural events.
+fn raw_fallback(kind: EventKind) -> Option<u64> {
     match kind {
-        EventKind::Cycles => None,
-        EventKind::L1dMiss => Some(amd_raw::L1D_MISS),
-        // LLC/branch/DTLB handled by BPF
+        EventKind::Cycles => None, // CPU_CYCLES works on all architectures
+        EventKind::L1dMiss => Some(raw_events::L1D_MISS),
+        // LLC/branch/DTLB handled by BPF path
         _ => None,
     }
 }
@@ -363,7 +383,7 @@ impl EventSamplers {
                                     }
                                 }
                                 if let Some(ip) = sample.ip() {
-                                    if ip >= 0xFFFF_8000_0000_0000 {
+                                    if ip >= KERNEL_ADDR_MIN {
                                         continue;
                                     }
                                     *hist.entry(ip).or_insert(0) += 1;

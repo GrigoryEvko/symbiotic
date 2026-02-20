@@ -246,25 +246,65 @@ impl PmuPerfType {
     }
 }
 
-/// LLC miss: try AMD raw (L2 miss from DC), then generic HW_CACHE.
-#[cfg(feature = "ebpf")]
+// ─── x86_64 PMU event configs ───────────────────────────────────────────
+//
+// AMD Zen: generic PERF_COUNT_HW_CACHE_* events return ENOENT, so try AMD
+// raw event codes first. Intel supports generic events fine.
+
+/// LLC miss: AMD raw (L2 miss from DC) → generic HW_CACHE LL|READ|MISS.
+#[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
 const LLC_MISS_CONFIGS: [PmuEventConfig; 2] = [
     PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0x0164 },                          // AMD Zen: L2 miss
     PmuEventConfig { perf_type: PmuPerfType::HwCache, config: hw_cache_config(2, 0, 1) },     // LL READ MISS
 ];
 
-/// Branch miss: try AMD raw, then generic PERF_COUNT_HW_BRANCH_MISSES.
-#[cfg(feature = "ebpf")]
+/// Branch miss: AMD raw → generic PERF_COUNT_HW_BRANCH_MISSES.
+#[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
 const BRANCH_MISS_CONFIGS: [PmuEventConfig; 2] = [
     PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0x00C3 },        // AMD: BR_MISP_RETIRED
     PmuEventConfig { perf_type: PmuPerfType::Hardware, config: 5 },         // PERF_COUNT_HW_BRANCH_MISSES
 ];
 
-/// DTLB miss: try AMD raw, then generic HW_CACHE.
-#[cfg(feature = "ebpf")]
+/// DTLB miss: AMD raw → generic HW_CACHE DTLB|READ|MISS.
+#[cfg(all(feature = "ebpf", target_arch = "x86_64"))]
 const DTLB_MISS_CONFIGS: [PmuEventConfig; 2] = [
     PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0xFF45 },                          // AMD: DTLB miss
     PmuEventConfig { perf_type: PmuPerfType::HwCache, config: hw_cache_config(3, 0, 1) },     // DTLB READ MISS
+];
+
+// ─── aarch64 PMU event configs ──────────────────────────────────────────
+//
+// ARM PMUv3 architectural events — guaranteed on ALL ARMv8.0+ cores:
+// Cortex-A53, A55, A72, A73, A75, A76, A77, A78, X1-X4, Neoverse N1/N2/V1/V2.
+//
+// Generic PERF_TYPE_HW_CACHE usually works on ARM (unlike AMD where it fails),
+// but we fall back to raw PMU event IDs from the ARM Architecture Reference Manual.
+//
+// Raw ARM PMUv3 event IDs (base architectural, ARMv8.0+):
+//   0x03 L1D_CACHE_REFILL    — L1 data cache miss
+//   0x05 L1D_TLB_REFILL      — L1 DTLB miss
+//   0x10 BR_MIS_PRED          — Branch misprediction
+//   0x17 L2D_CACHE_REFILL    — L2/LLC cache miss
+
+/// LLC miss: generic HW_CACHE LL|READ|MISS → ARM raw L2D_CACHE_REFILL.
+#[cfg(all(feature = "ebpf", target_arch = "aarch64"))]
+const LLC_MISS_CONFIGS: [PmuEventConfig; 2] = [
+    PmuEventConfig { perf_type: PmuPerfType::HwCache, config: hw_cache_config(2, 0, 1) },     // LL READ MISS
+    PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0x0017 },                            // L2D_CACHE_REFILL
+];
+
+/// Branch miss: generic PERF_COUNT_HW_BRANCH_MISSES → ARM raw BR_MIS_PRED.
+#[cfg(all(feature = "ebpf", target_arch = "aarch64"))]
+const BRANCH_MISS_CONFIGS: [PmuEventConfig; 2] = [
+    PmuEventConfig { perf_type: PmuPerfType::Hardware, config: 5 },                            // PERF_COUNT_HW_BRANCH_MISSES
+    PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0x0010 },                            // BR_MIS_PRED
+];
+
+/// DTLB miss: generic HW_CACHE DTLB|READ|MISS → ARM raw L1D_TLB_REFILL.
+#[cfg(all(feature = "ebpf", target_arch = "aarch64"))]
+const DTLB_MISS_CONFIGS: [PmuEventConfig; 2] = [
+    PmuEventConfig { perf_type: PmuPerfType::HwCache, config: hw_cache_config(3, 0, 1) },     // DTLB READ MISS
+    PmuEventConfig { perf_type: PmuPerfType::Raw, config: 0x0005 },                            // L1D_TLB_REFILL
 ];
 
 /// Encode PERF_COUNT_HW_CACHE_* config: (cache_id) | (op << 8) | (result << 16).
