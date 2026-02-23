@@ -17,6 +17,24 @@ use aya::{Ebpf, EbpfLoader};
 use aya::maps::HashMap as AyaHashMap;
 #[cfg(feature = "ebpf")]
 use aya::programs::TracePoint;
+
+/// See `controller.rs` for explanation — `include_bytes!` has alignment 1,
+/// but the `object` crate's ELF parser needs alignment 8.
+#[cfg(feature = "ebpf")]
+macro_rules! include_bytes_aligned {
+    ($path:expr) => {{
+        #[repr(C)]
+        struct Aligned<A, B: ?Sized> {
+            _align: [A; 0],
+            bytes: B,
+        }
+        static DATA: &Aligned<u64, [u8]> = &Aligned {
+            _align: [],
+            bytes: *include_bytes!($path),
+        };
+        &DATA.bytes
+    }};
+}
 #[cfg(feature = "ebpf")]
 use std::os::fd::{AsFd, AsRawFd};
 
@@ -186,11 +204,11 @@ impl ZeroCopySenses {
         let home_ccd = detect_home_ccd();
 
         // Load BPF object with PID filter
-        let bpf_bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sense_hub.bpf.o"));
+        let bpf_bytes = include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sense_hub.bpf.o"));
         let mut bpf = EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
             .load(bpf_bytes)
-            .map_err(|e| format!("sense_hub load: {e}"))?;
+            .map_err(|e| format!("sense_hub load: {e} (detail: {e:?})"))?;
 
         // Attach all tracepoint programs
         Self::attach_all(&mut bpf)?;

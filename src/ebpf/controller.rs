@@ -10,6 +10,28 @@ use aya::programs::{TracePoint, BtfTracePoint};
 #[cfg(feature = "ebpf")]
 use aya::maps::HashMap as AyaHashMap;
 
+/// Include a BPF object file with 8-byte alignment.
+///
+/// `include_bytes!()` returns `&[u8]` with alignment 1, but the `object`
+/// crate's ELF parser casts the data to `FileHeader64` which requires
+/// 8-byte alignment. Without this wrapper, BPF loading fails with
+/// "Invalid ELF header size or alignment" on some linker layouts.
+#[cfg(feature = "ebpf")]
+macro_rules! include_bytes_aligned {
+    ($path:expr) => {{
+        #[repr(C)]
+        struct Aligned<A, B: ?Sized> {
+            _align: [A; 0],
+            bytes: B,
+        }
+        static DATA: &Aligned<u64, [u8]> = &Aligned {
+            _align: [],
+            bytes: *include_bytes!($path),
+        };
+        &DATA.bytes
+    }};
+}
+
 /// Runtime-configurable BPF map sizes.
 ///
 /// Overrides compile-time constants via `EbpfLoader::map_max_entries()`.
@@ -83,7 +105,7 @@ impl LoadedPrograms {
     }
 
     fn load_sched_tp_btf(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sched_tp_btf.bpf.o"));
+        let bytes = include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sched_tp_btf.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
             .map_max_entries("switch_start", map_cfg.hash_map_entries)
@@ -95,7 +117,7 @@ impl LoadedPrograms {
         {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("[symbiot] sched tp_btf load failed: {e} — trying legacy tracepoint");
+                eprintln!("[symbiot] sched tp_btf load failed: {e} (detail: {e:?}) — trying legacy tracepoint");
                 return None;
             }
         };
@@ -123,7 +145,7 @@ impl LoadedPrograms {
     }
 
     fn load_sched_tracepoint(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/sched_switch.bpf.o"));
+        let bytes = include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sched_switch.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
             .map_max_entries("switch_start", map_cfg.hash_map_entries)
@@ -163,7 +185,7 @@ impl LoadedPrograms {
     }
 
     fn load_syscall_tp_btf(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/syscall_tp_btf.bpf.o"));
+        let bytes = include_bytes_aligned!(concat!(env!("OUT_DIR"), "/syscall_tp_btf.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
             .map_max_entries("syscall_start", map_cfg.hash_map_entries)
@@ -198,7 +220,7 @@ impl LoadedPrograms {
     }
 
     fn load_syscall_tracepoint(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/syscall_latency.bpf.o"));
+        let bytes = include_bytes_aligned!(concat!(env!("OUT_DIR"), "/syscall_latency.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
             .map_max_entries("syscall_start", map_cfg.hash_map_entries)
@@ -226,7 +248,7 @@ impl LoadedPrograms {
     }
 
     fn load_lock(pid: u32, map_cfg: &BpfMapConfig) -> Option<Ebpf> {
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/lock_contention.bpf.o"));
+        let bytes = include_bytes_aligned!(concat!(env!("OUT_DIR"), "/lock_contention.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
             .map_max_entries("wait_start", map_cfg.hash_map_entries)
@@ -271,7 +293,7 @@ impl LoadedPrograms {
     /// All write to a shared BPF_F_MMAPABLE circular buffer — zero-copy from
     /// NMI context to userspace.
     fn load_pmu(pid: u32) -> Option<Ebpf> {
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/pmu_sample.bpf.o"));
+        let bytes = include_bytes_aligned!(concat!(env!("OUT_DIR"), "/pmu_sample.bpf.o"));
         let mut bpf = match EbpfLoader::new()
             .override_global("target_tgid", &pid, true)
             .load(bytes)

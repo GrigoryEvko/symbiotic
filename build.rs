@@ -49,7 +49,7 @@ fn compile_bpf_programs() {
                 "-target", "bpf",
                 arch_flag,
                 "-O2",
-                "-g",                    // BTF debug info for CO-RE
+                "-g",                    // BTF debug info for CO-RE (stripped post-compile)
                 "-Wall",
                 "-I/usr/include",
                 &format!("-I{}", bpf_dir.display()),
@@ -61,9 +61,7 @@ fn compile_bpf_programs() {
             .status();
 
         match status {
-            Ok(s) if s.success() => {
-                println!("cargo:warning=BPF: compiled {}.bpf.c", prog);
-            }
+            Ok(s) if s.success() => {}
             Ok(s) => {
                 panic!("clang failed for {}.bpf.c with exit code: {}", prog, s);
             }
@@ -74,6 +72,21 @@ fn compile_bpf_programs() {
                     prog, e
                 );
             }
+        }
+
+        // Strip DWARF debug sections but keep BTF — aya's object crate
+        // can't parse R_BPF_64_ABS32 (type 3) relocations in .debug_*
+        let strip_ok = Command::new("llvm-strip")
+            .args(["--strip-debug", "--keep-section", ".BTF", "--keep-section", ".BTF.ext"])
+            .arg(&obj)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if strip_ok {
+            println!("cargo:warning=BPF: compiled {}.bpf.c", prog);
+        } else {
+            // Non-fatal: BPF will still work, just with larger embedded objects
+            println!("cargo:warning=BPF: compiled {}.bpf.c (llvm-strip unavailable, keeping debug sections)", prog);
         }
     }
 
