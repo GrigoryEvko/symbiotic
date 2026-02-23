@@ -55,10 +55,6 @@ fn main() {
     // Test 3: Allocation-heavy function
     allocation_test();
 
-    // Print the region tree
-    println!();
-    symbiotic::RegionRegistry::global().print_report();
-
     // Print raw data
     println!("\n=== Raw Region Tree ===");
     let merged = symbiotic::RegionRegistry::global().merged_tree();

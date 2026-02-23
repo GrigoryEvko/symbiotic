@@ -1102,7 +1102,7 @@ mod tests {
 
     #[test]
     fn test_flatten_tree_nested_children() {
-        use crate::regions::{RegionCounters, RegionNode, SenseDelta};
+        use crate::regions::{RegionCounters, RegionNode};
 
         let child = RegionNode {
             name: "inner".into(),

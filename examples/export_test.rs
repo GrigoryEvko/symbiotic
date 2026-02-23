@@ -67,9 +67,6 @@ fn main() {
         Err(e) => println!("Chrome trace export failed: {}", e),
     }
 
-    // Print the region report for reference
-    RegionRegistry::global().print_report();
-
     // Verify Chrome trace is valid JSON
     let trace_content = std::fs::read_to_string(trace_path).expect("read trace");
     let parsed: serde_json::Value = serde_json::from_str(&trace_content).expect("parse trace JSON");

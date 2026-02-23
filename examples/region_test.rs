@@ -63,11 +63,7 @@ fn main() {
         std::hint::black_box(&v);
     }
 
-    // Print the region report
-    println!();
-    RegionRegistry::global().print_report();
-
-    // Also print raw tree for verification
+    // Print raw tree for verification
     println!("\n=== Raw Tree Data ===");
     let merged = RegionRegistry::global().merged_tree();
     print_tree(&merged.children, "");
